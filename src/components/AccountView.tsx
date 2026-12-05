@@ -318,12 +318,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
               className="w-full h-10 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
             >
               <Trash2 className="w-4 h-4 text-slate-400" />
-              <span>Factory Reset All Local Data</span>
+              <span>Reset Demo Wallet & Defaults</span>
             </button>
           ) : (
             <div className="space-y-2.5 text-center">
               <p className="text-xs font-semibold text-slate-700">
-                Reset all users, requests, bets, and history back to factory defaults?
+                Reset your demo wallet balance, daily streak, and default site settings?
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button

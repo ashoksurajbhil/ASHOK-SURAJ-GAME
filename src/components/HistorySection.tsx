@@ -568,11 +568,11 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                         ].map((item) => (
                           <div
                             key={item.label}
-                            className="flex items-center justify-between py-1 px-2.5 bg-white rounded-lg border border-slate-100"
+                            className="flex items-center justify-between gap-2 py-1 px-2.5 bg-white rounded-lg border border-slate-100"
                           >
-                            <span className="text-slate-500">{item.label}</span>
+                            <span className="text-slate-500 shrink-0">{item.label}</span>
                             <span
-                              className={`font-bold ${
+                              className={`font-bold truncate text-right min-w-0 ${
                                 item.mono ? 'font-mono-num' : ''
                               } ${item.accent ?? 'text-slate-800'}`}
                             >

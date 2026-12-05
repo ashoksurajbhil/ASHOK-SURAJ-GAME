@@ -118,10 +118,16 @@ export function evaluateBet(bet: UserBet, result: RoundResult): UserBet {
   }
 
   const isWin = multiplier > 0;
-  const payout = isWin ? Number((bet.contractAmount * multiplier).toFixed(2)) : 0;
+  const safeContract = Number.isFinite(bet.contractAmount)
+    ? Math.max(0, bet.contractAmount)
+    : 0;
+  const safeTotal = Number.isFinite(bet.totalAmount)
+    ? Math.max(0, bet.totalAmount)
+    : 0;
+  const payout = isWin ? roundCurrency(safeContract * multiplier) : 0;
   const netProfit = isWin
-    ? Number((payout - bet.totalAmount).toFixed(2))
-    : Number((-bet.totalAmount).toFixed(2));
+    ? roundCurrency(payout - safeTotal)
+    : roundCurrency(-safeTotal);
 
   return {
     ...bet,

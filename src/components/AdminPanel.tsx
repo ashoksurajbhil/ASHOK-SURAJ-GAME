@@ -53,7 +53,10 @@ interface AdminPanelProps {
   onSetForcedResult: (mode: GameModeId, number: number | null) => void;
   onAdjustUserBalance: (userId: string, delta: number) => void;
   onToggleBlockUser: (userId: string) => void;
-  onProcessRequest: (requestId: string, action: 'approve' | 'reject') => void;
+  onProcessRequest: (
+    requestId: string,
+    action: 'approve' | 'reject'
+  ) => Promise<void> | void;
   onSaveSiteConfig: (config: SiteConfig) => void;
 }
 
@@ -89,6 +92,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Requests tab state
   const [requestFilter, setRequestFilter] = useState<'pending' | 'processed'>('pending');
+  const [processingReqId, setProcessingReqId] = useState<string | null>(null);
+
+  const handleRequestAction = async (
+    requestId: string,
+    action: 'approve' | 'reject'
+  ) => {
+    if (processingReqId) return;
+    setProcessingReqId(requestId);
+    try {
+      await onProcessRequest(requestId, action);
+    } finally {
+      setProcessingReqId(null);
+    }
+  };
 
   // Settings tab state (synced cleanly if siteConfig resets or changes)
   const [draftSiteName, setDraftSiteName] = useState(siteConfig.siteName);
@@ -212,7 +229,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   return (
     <div className="min-h-screen bg-[#11131A] flex justify-center">
-      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] pb-10 flex flex-col">
+      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] pb-10 flex flex-col overflow-x-hidden">
         {/* Top Dark-Crimson Admin Bar */}
         <header className="bg-gradient-to-r from-[#181B24] via-[#222634] to-[#181B24] text-white px-4 py-3.5 sticky top-0 z-30 shadow-md">
           <div className="flex items-center justify-between gap-2">
@@ -491,33 +508,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </span>
                 </div>
                 <div className="grid grid-cols-5 gap-1.5 text-center">
-                  <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/30 py-1.5 px-1">
+                  <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/30 py-1.5 px-1 min-w-0">
                     <div className="text-[10px] font-bold text-emerald-300">Green</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
                       ₹{livePeriodVolume.green}
                     </div>
                   </div>
-                  <div className="rounded-lg bg-purple-500/20 border border-purple-500/30 py-1.5 px-1">
+                  <div className="rounded-lg bg-purple-500/20 border border-purple-500/30 py-1.5 px-1 min-w-0">
                     <div className="text-[10px] font-bold text-purple-300">Violet</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
                       ₹{livePeriodVolume.violet}
                     </div>
                   </div>
-                  <div className="rounded-lg bg-red-500/20 border border-red-500/30 py-1.5 px-1">
+                  <div className="rounded-lg bg-red-500/20 border border-red-500/30 py-1.5 px-1 min-w-0">
                     <div className="text-[10px] font-bold text-red-300">Red</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
                       ₹{livePeriodVolume.red}
                     </div>
                   </div>
-                  <div className="rounded-lg bg-amber-500/20 border border-amber-500/30 py-1.5 px-1">
+                  <div className="rounded-lg bg-amber-500/20 border border-amber-500/30 py-1.5 px-1 min-w-0">
                     <div className="text-[10px] font-bold text-amber-300">Big</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
                       ₹{livePeriodVolume.big}
                     </div>
                   </div>
-                  <div className="rounded-lg bg-blue-500/20 border border-blue-500/30 py-1.5 px-1">
+                  <div className="rounded-lg bg-blue-500/20 border border-blue-500/30 py-1.5 px-1 min-w-0">
                     <div className="text-[10px] font-bold text-blue-300">Small</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
                       ₹{livePeriodVolume.small}
                     </div>
                   </div>
@@ -872,16 +889,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <div className="grid grid-cols-2 gap-2 pt-0.5">
                           <button
                             type="button"
-                            onClick={() => onProcessRequest(req.id, 'approve')}
-                            className="h-9 rounded-xl bg-[#17B15E] hover:bg-[#129A50] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
+                            disabled={processingReqId === req.id}
+                            onClick={() => handleRequestAction(req.id, 'approve')}
+                            className="h-9 rounded-xl bg-[#17B15E] hover:bg-[#129A50] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
                           >
                             <CheckCircle2 className="w-4 h-4" />
-                            <span>Approve</span>
+                            <span>
+                              {processingReqId === req.id ? 'Processing...' : 'Approve'}
+                            </span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => onProcessRequest(req.id, 'reject')}
-                            className="h-9 rounded-xl bg-[#EE3E3E] hover:bg-[#D92626] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
+                            disabled={processingReqId === req.id}
+                            onClick={() => handleRequestAction(req.id, 'reject')}
+                            className="h-9 rounded-xl bg-[#EE3E3E] hover:bg-[#D92626] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
                           >
                             <XCircle className="w-4 h-4" />
                             <span>Reject</span>

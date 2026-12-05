@@ -589,40 +589,46 @@ export async function rollRoundAndSettleInFirestore(params: {
   const modeRef = doc(db, 'gameState', mode);
 
   // Step 1: Atomically lock/fetch the canonical RoundResult in Firestore
-  const roundResult = await runTransaction(db, async (tx) => {
-    const snap = await tx.get(modeRef);
-    const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
-    const existingHistory = Array.isArray(data.history) ? data.history : [];
+  let roundResult: RoundResult;
+  try {
+    roundResult = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(modeRef);
+      const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
+      const existingHistory = Array.isArray(data.history) ? data.history : [];
 
-    const existing = existingHistory.find((r) => r.period === finishedPeriod);
-    if (existing) {
-      // Another phone already rolled this exact period — reuse canonical result!
-      if (data.periodId !== nextPeriod) {
-        tx.update(modeRef, { periodId: nextPeriod, updatedAt: nowMs });
+      const existing = existingHistory.find((r) => r.period === finishedPeriod);
+      if (existing) {
+        // Another phone already rolled this exact period — reuse canonical result!
+        if (data.periodId !== nextPeriod) {
+          tx.update(modeRef, { periodId: nextPeriod, updatedAt: nowMs });
+        }
+        return existing;
       }
-      return existing;
-    }
 
-    const forcedNum =
-      typeof data.forcedNextNumber === 'number' &&
-      data.forcedNextNumber >= 0 &&
-      data.forcedNextNumber <= 9
-        ? data.forcedNextNumber
-        : null;
+      const forcedNum =
+        typeof data.forcedNextNumber === 'number' &&
+        data.forcedNextNumber >= 0 &&
+        data.forcedNextNumber <= 9
+          ? data.forcedNextNumber
+          : null;
 
-    const generated = generateRoundResult(mode, finishedPeriod, nowMs, forcedNum);
-    const updatedHistory = [generated, ...existingHistory].slice(0, 60);
+      const generated = generateRoundResult(mode, finishedPeriod, nowMs, forcedNum);
+      const updatedHistory = [generated, ...existingHistory].slice(0, 60);
 
-    tx.set(modeRef, {
-      mode,
-      periodId: nextPeriod,
-      forcedNextNumber: null,
-      history: updatedHistory,
-      updatedAt: nowMs,
+      tx.set(modeRef, {
+        mode,
+        periodId: nextPeriod,
+        forcedNextNumber: null,
+        history: updatedHistory,
+        updatedAt: nowMs,
+      });
+
+      return generated;
     });
-
-    return generated;
-  });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.WRITE, `gameState/${mode}`);
+    throw error;
+  }
 
   // Step 2: Query pending bets for this mode and settle each atomically
   let myTotalBet = 0;
@@ -709,7 +715,8 @@ export async function rollRoundAndSettleInFirestore(params: {
           }
           if (
             currentUserMobile &&
-            settledOutcome.settled.userId === currentUserMobile
+            settledOutcome.settled.userId === currentUserMobile &&
+            settledOutcome.settled.period === finishedPeriod
           ) {
             myTotalBet = roundCurrency(
               myTotalBet + settledOutcome.settled.totalAmount
@@ -722,6 +729,27 @@ export async function rollRoundAndSettleInFirestore(params: {
         }
       } catch (err) {
         reportFirestoreError(err, OperationType.UPDATE, `bets/${candidate.id}`);
+      }
+    }
+
+    // Fallback for multi-device sync: if another phone already settled this user's bet
+    // for finishedPeriod milliseconds earlier, still fetch its settled outcome for local ResultModal & sound
+    if (currentUserMobile && myCount === 0) {
+      const mySettledQ = query(
+        collection(db, 'bets'),
+        where('userId', '==', currentUserMobile),
+        where('mode', '==', mode),
+        where('period', '==', finishedPeriod),
+        limit(50)
+      );
+      const mySettledSnap = await getDocs(mySettledQ);
+      for (const d of mySettledSnap.docs) {
+        const b = d.data() as UserBet;
+        if (b.status !== 'pending') {
+          myTotalBet = roundCurrency(myTotalBet + b.totalAmount);
+          myTotalPayout = roundCurrency(myTotalPayout + b.payout);
+          myCount += 1;
+        }
       }
     }
   } catch (err) {
@@ -741,7 +769,7 @@ export async function rollRoundAndSettleInFirestore(params: {
 export async function setForcedNumberInFirestore(
   mode: GameModeId,
   forcedNextNumber: number | null
-): Promise<void> {
+): Promise<boolean> {
   const modeRef = doc(db, 'gameState', mode);
   try {
     await setDoc(
@@ -753,8 +781,10 @@ export async function setForcedNumberInFirestore(
       },
       { merge: true }
     );
+    return true;
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `gameState/${mode}`);
+    return false;
   }
 }
 
@@ -779,6 +809,7 @@ export async function submitPaymentRequestInFirestore(params: {
       const userSnap = await tx.get(userRef);
       if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
       const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
+      if (user.status === 'blocked') throw new Error('USER_BLOCKED');
 
       let balanceAfter = user.balance;
       if (type === 'withdraw') {
@@ -821,6 +852,9 @@ export async function submitPaymentRequestInFirestore(params: {
 
     return { ok: true };
   } catch (error) {
+    if (error instanceof Error && error.message === 'USER_BLOCKED') {
+      return { ok: false, error: 'Your account is blocked.' };
+    }
     if (error instanceof Error && error.message === 'INSUFFICIENT_BALANCE') {
       return { ok: false, error: 'Insufficient wallet balance for withdrawal.' };
     }
@@ -1018,6 +1052,7 @@ export async function claimCheckInInFirestore(
       const snap = await tx.get(userRef);
       if (!snap.exists()) return false;
       const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      if (u.status === 'blocked') return false;
       if (u.activity.lastCheckInDate === todayStr) return false;
 
       const nextStreak =
@@ -1031,7 +1066,7 @@ export async function claimCheckInInFirestore(
           lastCheckInDate: todayStr,
         },
       });
-      const txId = `tx-checkin-${now}`;
+      const txId = `tx-checkin-${mobile}-${now}`;
       const txDoc: FirestoreTransactionDoc = {
         id: txId,
         userId: mobile,
@@ -1064,6 +1099,7 @@ export async function claimMissionInFirestore(
       const snap = await tx.get(userRef);
       if (!snap.exists()) return false;
       const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      if (u.status === 'blocked') return false;
       if (u.activity.claimedMissions.includes(missionId)) return false;
 
       const nextBal = roundCurrency(u.balance + reward);
@@ -1074,7 +1110,7 @@ export async function claimMissionInFirestore(
           claimedMissions: [...u.activity.claimedMissions, missionId],
         },
       });
-      const txId = `tx-mission-${missionId}-${now}`;
+      const txId = `tx-mission-${mobile}-${missionId}-${now}`;
       const txDoc: FirestoreTransactionDoc = {
         id: txId,
         userId: mobile,

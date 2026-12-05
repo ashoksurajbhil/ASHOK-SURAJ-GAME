@@ -122,7 +122,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
               <div className="flex items-center justify-between text-xs text-slate-500">
                 <span>Wallet Balance</span>
                 <span className="font-mono-num font-bold text-slate-900">
-                  {formatINR(balance)}
+                  {formatINR(safeBalance)}
                 </span>
               </div>
 
@@ -183,7 +183,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                   <input
                     type="number"
                     min={100}
-                    max={isDeposit ? 500000 : balance}
+                    max={isDeposit ? 500000 : safeBalance}
                     value={amountStr}
                     onChange={(e) => setAmountStr(e.target.value)}
                     className="w-full h-11 pl-8 pr-4 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
@@ -218,7 +218,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                 </span>
               </div>
 
-              {!isDeposit && numericAmount > balance && (
+              {!isDeposit && numericAmount > safeBalance && (
                 <div className="flex items-center gap-2 text-xs font-semibold text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>Withdraw amount exceeds your wallet balance.</span>

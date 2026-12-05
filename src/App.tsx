@@ -67,6 +67,7 @@ import { PromotionView } from './components/PromotionView';
 import { WalletView } from './components/WalletView';
 import { AccountView } from './components/AccountView';
 import { BottomNav } from './components/BottomNav';
+import { BrandLogo } from './components/BrandLogo';
 
 const DEVICE_SESSION_KEY = 'wingo_pro_device_session_v3';
 
@@ -638,7 +639,11 @@ export default function App() {
   // ============================================================================
   const handleSetForcedResult = useCallback(
     async (mode: GameModeId, number: number | null) => {
-      await setForcedNumberInFirestore(mode, number);
+      const ok = await setForcedNumberInFirestore(mode, number);
+      if (!ok) {
+        showToast('Could not update result lock in Firebase. Please retry.', 'info');
+        return;
+      }
       soundEngine.playClick();
       showToast(
         number !== null
@@ -818,8 +823,10 @@ export default function App() {
   if (session.currentUserMobile && !currentUser && !usersLoaded) {
     return (
       <div className="min-h-screen bg-[#11131A] flex justify-center">
-        <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] flex flex-col items-center justify-center p-6 text-center">
-          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#F95959] to-[#E52B2B] animate-pulse shadow-lg" />
+        <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] flex flex-col items-center justify-center p-6 text-center overflow-x-hidden">
+          <div className="p-1 rounded-full bg-gradient-to-br from-[#F95959] to-[#E52B2B] shadow-lg animate-pulse">
+            <BrandLogo alt={siteConfig.siteName} sizeClass="w-14 h-14" />
+          </div>
           <p className="mt-4 text-sm font-extrabold text-slate-800">
             {siteConfig.siteName}
           </p>

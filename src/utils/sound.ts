@@ -91,10 +91,19 @@ class SoundEngine {
 
     const onUserGesture = () => {
       this.unlock();
-      if (this.ctx && this.ctx.state === 'running' && this.unlocked) {
-        gestureEvents.forEach((evt) =>
-          window.removeEventListener(evt, onUserGesture, true)
-        );
+      const ctx = this.ctx;
+      if (!ctx) return;
+      const detachIfRunning = () => {
+        if (ctx.state === 'running' && this.unlocked) {
+          gestureEvents.forEach((evt) =>
+            window.removeEventListener(evt, onUserGesture, true)
+          );
+        }
+      };
+      if (ctx.state === 'running') {
+        detachIfRunning();
+      } else {
+        ctx.resume().then(detachIfRunning).catch(() => {});
       }
     };
 

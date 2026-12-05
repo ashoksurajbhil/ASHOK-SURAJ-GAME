@@ -135,7 +135,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   return (
     <div className="min-h-screen bg-[#11131A] flex justify-center">
-      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] flex flex-col">
+      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] flex flex-col overflow-x-hidden">
         {/* Red-and-White Gaming Header */}
         <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-5 pt-4 pb-10 rounded-b-[28px] text-white relative overflow-hidden">
           <div
