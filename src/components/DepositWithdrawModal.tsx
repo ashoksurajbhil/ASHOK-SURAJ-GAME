@@ -34,25 +34,35 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
 }) => {
   const [amountStr, setAmountStr] = useState('1000');
   const [reference, setReference] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (mode) {
       setAmountStr(mode === 'deposit' ? '1000' : '500');
       setReference('');
+      setSubmitting(false);
     }
   }, [mode]);
 
-  const numericAmount = Number(amountStr) || 0;
+  const parsedRaw = Number(amountStr);
+  const numericAmount =
+    Number.isFinite(parsedRaw) && parsedRaw > 0
+      ? Math.round((parsedRaw + Number.EPSILON) * 100) / 100
+      : 0;
+  const safeBalance = Number.isFinite(balance) ? Math.max(0, balance) : 0;
   const isDeposit = mode === 'deposit';
   const trimmedRef = reference.trim();
   const invalid =
+    submitting ||
     numericAmount < 100 ||
-    (!isDeposit && numericAmount > balance) ||
+    numericAmount > 500000 ||
+    (!isDeposit && numericAmount > safeBalance) ||
     trimmedRef.length < 4;
 
   const handleConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!mode || invalid) return;
+    setSubmitting(true);
     onSubmitRequest(mode, numericAmount, trimmedRef);
     onClose();
   };

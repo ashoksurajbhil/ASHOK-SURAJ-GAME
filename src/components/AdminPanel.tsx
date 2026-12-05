@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Crown,
   LayoutDashboard,
@@ -90,10 +90,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Requests tab state
   const [requestFilter, setRequestFilter] = useState<'pending' | 'processed'>('pending');
 
-  // Settings tab state
+  // Settings tab state (synced cleanly if siteConfig resets or changes)
   const [draftSiteName, setDraftSiteName] = useState(siteConfig.siteName);
   const [draftAnnouncement, setDraftAnnouncement] = useState(siteConfig.announcement);
   const [draftWelcomeBonus, setDraftWelcomeBonus] = useState(String(siteConfig.welcomeBonus));
+
+  useEffect(() => {
+    setDraftSiteName(siteConfig.siteName);
+    setDraftAnnouncement(siteConfig.announcement);
+    setDraftWelcomeBonus(String(siteConfig.welcomeBonus));
+  }, [siteConfig]);
 
   // Period info for controlMode
   const controlPeriodInfo = useMemo(
@@ -182,8 +188,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const lockedNumber = forcedResults[controlMode];
 
   const handleConfirmAdjust = (userId: string, mode: 'add' | 'deduct') => {
-    const amt = Number(adjustAmount);
-    if (!Number.isFinite(amt) || amt <= 0) return;
+    const raw = Number(adjustAmount);
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    const amt = Math.round((raw + Number.EPSILON) * 100) / 100;
     onAdjustUserBalance(userId, mode === 'add' ? amt : -amt);
     setAdjustTarget(null);
   };
@@ -191,7 +198,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleSaveSettingsSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedName = draftSiteName.trim() || 'WinGoPro';
-    const cleanedBonus = Math.max(0, Number(draftWelcomeBonus) || 0);
+    const rawBonus = Number(draftWelcomeBonus);
+    const cleanedBonus =
+      Number.isFinite(rawBonus) && rawBonus >= 0
+        ? Math.min(100000, Math.round((rawBonus + Number.EPSILON) * 100) / 100)
+        : 0;
     onSaveSiteConfig({
       siteName: cleanedName,
       announcement: draftAnnouncement.trim(),

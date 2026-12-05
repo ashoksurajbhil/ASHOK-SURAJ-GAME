@@ -26,6 +26,8 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
   language,
 }) => {
   const isLocked = timeLeft <= 5 && timeLeft > 0;
+  const isLockedRef = useRef<boolean>(isLocked);
+  isLockedRef.current = isLocked;
   const [randomHighlight, setRandomHighlight] = useState<number | null>(null);
   const [isSpinning, setIsSpinning] = useState(false);
   const spinTimerRef = useRef<number | null>(null);
@@ -45,13 +47,18 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
   }, [isLocked, isSpinning]);
 
   const handleRandomPick = () => {
-    if (isLocked || isSpinning) return;
+    if (isLockedRef.current || isSpinning) return;
     setIsSpinning(true);
     let step = 0;
     const totalSteps = 12;
     const targetNum = Math.floor(Math.random() * 10);
 
     const tick = () => {
+      if (isLockedRef.current) {
+        setIsSpinning(false);
+        setRandomHighlight(null);
+        return;
+      }
       step++;
       if (step < totalSteps) {
         setRandomHighlight(Math.floor(Math.random() * 10));
@@ -61,6 +68,7 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
         spinTimerRef.current = window.setTimeout(() => {
           setIsSpinning(false);
           setRandomHighlight(null);
+          if (isLockedRef.current) return;
           onOpenBetSlip({
             category: 'number',
             value: targetNum,

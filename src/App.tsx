@@ -25,6 +25,7 @@ import {
   INITIAL_MARQUEE_WINNERS,
   MODE_MAP,
   PLATFORM_FEE_RATE,
+  roundCurrency,
   seedInitialHistory,
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
@@ -165,10 +166,14 @@ function loadState(): PersistedState {
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     const fallback = createInitialState();
 
-    // Ensure built-in admin account always exists
-    let users = Array.isArray(parsed.users) && parsed.users.length > 0
+    // Ensure built-in admin account always exists and sanitize all balances against NaN/negative
+    let users = (Array.isArray(parsed.users) && parsed.users.length > 0
       ? parsed.users
-      : fallback.users;
+      : fallback.users
+    ).map((u) => ({
+      ...u,
+      balance: roundCurrency(Math.max(0, Number.isFinite(u.balance) ? u.balance : 0)),
+    }));
     if (!users.some((u) => u.mobile === '9999999999')) {
       users = [fallback.users[0], ...users];
     }
@@ -228,6 +233,8 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
+  const stateRef = useRef<PersistedState>(state);
+  stateRef.current = state;
 
   const lastPeriodMapRef = useRef<Record<GameModeId, string>>({
     '30s': getPeriodInfoForTime('30s', Date.now()).period,
@@ -240,6 +247,16 @@ export default function App() {
     () => state.users.find((u) => u.id === state.currentUserId) ?? null,
     [state.users, state.currentUserId]
   );
+
+  // Immediately enforce logout if the active user gets blocked
+  useEffect(() => {
+    if (currentUser && currentUser.status === 'blocked') {
+      setState((prev) => ({ ...prev, currentUserId: null }));
+      setAdminViewOpen(false);
+      setBetSelection(null);
+      setWalletModalMode(null);
+    }
+  }, [currentUser]);
 
   // Sync document title with Admin site name
   useEffect(() => {
@@ -319,129 +336,130 @@ export default function App() {
       }
 
       if (rolledModes.length > 0) {
+        const prev = stateRef.current;
+        const nextHistory = { ...prev.historyByMode };
+        const nextForced = { ...prev.forcedResults };
+        let nextUsers = [...prev.users];
+        let nextBets = [...prev.allBets];
+        const newTxs: WalletTransaction[] = [];
         let popupForCurrentUser: ResultPopupData | null = null;
         const newMarqueeWins: string[] = [];
 
-        setState((prev) => {
-          const nextHistory = { ...prev.historyByMode };
-          const nextForced = { ...prev.forcedResults };
-          let nextUsers = [...prev.users];
-          let nextBets = [...prev.allBets];
-          const newTxs: WalletTransaction[] = [];
+        for (const { mode, finishedPeriod } of rolledModes) {
+          const existingList = nextHistory[mode] ?? [];
+          const alreadyExists = existingList.some((r) => r.period === finishedPeriod);
 
-          for (const { mode, finishedPeriod } of rolledModes) {
-            const existingList = nextHistory[mode] ?? [];
-            const alreadyExists = existingList.some((r) => r.period === finishedPeriod);
+          // Use Admin-locked forced result if set, then immediately reset to Auto/Random for next round
+          const forcedNum = nextForced[mode];
+          const roundResult = alreadyExists
+            ? existingList.find((r) => r.period === finishedPeriod)!
+            : generateRoundResult(mode, finishedPeriod, currentNow, forcedNum);
 
-            // Use Admin-locked forced result if set, then reset to Auto/Random for subsequent round
-            const forcedNum = nextForced[mode];
-            const roundResult = alreadyExists
-              ? existingList.find((r) => r.period === finishedPeriod)!
-              : generateRoundResult(mode, finishedPeriod, currentNow, forcedNum);
+          if (!alreadyExists) {
+            nextHistory[mode] = [roundResult, ...existingList].slice(0, 100);
+          }
+          nextForced[mode] = null;
 
-            if (!alreadyExists) {
-              nextHistory[mode] = [roundResult, ...existingList].slice(0, 100);
-            }
-            nextForced[mode] = null;
+          // Find all pending bets across ALL users for this mode & finishedPeriod
+          const matchingPending = nextBets.filter(
+            (b) =>
+              b.status === 'pending' &&
+              b.mode === mode &&
+              b.period <= finishedPeriod
+          );
 
-            // Find all pending bets across ALL users for this mode & finishedPeriod
-            const matchingPending = nextBets.filter(
-              (b) =>
-                b.status === 'pending' &&
-                b.mode === mode &&
-                b.period <= finishedPeriod
-            );
+          if (matchingPending.length > 0) {
+            const userRoundStats: Record<
+              string,
+              { totalBet: number; totalPayout: number; count: number }
+            > = {};
 
-            if (matchingPending.length > 0) {
-              // Group settlements by userId
-              const userRoundStats: Record<
-                string,
-                { totalBet: number; totalPayout: number; count: number }
-              > = {};
-
-              nextBets = nextBets.map((bet) => {
-                if (
-                  bet.status === 'pending' &&
-                  bet.mode === mode &&
-                  bet.period <= finishedPeriod
-                ) {
-                  const settled = evaluateBet(bet, roundResult);
-                  if (!userRoundStats[settled.userId]) {
-                    userRoundStats[settled.userId] = {
-                      totalBet: 0,
-                      totalPayout: 0,
-                      count: 0,
-                    };
-                  }
-                  userRoundStats[settled.userId].totalBet += settled.totalAmount;
-                  userRoundStats[settled.userId].totalPayout += settled.payout;
-                  userRoundStats[settled.userId].count += 1;
-                  return settled;
+            nextBets = nextBets.map((bet) => {
+              if (
+                bet.status === 'pending' &&
+                bet.mode === mode &&
+                bet.period <= finishedPeriod
+              ) {
+                const settled = evaluateBet(bet, roundResult);
+                if (!userRoundStats[settled.userId]) {
+                  userRoundStats[settled.userId] = {
+                    totalBet: 0,
+                    totalPayout: 0,
+                    count: 0,
+                  };
                 }
-                return bet;
-              });
-
-              // Credit winnings to each winning user
-              nextUsers = nextUsers.map((u) => {
-                const stats = userRoundStats[u.id];
-                if (!stats || stats.totalPayout <= 0) return u;
-                const nextBal = Number((u.balance + stats.totalPayout).toFixed(2));
-                newTxs.push({
-                  id: `tx-win-${u.id}-${mode}-${finishedPeriod}-${Math.random()
-                    .toString(36)
-                    .slice(2, 6)}`,
-                  userId: u.id,
-                  type: 'win',
-                  amount: stats.totalPayout,
-                  balanceAfter: nextBal,
-                  title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
-                  subtitle: `Period ${finishedPeriod} · Result ${roundResult.number}`,
-                  timestamp: currentNow,
-                });
-                newMarqueeWins.push(
-                  `${u.nickname} won ${formatINR(stats.totalPayout)} in ${MODE_MAP[mode].label}`
+                userRoundStats[settled.userId].totalBet = roundCurrency(
+                  userRoundStats[settled.userId].totalBet + settled.totalAmount
                 );
-                return { ...u, balance: nextBal };
-              });
-
-              // Prepare popup if current logged-in user participated
-              if (prev.currentUserId && userRoundStats[prev.currentUserId]) {
-                const myStats = userRoundStats[prev.currentUserId];
-                popupForCurrentUser = {
-                  period: finishedPeriod,
-                  mode,
-                  result: roundResult,
-                  totalBet: myStats.totalBet,
-                  totalPayout: myStats.totalPayout,
-                  netProfit: Number((myStats.totalPayout - myStats.totalBet).toFixed(2)),
-                  isWin: myStats.totalPayout > 0,
-                  betsCount: myStats.count,
-                };
+                userRoundStats[settled.userId].totalPayout = roundCurrency(
+                  userRoundStats[settled.userId].totalPayout + settled.payout
+                );
+                userRoundStats[settled.userId].count += 1;
+                return settled;
               }
+              return bet;
+            });
+
+            // Credit winnings cleanly to each winning user
+            nextUsers = nextUsers.map((u) => {
+              const stats = userRoundStats[u.id];
+              if (!stats || stats.totalPayout <= 0) return u;
+              const nextBal = roundCurrency(u.balance + stats.totalPayout);
+              newTxs.push({
+                id: `tx-win-${u.id}-${mode}-${finishedPeriod}-${Math.random()
+                  .toString(36)
+                  .slice(2, 6)}`,
+                userId: u.id,
+                type: 'win',
+                amount: stats.totalPayout,
+                balanceAfter: nextBal,
+                title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
+                subtitle: `Period ${finishedPeriod} · Result ${roundResult.number}`,
+                timestamp: currentNow,
+              });
+              newMarqueeWins.push(
+                `${u.nickname} won ${formatINR(stats.totalPayout)} in ${MODE_MAP[mode].label}`
+              );
+              return { ...u, balance: nextBal };
+            });
+
+            if (prev.currentUserId && userRoundStats[prev.currentUserId]) {
+              const myStats = userRoundStats[prev.currentUserId];
+              popupForCurrentUser = {
+                period: finishedPeriod,
+                mode,
+                result: roundResult,
+                totalBet: myStats.totalBet,
+                totalPayout: myStats.totalPayout,
+                netProfit: roundCurrency(myStats.totalPayout - myStats.totalBet),
+                isWin: myStats.totalPayout > 0,
+                betsCount: myStats.count,
+              };
             }
           }
+        }
 
-          return {
-            ...prev,
-            users: nextUsers,
-            historyByMode: nextHistory,
-            forcedResults: nextForced,
-            allBets: nextBets,
-            transactions:
-              newTxs.length > 0
-                ? [...newTxs, ...prev.transactions].slice(0, 250)
-                : prev.transactions,
-          };
-        });
+        const nextState: PersistedState = {
+          ...prev,
+          users: nextUsers,
+          historyByMode: nextHistory,
+          forcedResults: nextForced,
+          allBets: nextBets,
+          transactions:
+            newTxs.length > 0
+              ? [...newTxs, ...prev.transactions].slice(0, 250)
+              : prev.transactions,
+        };
+        stateRef.current = nextState;
+        setState(nextState);
 
         if (newMarqueeWins.length > 0) {
-          setRecentWinMarquee((prev) => [...newMarqueeWins, ...prev].slice(0, 10));
+          setRecentWinMarquee((curr) => [...newMarqueeWins, ...curr].slice(0, 10));
         }
 
         if (popupForCurrentUser && !adminViewOpenRef.current) {
-          const finalPopup = popupForCurrentUser as ResultPopupData;
-          setResultPopup(finalPopup);
-          if (finalPopup.isWin) {
+          setResultPopup(popupForCurrentUser);
+          if (popupForCurrentUser.isWin) {
             soundEngine.playWin();
           } else {
             soundEngine.playLoss();
@@ -578,8 +596,10 @@ export default function App() {
       quantity: number;
       multiplier: number;
     }) => {
-      if (!currentUser) return;
-      if (currentUser.status === 'blocked') {
+      const prev = stateRef.current;
+      const latestUser = prev.users.find((u) => u.id === prev.currentUserId);
+      if (!latestUser) return;
+      if (latestUser.status === 'blocked') {
         showToast('Your account is blocked and cannot place bets.', 'info');
         setBetSelection(null);
         return;
@@ -592,20 +612,24 @@ export default function App() {
         return;
       }
 
-      const totalAmount = unitAmount * quantity * multiplier;
-      if (totalAmount > currentUser.balance) {
+      const totalAmount = roundCurrency(unitAmount * quantity * multiplier);
+      if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+        showToast('Invalid bet amount.', 'info');
+        return;
+      }
+      if (totalAmount > latestUser.balance) {
         showToast('Insufficient wallet balance.', 'info');
         return;
       }
 
-      const fee = Number((totalAmount * PLATFORM_FEE_RATE).toFixed(2));
-      const contractAmount = Number((totalAmount - fee).toFixed(2));
+      const fee = roundCurrency(totalAmount * PLATFORM_FEE_RATE);
+      const contractAmount = roundCurrency(totalAmount - fee);
       const now = Date.now();
       const orderNumber = `WG${now}${Math.floor(100 + Math.random() * 900)}`;
 
       const newBet: UserBet = {
         id: `bet-${now}-${Math.random().toString(36).slice(2, 7)}`,
-        userId: currentUser.id,
+        userId: latestUser.id,
         orderNumber,
         period: currentInfo.period,
         mode: activeMode,
@@ -622,82 +646,97 @@ export default function App() {
         createdAt: now,
       };
 
-      setState((prev) => {
-        const nextBalance = Number((currentUser.balance - totalAmount).toFixed(2));
-        const tx: WalletTransaction = {
-          id: `tx-bet-${now}-${Math.random().toString(36).slice(2, 5)}`,
-          userId: currentUser.id,
-          type: 'bet',
-          amount: -totalAmount,
-          balanceAfter: nextBalance,
-          title: `Bet on ${selection.label}`,
-          subtitle: `${MODE_MAP[activeMode].label} · ${currentInfo.period}`,
-          timestamp: now,
-        };
-        return {
-          ...prev,
-          users: prev.users.map((u) =>
-            u.id === currentUser.id ? { ...u, balance: nextBalance } : u
-          ),
-          allBets: [newBet, ...prev.allBets].slice(0, 300),
-          transactions: [tx, ...prev.transactions].slice(0, 250),
-        };
-      });
+      const nextBalance = roundCurrency(Math.max(0, latestUser.balance - totalAmount));
+      const tx: WalletTransaction = {
+        id: `tx-bet-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        userId: latestUser.id,
+        type: 'bet',
+        amount: -totalAmount,
+        balanceAfter: nextBalance,
+        title: `Bet on ${selection.label}`,
+        subtitle: `${MODE_MAP[activeMode].label} · ${currentInfo.period}`,
+        timestamp: now,
+      };
+
+      const nextState: PersistedState = {
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === latestUser.id ? { ...u, balance: nextBalance } : u
+        ),
+        allBets: [newBet, ...prev.allBets].slice(0, 300),
+        transactions: [tx, ...prev.transactions].slice(0, 250),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
 
       soundEngine.playBetConfirm();
       setBetSelection(null);
-      showToast(`Bet placed: ${formatINR(totalAmount)} on ${selection.label}`);
+      showToast(
+        `Bet placed: ${formatINR(totalAmount)} (Contract ${formatINR(contractAmount)}) on ${selection.label}`
+      );
     },
-    [activeMode, currentUser, showToast]
+    [activeMode, showToast]
   );
 
   // PLAYER DEPOSIT / WITHDRAW REQUEST SUBMISSION
   const handleSubmitPaymentRequest = useCallback(
-    (type: 'deposit' | 'withdraw', amount: number, reference: string) => {
-      if (!currentUser) return;
-      const now = Date.now();
+    (type: 'deposit' | 'withdraw', rawAmount: number, reference: string) => {
+      const prev = stateRef.current;
+      const latestUser = prev.users.find((u) => u.id === prev.currentUserId);
+      if (!latestUser) return;
 
+      const amount = roundCurrency(rawAmount);
+      if (!Number.isFinite(amount) || amount < 100) {
+        showToast('Minimum request amount is ₹100.', 'info');
+        return;
+      }
+      if (type === 'withdraw' && amount > latestUser.balance) {
+        showToast('Insufficient wallet balance for withdrawal.', 'info');
+        return;
+      }
+
+      const now = Date.now();
       const newRequest: PaymentRequest = {
         id: `req-${now}-${Math.random().toString(36).slice(2, 6)}`,
-        userId: currentUser.id,
-        userUid: currentUser.uid,
-        userMobile: currentUser.mobile,
+        userId: latestUser.id,
+        userUid: latestUser.uid,
+        userMobile: latestUser.mobile,
         type,
         amount,
-        reference,
+        reference: reference.trim(),
         status: 'pending',
         createdAt: now,
       };
 
-      setState((prev) => {
-        let nextUsers = prev.users;
-        let nextTxs = prev.transactions;
+      let nextUsers = prev.users;
+      let nextTxs = prev.transactions;
 
-        if (type === 'withdraw') {
-          const nextBal = Number(Math.max(0, currentUser.balance - amount).toFixed(2));
-          nextUsers = prev.users.map((u) =>
-            u.id === currentUser.id ? { ...u, balance: nextBal } : u
-          );
-          const tx: WalletTransaction = {
-            id: `tx-wreq-${now}`,
-            userId: currentUser.id,
-            type: 'withdraw',
-            amount: -amount,
-            balanceAfter: nextBal,
-            title: 'Withdraw Request (Pending)',
-            subtitle: `UPI: ${reference}`,
-            timestamp: now,
-          };
-          nextTxs = [tx, ...prev.transactions].slice(0, 250);
-        }
-
-        return {
-          ...prev,
-          users: nextUsers,
-          transactions: nextTxs,
-          paymentRequests: [newRequest, ...prev.paymentRequests],
+      if (type === 'withdraw') {
+        const nextBal = roundCurrency(Math.max(0, latestUser.balance - amount));
+        nextUsers = prev.users.map((u) =>
+          u.id === latestUser.id ? { ...u, balance: nextBal } : u
+        );
+        const tx: WalletTransaction = {
+          id: `tx-wreq-${now}`,
+          userId: latestUser.id,
+          type: 'withdraw',
+          amount: -amount,
+          balanceAfter: nextBal,
+          title: 'Withdraw Request (Pending)',
+          subtitle: `UPI: ${reference.trim()}`,
+          timestamp: now,
         };
-      });
+        nextTxs = [tx, ...prev.transactions].slice(0, 250);
+      }
+
+      const nextState: PersistedState = {
+        ...prev,
+        users: nextUsers,
+        transactions: nextTxs,
+        paymentRequests: [newRequest, ...prev.paymentRequests],
+      };
+      stateRef.current = nextState;
+      setState(nextState);
 
       soundEngine.playBetConfirm();
       showToast(
@@ -706,120 +745,128 @@ export default function App() {
           : `Withdraw request of ${formatINR(amount)} submitted (Pending approval)`
       );
     },
-    [currentUser, showToast]
+    [showToast]
   );
 
   const handleResetDemoBalance = useCallback(() => {
-    if (!currentUser) return;
+    const prev = stateRef.current;
+    const latestUser = prev.users.find((u) => u.id === prev.currentUserId);
+    if (!latestUser) return;
+
     const now = Date.now();
-    setState((prev) => {
-      const diff = Number((INITIAL_BALANCE - currentUser.balance).toFixed(2));
-      const tx: WalletTransaction = {
-        id: `tx-reset-${now}`,
-        userId: currentUser.id,
-        type: 'reset',
-        amount: diff,
-        balanceAfter: INITIAL_BALANCE,
-        title: 'Demo Balance Reset',
-        subtitle: 'Restored to ₹10,000.00',
-        timestamp: now,
-      };
-      return {
-        ...prev,
-        users: prev.users.map((u) =>
-          u.id === currentUser.id ? { ...u, balance: INITIAL_BALANCE } : u
-        ),
-        transactions: [tx, ...prev.transactions].slice(0, 250),
-      };
-    });
+    const diff = roundCurrency(INITIAL_BALANCE - latestUser.balance);
+    const tx: WalletTransaction = {
+      id: `tx-reset-${now}`,
+      userId: latestUser.id,
+      type: 'reset',
+      amount: diff,
+      balanceAfter: INITIAL_BALANCE,
+      title: 'Demo Balance Reset',
+      subtitle: 'Restored to ₹10,000.00',
+      timestamp: now,
+    };
+    const nextState: PersistedState = {
+      ...prev,
+      users: prev.users.map((u) =>
+        u.id === latestUser.id ? { ...u, balance: INITIAL_BALANCE } : u
+      ),
+      transactions: [tx, ...prev.transactions].slice(0, 250),
+    };
+    stateRef.current = nextState;
+    setState(nextState);
+
     soundEngine.playClick();
     showToast(`Wallet balance reset to ${formatINR(INITIAL_BALANCE)}`);
-  }, [currentUser, showToast]);
+  }, [showToast]);
 
   const handleClaimCheckIn = useCallback(
     (reward: number) => {
-      if (!currentUser) return;
+      const prev = stateRef.current;
+      const user = prev.users.find((u) => u.id === prev.currentUserId);
       const todayStr = new Date().toISOString().slice(0, 10);
+      if (!user || user.activity.lastCheckInDate === todayStr) return;
+
       const now = Date.now();
-      setState((prev) => {
-        const user = prev.users.find((u) => u.id === currentUser.id);
-        if (!user || user.activity.lastCheckInDate === todayStr) return prev;
-        const nextStreak =
-          user.activity.checkInStreak >= 7 ? 1 : user.activity.checkInStreak + 1;
-        const nextBalance = Number((user.balance + reward).toFixed(2));
-        const tx: WalletTransaction = {
-          id: `tx-checkin-${now}`,
-          userId: user.id,
-          type: 'bonus',
-          amount: reward,
-          balanceAfter: nextBalance,
-          title: `Day ${nextStreak} Attendance Bonus`,
-          subtitle: 'Daily check-in reward',
-          timestamp: now,
-        };
-        return {
-          ...prev,
-          users: prev.users.map((u) =>
-            u.id === user.id
-              ? {
-                  ...u,
-                  balance: nextBalance,
-                  activity: {
-                    ...u.activity,
-                    checkInStreak: nextStreak,
-                    lastCheckInDate: todayStr,
-                  },
-                }
-              : u
-          ),
-          transactions: [tx, ...prev.transactions].slice(0, 250),
-        };
-      });
+      const nextStreak =
+        user.activity.checkInStreak >= 7 ? 1 : user.activity.checkInStreak + 1;
+      const nextBalance = roundCurrency(user.balance + reward);
+      const tx: WalletTransaction = {
+        id: `tx-checkin-${now}`,
+        userId: user.id,
+        type: 'bonus',
+        amount: reward,
+        balanceAfter: nextBalance,
+        title: `Day ${nextStreak} Attendance Bonus`,
+        subtitle: 'Daily check-in reward',
+        timestamp: now,
+      };
+      const nextState: PersistedState = {
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === user.id
+            ? {
+                ...u,
+                balance: nextBalance,
+                activity: {
+                  ...u.activity,
+                  checkInStreak: nextStreak,
+                  lastCheckInDate: todayStr,
+                },
+              }
+            : u
+        ),
+        transactions: [tx, ...prev.transactions].slice(0, 250),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+
       soundEngine.playWin();
       showToast(`Check-in claimed! +${formatINR(reward)} added to wallet`);
     },
-    [currentUser, showToast]
+    [showToast]
   );
 
   const handleClaimMission = useCallback(
     (missionId: string, reward: number, title: string) => {
-      if (!currentUser) return;
+      const prev = stateRef.current;
+      const user = prev.users.find((u) => u.id === prev.currentUserId);
+      if (!user || user.activity.claimedMissions.includes(missionId)) return;
+
       const now = Date.now();
-      setState((prev) => {
-        const user = prev.users.find((u) => u.id === currentUser.id);
-        if (!user || user.activity.claimedMissions.includes(missionId)) return prev;
-        const nextBalance = Number((user.balance + reward).toFixed(2));
-        const tx: WalletTransaction = {
-          id: `tx-mission-${now}`,
-          userId: user.id,
-          type: 'bonus',
-          amount: reward,
-          balanceAfter: nextBalance,
-          title: `Mission: ${title}`,
-          subtitle: 'Activity milestone reward',
-          timestamp: now,
-        };
-        return {
-          ...prev,
-          users: prev.users.map((u) =>
-            u.id === user.id
-              ? {
-                  ...u,
-                  balance: nextBalance,
-                  activity: {
-                    ...u.activity,
-                    claimedMissions: [...u.activity.claimedMissions, missionId],
-                  },
-                }
-              : u
-          ),
-          transactions: [tx, ...prev.transactions].slice(0, 250),
-        };
-      });
+      const nextBalance = roundCurrency(user.balance + reward);
+      const tx: WalletTransaction = {
+        id: `tx-mission-${now}`,
+        userId: user.id,
+        type: 'bonus',
+        amount: reward,
+        balanceAfter: nextBalance,
+        title: `Mission: ${title}`,
+        subtitle: 'Activity milestone reward',
+        timestamp: now,
+      };
+      const nextState: PersistedState = {
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === user.id
+            ? {
+                ...u,
+                balance: nextBalance,
+                activity: {
+                  ...u.activity,
+                  claimedMissions: [...u.activity.claimedMissions, missionId],
+                },
+              }
+            : u
+        ),
+        transactions: [tx, ...prev.transactions].slice(0, 250),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+
       soundEngine.playWin();
       showToast(`Mission reward claimed! +${formatINR(reward)}`);
     },
-    [currentUser, showToast]
+    [showToast]
   );
 
   // ADMIN HANDLERS
@@ -841,36 +888,42 @@ export default function App() {
   );
 
   const handleAdjustUserBalance = useCallback(
-    (userId: string, delta: number) => {
+    (userId: string, rawDelta: number) => {
+      if (!Number.isFinite(rawDelta) || rawDelta === 0) return;
+      const delta = roundCurrency(rawDelta);
+      const prev = stateRef.current;
+      const target = prev.users.find((u) => u.id === userId);
+      if (!target) return;
+
       const now = Date.now();
-      setState((prev) => {
-        const target = prev.users.find((u) => u.id === userId);
-        if (!target) return prev;
-        const nextBal = Number(Math.max(0, target.balance + delta).toFixed(2));
-        const actualDelta = Number((nextBal - target.balance).toFixed(2));
-        const tx: WalletTransaction = {
-          id: `tx-admin-${now}-${Math.random().toString(36).slice(2, 5)}`,
-          userId,
-          type: 'admin_adjust',
-          amount: actualDelta,
-          balanceAfter: nextBal,
-          title: actualDelta >= 0 ? 'Admin Credit' : 'Admin Deduction',
-          subtitle: 'Balance updated by Administrator',
-          timestamp: now,
-        };
-        return {
-          ...prev,
-          users: prev.users.map((u) =>
-            u.id === userId ? { ...u, balance: nextBal } : u
-          ),
-          transactions: [tx, ...prev.transactions].slice(0, 250),
-        };
-      });
+      const nextBal = roundCurrency(Math.max(0, target.balance + delta));
+      const actualDelta = roundCurrency(nextBal - target.balance);
+      const tx: WalletTransaction = {
+        id: `tx-admin-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        userId,
+        type: 'admin_adjust',
+        amount: actualDelta,
+        balanceAfter: nextBal,
+        title: actualDelta >= 0 ? 'Admin Credit' : 'Admin Deduction',
+        subtitle: 'Balance updated by Administrator',
+        timestamp: now,
+      };
+
+      const nextState: PersistedState = {
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === userId ? { ...u, balance: nextBal } : u
+        ),
+        transactions: [tx, ...prev.transactions].slice(0, 250),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+
       soundEngine.playBetConfirm();
       showToast(
-        delta >= 0
-          ? `Added ${formatINR(delta)} to user wallet`
-          : `Deducted ${formatINR(Math.abs(delta))} from user wallet`
+        actualDelta >= 0
+          ? `Added ${formatINR(actualDelta)} to ${target.nickname}'s wallet`
+          : `Deducted ${formatINR(Math.abs(actualDelta))} from ${target.nickname}'s wallet`
       );
     },
     [showToast]
@@ -878,21 +931,26 @@ export default function App() {
 
   const handleToggleBlockUser = useCallback(
     (userId: string) => {
-      let nextStatus: 'active' | 'blocked' = 'blocked';
-      setState((prev) => {
-        const target = prev.users.find((u) => u.id === userId);
-        if (!target || target.id === prev.currentUserId) return prev;
-        nextStatus = target.status === 'blocked' ? 'active' : 'blocked';
-        return {
-          ...prev,
-          users: prev.users.map((u) =>
-            u.id === userId ? { ...u, status: nextStatus } : u
-          ),
-        };
-      });
+      const prev = stateRef.current;
+      const target = prev.users.find((u) => u.id === userId);
+      if (!target || target.id === prev.currentUserId) return;
+      const nextStatus: 'active' | 'blocked' =
+        target.status === 'blocked' ? 'active' : 'blocked';
+
+      const nextState: PersistedState = {
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === userId ? { ...u, status: nextStatus } : u
+        ),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+
       soundEngine.playClick();
       showToast(
-        nextStatus === 'blocked' ? 'User account blocked' : 'User account unblocked',
+        nextStatus === 'blocked'
+          ? `Blocked ${target.nickname} (+91 ${target.mobile})`
+          : `Unblocked ${target.nickname} (+91 ${target.mobile})`,
         'info'
       );
     },
@@ -901,73 +959,72 @@ export default function App() {
 
   const handleProcessRequest = useCallback(
     (requestId: string, action: 'approve' | 'reject') => {
+      const prev = stateRef.current;
+      const req = prev.paymentRequests.find((r) => r.id === requestId);
+      if (!req || req.status !== 'pending') return;
+
       const now = Date.now();
+      const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+      let nextUsers = prev.users;
+      let nextTxs = prev.transactions;
       let toastText = '';
 
-      setState((prev) => {
-        const req = prev.paymentRequests.find((r) => r.id === requestId);
-        if (!req || req.status !== 'pending') return prev;
-
-        const nextStatus = action === 'approve' ? 'approved' : 'rejected';
-        let nextUsers = prev.users;
-        let nextTxs = prev.transactions;
-
-        if (req.type === 'deposit' && action === 'approve') {
-          const target = prev.users.find((u) => u.id === req.userId);
-          if (target) {
-            const nextBal = Number((target.balance + req.amount).toFixed(2));
-            nextUsers = prev.users.map((u) =>
-              u.id === req.userId ? { ...u, balance: nextBal } : u
-            );
-            const tx: WalletTransaction = {
-              id: `tx-dep-ok-${now}`,
-              userId: req.userId,
-              type: 'deposit',
-              amount: req.amount,
-              balanceAfter: nextBal,
-              title: 'Deposit Approved',
-              subtitle: `UTR: ${req.reference}`,
-              timestamp: now,
-            };
-            nextTxs = [tx, ...prev.transactions].slice(0, 250);
-          }
-          toastText = `Approved deposit of ${formatINR(req.amount)}`;
-        } else if (req.type === 'deposit' && action === 'reject') {
-          toastText = `Rejected deposit request (${formatINR(req.amount)})`;
-        } else if (req.type === 'withdraw' && action === 'approve') {
-          toastText = `Approved withdrawal of ${formatINR(req.amount)}`;
-        } else if (req.type === 'withdraw' && action === 'reject') {
-          // Refund back to user's wallet
-          const target = prev.users.find((u) => u.id === req.userId);
-          if (target) {
-            const nextBal = Number((target.balance + req.amount).toFixed(2));
-            nextUsers = prev.users.map((u) =>
-              u.id === req.userId ? { ...u, balance: nextBal } : u
-            );
-            const refundTx: WalletTransaction = {
-              id: `tx-w-refund-${now}`,
-              userId: req.userId,
-              type: 'refund',
-              amount: req.amount,
-              balanceAfter: nextBal,
-              title: 'Withdrawal Rejected — Refunded',
-              subtitle: `UPI: ${req.reference}`,
-              timestamp: now,
-            };
-            nextTxs = [refundTx, ...prev.transactions].slice(0, 250);
-          }
-          toastText = `Rejected withdrawal & refunded ${formatINR(req.amount)}`;
+      if (req.type === 'deposit' && action === 'approve') {
+        const target = prev.users.find((u) => u.id === req.userId);
+        if (target) {
+          const nextBal = roundCurrency(target.balance + req.amount);
+          nextUsers = prev.users.map((u) =>
+            u.id === req.userId ? { ...u, balance: nextBal } : u
+          );
+          const tx: WalletTransaction = {
+            id: `tx-dep-ok-${now}`,
+            userId: req.userId,
+            type: 'deposit',
+            amount: req.amount,
+            balanceAfter: nextBal,
+            title: 'Deposit Approved',
+            subtitle: `UTR: ${req.reference}`,
+            timestamp: now,
+          };
+          nextTxs = [tx, ...prev.transactions].slice(0, 250);
         }
+        toastText = `Approved deposit of ${formatINR(req.amount)} for UID ${req.userUid}`;
+      } else if (req.type === 'deposit' && action === 'reject') {
+        toastText = `Rejected deposit request (${formatINR(req.amount)})`;
+      } else if (req.type === 'withdraw' && action === 'approve') {
+        toastText = `Approved withdrawal of ${formatINR(req.amount)} for UID ${req.userUid}`;
+      } else if (req.type === 'withdraw' && action === 'reject') {
+        const target = prev.users.find((u) => u.id === req.userId);
+        if (target) {
+          const nextBal = roundCurrency(target.balance + req.amount);
+          nextUsers = prev.users.map((u) =>
+            u.id === req.userId ? { ...u, balance: nextBal } : u
+          );
+          const refundTx: WalletTransaction = {
+            id: `tx-w-refund-${now}`,
+            userId: req.userId,
+            type: 'refund',
+            amount: req.amount,
+            balanceAfter: nextBal,
+            title: 'Withdrawal Rejected — Refunded',
+            subtitle: `UPI: ${req.reference}`,
+            timestamp: now,
+          };
+          nextTxs = [refundTx, ...prev.transactions].slice(0, 250);
+        }
+        toastText = `Rejected withdrawal & refunded ${formatINR(req.amount)} to UID ${req.userUid}`;
+      }
 
-        return {
-          ...prev,
-          users: nextUsers,
-          transactions: nextTxs,
-          paymentRequests: prev.paymentRequests.map((r) =>
-            r.id === requestId ? { ...r, status: nextStatus, processedAt: now } : r
-          ),
-        };
-      });
+      const nextState: PersistedState = {
+        ...prev,
+        users: nextUsers,
+        transactions: nextTxs,
+        paymentRequests: prev.paymentRequests.map((r) =>
+          r.id === requestId ? { ...r, status: nextStatus, processedAt: now } : r
+        ),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
 
       soundEngine.playBetConfirm();
       if (toastText) showToast(toastText);
@@ -1224,6 +1281,11 @@ export default function App() {
                 setQuickMultiplier(m);
               }}
               onOpenBetSlip={(sel) => {
+                if (activePeriodInfo.timeLeft <= 5) return;
+                if (currentUser.status === 'blocked') {
+                  showToast('Your account is blocked.', 'info');
+                  return;
+                }
                 soundEngine.playClick();
                 setBetSelection(sel);
               }}
@@ -1336,6 +1398,7 @@ export default function App() {
         {/* How to Play & Pre-sale Rules Modal */}
         <HowToPlayModal
           isOpen={howToPlayOpen}
+          language={state.preferences.language}
           onClose={() => setHowToPlayOpen(false)}
         />
 

@@ -7,6 +7,7 @@ import {
   getEstimatedMultiplier,
   MODE_MAP,
   PLATFORM_FEE_RATE,
+  roundCurrency,
 } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 
@@ -74,7 +75,6 @@ function getSelectionTheme(selection: BetSelection | null) {
       activeChip: 'bg-[#3B79F6] text-white',
     };
   }
-  // Number
   const n = Number(selection.value);
   if (n === 0) {
     return {
@@ -120,27 +120,40 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
   const [quantity, setQuantity] = useState<number>(1);
   const [multiplier, setMultiplier] = useState<number>(initialMultiplier);
   const [agreed, setAgreed] = useState<boolean>(true);
+  const [submitting, setSubmitting] = useState<boolean>(false);
 
   useEffect(() => {
     if (isOpen) {
       setMultiplier(initialMultiplier);
       setQuantity(1);
       setAgreed(true);
+      setSubmitting(false);
     }
   }, [isOpen, initialMultiplier, selection]);
 
+  const safeBalance = Number.isFinite(balance) ? Math.max(0, balance) : 0;
+  const safeQuantity = Number.isFinite(quantity) && quantity >= 1 ? Math.floor(quantity) : 1;
   const theme = getSelectionTheme(selection);
-  const totalAmount = unitAmount * quantity * multiplier;
-  const fee = Number((totalAmount * PLATFORM_FEE_RATE).toFixed(2));
-  const contractAmount = Number((totalAmount - fee).toFixed(2));
+  const totalAmount = roundCurrency(unitAmount * safeQuantity * multiplier);
+  const fee = roundCurrency(totalAmount * PLATFORM_FEE_RATE);
+  const contractAmount = roundCurrency(totalAmount - fee);
   const estMult = selection ? getEstimatedMultiplier(selection) : 2;
-  const estPayout = Number((contractAmount * estMult).toFixed(2));
-  const insufficient = totalAmount > balance;
-  const canConfirm = Boolean(selection && agreed && totalAmount > 0 && !insufficient);
+  const estPayout = roundCurrency(contractAmount * estMult);
+  const halfVioletPayout =
+    selection?.category === 'color' &&
+    (selection.value === 'green' || selection.value === 'red')
+      ? roundCurrency(contractAmount * 1.5)
+      : null;
+
+  const insufficient = totalAmount > safeBalance;
+  const canConfirm = Boolean(
+    selection && agreed && totalAmount > 0 && !insufficient && !submitting
+  );
 
   const handleConfirm = () => {
     if (!canConfirm || !selection) return;
-    onConfirmBet({ selection, unitAmount, quantity, multiplier });
+    setSubmitting(true);
+    onConfirmBet({ selection, unitAmount, quantity: safeQuantity, multiplier });
   };
 
   return (
@@ -178,7 +191,6 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
               <div className="mt-1.5 text-[11px] font-mono-num text-white/85">
                 {t(language, 'period')} {period}
               </div>
-              {/* Subtle chevron notch */}
               <div
                 className="absolute bottom-0 left-0 right-0 h-3 bg-white"
                 style={{
@@ -188,7 +200,7 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
             </div>
 
             {/* Body Controls */}
-            <div className="px-5 pt-4 pb-5 space-y-4">
+            <div className="px-5 pt-4 pb-5 space-y-3.5">
               {/* Preset Balance Chips */}
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-bold text-slate-700">
@@ -200,7 +212,7 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
                       key={chip}
                       type="button"
                       onClick={() => setUnitAmount(chip)}
-                      className={`h-9 min-w-[52px] px-2.5 rounded-lg text-xs font-extrabold font-mono-num transition cursor-pointer active:scale-95 ${
+                      className={`h-9 min-w-[50px] px-2 rounded-lg text-xs font-extrabold font-mono-num transition cursor-pointer active:scale-95 ${
                         unitAmount === chip
                           ? theme.activeChip
                           : 'bg-[#F3F4F8] text-slate-700 hover:bg-slate-200'
@@ -230,11 +242,13 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
                     type="number"
                     min={1}
                     max={999}
-                    value={quantity}
+                    value={safeQuantity}
                     onChange={(e) => {
                       const val = parseInt(e.target.value, 10);
-                      if (!Number.isNaN(val) && val >= 1 && val <= 999) {
-                        setQuantity(val);
+                      if (!Number.isNaN(val)) {
+                        setQuantity(Math.max(1, Math.min(999, val)));
+                      } else if (e.target.value === '') {
+                        setQuantity(1);
                       }
                     }}
                     className="w-20 h-9 text-center font-mono-num text-sm font-bold bg-[#F3F4F8] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-400"
@@ -268,18 +282,40 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
                 ))}
               </div>
 
-              {/* Transparent Fee & Estimated Payout Summary */}
-              <div className="bg-[#F8F9FC] rounded-xl px-3.5 py-2.5 border border-slate-100 flex items-center justify-between text-xs text-slate-600">
-                <div>
-                  <span>Fee (2%): </span>
+              {/* Transparent Official WinGo Contract & Fee Breakdown */}
+              <div className="bg-[#F8F9FC] rounded-xl px-3.5 py-2.5 border border-slate-100 space-y-1.5 text-[11px] text-slate-600">
+                <div className="flex items-center justify-between">
+                  <span>
+                    {language === 'hi' ? 'सर्विस फीस (2%):' : 'Service Fee (2%):'}
+                  </span>
                   <span className="font-mono-num font-bold text-slate-800">
                     {formatINR(fee)}
                   </span>
                 </div>
-                <div>
-                  <span>Est. Win ({estMult}x): </span>
-                  <span className="font-mono-num font-bold text-emerald-600">
+                <div className="flex items-center justify-between">
+                  <span>
+                    {language === 'hi'
+                      ? 'कॉन्ट्रैक्ट राशि (98%):'
+                      : 'Contract Amount (98%):'}
+                  </span>
+                  <span className="font-mono-num font-bold text-slate-900">
+                    {formatINR(contractAmount)}
+                  </span>
+                </div>
+                <div className="pt-1 border-t border-slate-200/70 flex items-center justify-between">
+                  <span className="font-bold text-slate-700">
+                    {language === 'hi'
+                      ? `अनुमानित जीत (${estMult}x):`
+                      : `Est. Payout (${estMult}x):`}
+                  </span>
+                  <span className="font-mono-num font-extrabold text-emerald-600">
                     {formatINR(estPayout)}
+                    {halfVioletPayout !== null && (
+                      <span className="text-[10px] font-semibold text-purple-600 ml-1">
+                        ({formatINR(halfVioletPayout)} on{' '}
+                        {selection.value === 'green' ? '5' : '0'})
+                      </span>
+                    )}
                   </span>
                 </div>
               </div>
@@ -289,7 +325,7 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
                 <div className="flex items-center gap-2 text-xs font-semibold text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>
-                    Insufficient balance ({formatINR(balance)} available). Deposit demo
+                    Insufficient balance ({formatINR(safeBalance)} available). Deposit
                     funds or lower your stake.
                   </span>
                 </div>

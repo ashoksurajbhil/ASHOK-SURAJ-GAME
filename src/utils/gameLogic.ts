@@ -208,13 +208,19 @@ export function computeChartStats(history: RoundResult[]): ChartNumberStats {
   return { missing, avgMissing, frequency, maxConsecutive };
 }
 
+export function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 export function formatINR(amount: number): string {
-  const abs = Math.abs(amount);
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const abs = Math.abs(safe);
   const formatted = abs.toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-  return amount < 0 ? `-₹${formatted}` : `₹${formatted}`;
+  return safe < 0 ? `-₹${formatted}` : `₹${formatted}`;
 }
 
 export function formatTimeMMSS(totalSeconds: number): {

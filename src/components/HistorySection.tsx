@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { ChevronLeft, ChevronRight, ChevronDown, Inbox } from 'lucide-react';
 import {
   BetColor,
@@ -79,6 +79,12 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
   const [chartPage, setChartPage] = useState(1);
   const [myFilterModeOnly, setMyFilterModeOnly] = useState(false);
   const [expandedBetId, setExpandedBetId] = useState<string | null>(null);
+
+  // Reset pagination cleanly when switching game modes (30s, 1Min, 3Min, 5Min)
+  useEffect(() => {
+    setGamePage(1);
+    setChartPage(1);
+  }, [activeMode]);
 
   const totalPages = Math.max(1, Math.ceil(history.length / PAGE_SIZE));
   const safeGamePage = Math.min(gamePage, totalPages);
@@ -264,23 +270,23 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
           </div>
 
           {/* Trend Rows with SVG Line Connecting Winning Numbers */}
-          <div className="relative px-2 py-1">
-            <div className="flex">
+          <div className="relative px-2 py-1 overflow-x-hidden">
+            <div className="flex items-stretch">
               {/* Left Period Column */}
-              <div className="w-[106px] shrink-0 divide-y divide-slate-100">
+              <div className="w-[82px] shrink-0 divide-y divide-slate-100">
                 {pagedChart.map((row) => (
                   <div
                     key={row.period}
                     style={{ height: ROW_H }}
-                    className="flex items-center font-mono-num text-[10px] font-semibold text-slate-600 pr-1.5 truncate"
+                    className="flex items-center font-mono-num text-[10px] font-semibold text-slate-600 pr-1 truncate"
                   >
-                    {row.period.slice(-11)}
+                    {row.period.slice(-9)}
                   </div>
                 ))}
               </div>
 
               {/* Center 0-9 Digits Grid + SVG Overlay */}
-              <div className="flex-1 relative">
+              <div className="flex-1 min-w-0 relative">
                 {/* SVG Connecting Line */}
                 <svg
                   viewBox={`0 0 200 ${pagedChart.length * ROW_H}`}
@@ -310,7 +316,7 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                         return (
                           <div key={d} className="flex items-center justify-center">
                             <span
-                              className={`w-[18px] h-[18px] rounded-full text-[10px] font-mono-num flex items-center justify-center border ${
+                              className={`w-[17px] h-[17px] rounded-full text-[9px] font-mono-num flex items-center justify-center border ${
                                 hit
                                   ? `${getChartBallStyle(d)} font-extrabold scale-105`
                                   : 'border-slate-200 text-slate-400 bg-white font-medium'
@@ -327,7 +333,7 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
               </div>
 
               {/* Right Big / Small Column */}
-              <div className="w-[26px] shrink-0 divide-y divide-slate-100 pl-1">
+              <div className="w-[24px] shrink-0 divide-y divide-slate-100 pl-0.5">
                 {pagedChart.map((row) => (
                   <div
                     key={row.period}
@@ -335,7 +341,7 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                     className="flex items-center justify-center"
                   >
                     <span
-                      className={`w-5 h-5 rounded-full text-[10px] font-extrabold text-white flex items-center justify-center ${
+                      className={`w-[18px] h-[18px] rounded-full text-[9px] font-extrabold text-white flex items-center justify-center ${
                         row.size === 'big' ? 'bg-[#FFA82E]' : 'bg-[#4C8BF5]'
                       }`}
                     >
@@ -512,13 +518,19 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                             mono: true,
                           },
                           {
-                            label: 'Amount after tax',
+                            label:
+                              language === 'hi'
+                                ? 'कॉन्ट्रैक्ट राशि (98%)'
+                                : 'Contract amount (98%)',
                             value: formatINR(bet.contractAmount),
                             mono: true,
                             accent: 'text-red-600',
                           },
                           {
-                            label: 'Platform fee (2%)',
+                            label:
+                              language === 'hi'
+                                ? 'सर्विस फीस (2%)'
+                                : 'Service fee (2%)',
                             value: formatINR(bet.fee),
                             mono: true,
                           },
