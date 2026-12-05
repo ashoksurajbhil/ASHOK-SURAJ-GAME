@@ -12,6 +12,7 @@ import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 
 interface WalletHeaderProps {
+  siteName: string;
   balance: number;
   language: Language;
   soundEnabled: boolean;
@@ -24,6 +25,7 @@ interface WalletHeaderProps {
 }
 
 export const WalletHeader: React.FC<WalletHeaderProps> = ({
+  siteName,
   balance,
   language,
   soundEnabled,
@@ -63,7 +65,7 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
               </svg>
             </div>
             <span className="text-xl font-extrabold tracking-tight text-white whitespace-nowrap">
-              WinGo<span className="text-amber-300 font-black">Pro</span>
+              {siteName}
             </span>
           </div>
 

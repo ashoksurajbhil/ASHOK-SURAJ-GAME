@@ -31,6 +31,7 @@ export type BetStatus = 'pending' | 'win' | 'loss';
 
 export interface UserBet {
   id: string;
+  userId: string;
   orderNumber: string;
   period: string;
   mode: GameModeId;
@@ -50,10 +51,19 @@ export interface UserBet {
   createdAt: number;
 }
 
-export type TransactionType = 'deposit' | 'withdraw' | 'bet' | 'win' | 'bonus' | 'reset';
+export type TransactionType =
+  | 'deposit'
+  | 'withdraw'
+  | 'bet'
+  | 'win'
+  | 'bonus'
+  | 'reset'
+  | 'admin_adjust'
+  | 'refund';
 
 export interface WalletTransaction {
   id: string;
+  userId: string;
   type: TransactionType;
   amount: number; // positive for credit, negative for debit
   balanceAfter: number;
@@ -69,6 +79,48 @@ export interface ActivityState {
 }
 
 export type Language = 'en' | 'hi';
+
+export type UserRole = 'user' | 'admin';
+export type UserStatus = 'active' | 'blocked';
+
+export interface UserAccount {
+  id: string;
+  uid: string; // 6-digit unique UID
+  mobile: string; // 10-digit mobile
+  password: string;
+  nickname: string;
+  inviteCode: string;
+  referredBy?: string;
+  role: UserRole;
+  status: UserStatus;
+  balance: number;
+  createdAt: number;
+  activity: ActivityState;
+}
+
+export type PaymentRequestType = 'deposit' | 'withdraw';
+export type PaymentRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface PaymentRequest {
+  id: string;
+  userId: string;
+  userUid: string;
+  userMobile: string;
+  type: PaymentRequestType;
+  amount: number;
+  reference: string; // UTR number (deposit) or UPI ID (withdraw)
+  status: PaymentRequestStatus;
+  createdAt: number;
+  processedAt?: number;
+}
+
+export interface SiteConfig {
+  siteName: string;
+  announcement: string;
+  welcomeBonus: number;
+}
+
+export type ForcedResultsMap = Record<GameModeId, number | null>;
 
 export interface UserSettings {
   soundEnabled: boolean;

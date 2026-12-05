@@ -61,8 +61,16 @@ export function getPeriodInfoForTime(modeId: GameModeId, nowMs: number) {
   };
 }
 
-export function generateRoundResult(modeId: GameModeId, period: string, timestamp: number): RoundResult {
-  const number = Math.floor(Math.random() * 10);
+export function generateRoundResult(
+  modeId: GameModeId,
+  period: string,
+  timestamp: number,
+  forcedNumber?: number | null
+): RoundResult {
+  const number =
+    typeof forcedNumber === 'number' && forcedNumber >= 0 && forcedNumber <= 9
+      ? forcedNumber
+      : Math.floor(Math.random() * 10);
   return {
     period,
     mode: modeId,

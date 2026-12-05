@@ -9,32 +9,40 @@ import {
   Check,
   Edit3,
   Crown,
+  LogOut,
+  ChevronRight,
 } from 'lucide-react';
-import { UserBet, UserSettings } from '../types/game';
+import { UserAccount, UserBet, UserSettings } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 
 interface AccountViewProps {
+  currentUser: UserAccount;
   settings: UserSettings;
-  balance: number;
   userBets: UserBet[];
   onUpdateSettings: (partial: Partial<UserSettings>) => void;
+  onUpdateNickname: (nickname: string) => void;
   onCopy: (text: string, label: string) => void;
   onOpenRules: () => void;
+  onOpenAdminPanel: () => void;
+  onLogout: () => void;
   onClearAllData: () => void;
 }
 
 export const AccountView: React.FC<AccountViewProps> = ({
+  currentUser,
   settings,
-  balance,
   userBets,
   onUpdateSettings,
+  onUpdateNickname,
   onCopy,
   onOpenRules,
+  onOpenAdminPanel,
+  onLogout,
   onClearAllData,
 }) => {
   const [editingName, setEditingName] = useState(false);
-  const [draftName, setDraftName] = useState(settings.nickname);
+  const [draftName, setDraftName] = useState(currentUser.nickname);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const totalWagered = userBets.reduce((s, b) => s + b.totalAmount, 0);
@@ -44,7 +52,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const saveNickname = () => {
     const trimmed = draftName.trim();
     if (trimmed) {
-      onUpdateSettings({ nickname: trimmed.slice(0, 20) });
+      onUpdateNickname(trimmed.slice(0, 20));
     }
     setEditingName(false);
   };
@@ -53,10 +61,29 @@ export const AccountView: React.FC<AccountViewProps> = ({
     <div className="pb-6">
       {/* Profile Hero */}
       <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-4 pt-6 pb-12 rounded-b-[28px] text-white">
+        {/* Prominent Admin Panel Button for Admin Role */}
+        {currentUser.role === 'admin' && (
+          <button
+            type="button"
+            onClick={onOpenAdminPanel}
+            className="mb-4 w-full h-12 px-4 rounded-2xl bg-gradient-to-r from-[#181B24] via-[#262B3A] to-[#181B24] border border-amber-400/50 text-white shadow-lg flex items-center justify-between hover:brightness-110 active:scale-[0.98] transition cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="text-lg leading-none" aria-hidden="true">
+                👑
+              </span>
+              <span className="text-sm font-extrabold tracking-tight text-amber-300">
+                {t(settings.language, 'openAdminPanel')}
+              </span>
+            </div>
+            <ChevronRight className="w-4 h-4 text-amber-300" />
+          </button>
+        )}
+
         <div className="flex items-center gap-3.5">
           {/* Avatar */}
           <div className="w-16 h-16 rounded-full bg-white/20 border-2 border-white/60 flex items-center justify-center text-2xl font-black shadow-md shrink-0">
-            {settings.nickname.charAt(0).toUpperCase()}
+            {currentUser.nickname.charAt(0).toUpperCase()}
           </div>
 
           <div className="flex-1 min-w-0">
@@ -82,12 +109,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
             ) : (
               <div className="flex items-center gap-2">
                 <h1 className="text-lg font-extrabold truncate">
-                  {settings.nickname}
+                  {currentUser.nickname}
                 </h1>
                 <button
                   type="button"
                   onClick={() => {
-                    setDraftName(settings.nickname);
+                    setDraftName(currentUser.nickname);
                     setEditingName(true);
                   }}
                   className="w-7 h-7 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
@@ -98,18 +125,21 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </div>
             )}
 
-            <div className="mt-1 flex items-center gap-2">
+            <div className="mt-1 flex items-center gap-2 flex-wrap">
               <span className="font-mono-num text-xs bg-black/20 px-2.5 py-0.5 rounded-full">
-                UID | {settings.uid}
+                UID | {currentUser.uid}
               </span>
               <button
                 type="button"
-                onClick={() => onCopy(settings.uid, 'UID')}
+                onClick={() => onCopy(currentUser.uid, 'UID')}
                 className="p-1 hover:bg-white/15 rounded cursor-pointer"
                 aria-label="Copy UID"
               >
                 <Copy className="w-3.5 h-3.5" />
               </button>
+              <span className="font-mono-num text-[11px] text-white/85">
+                +91 {currentUser.mobile}
+              </span>
             </div>
           </div>
         </div>
@@ -122,7 +152,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
               <span>VIP {vipLevel}</span>
             </span>
             <span className="font-mono-num text-white/90">
-              {formatINR(balance)}
+              {formatINR(currentUser.balance)}
             </span>
           </div>
           <div className="mt-2 h-1.5 rounded-full bg-white/20 overflow-hidden">
@@ -269,21 +299,31 @@ export const AccountView: React.FC<AccountViewProps> = ({
           </button>
         </div>
 
+        {/* Log Out Button */}
+        <button
+          type="button"
+          onClick={onLogout}
+          className="w-full h-12 rounded-full border-2 border-[#E52B2B] bg-white hover:bg-red-50 active:scale-[0.98] text-[#E52B2B] font-extrabold text-sm flex items-center justify-center gap-2 shadow-xs transition cursor-pointer"
+        >
+          <LogOut className="w-4 h-4" />
+          <span>{t(settings.language, 'logOut')}</span>
+        </button>
+
         {/* Reset Local Storage */}
         <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100">
           {!confirmClear ? (
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
-              className="w-full h-10 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+              className="w-full h-10 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
             >
-              <Trash2 className="w-4 h-4" />
-              <span>Clear All Local Data & Restart Fresh</span>
+              <Trash2 className="w-4 h-4 text-slate-400" />
+              <span>Factory Reset All Local Data</span>
             </button>
           ) : (
             <div className="space-y-2.5 text-center">
               <p className="text-xs font-semibold text-slate-700">
-                Reset wallet to ₹10,000, clear all bets, and regenerate fresh history?
+                Reset all users, requests, bets, and history back to factory defaults?
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button

@@ -1,40 +1,59 @@
 import React, { useState, useEffect } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { X, ArrowDownToLine, ArrowUpFromLine, AlertCircle } from 'lucide-react';
+import {
+  X,
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  AlertCircle,
+  Copy,
+  Clock,
+} from 'lucide-react';
 import { formatINR } from '../utils/gameLogic';
 
 interface DepositWithdrawModalProps {
   mode: 'deposit' | 'withdraw' | null;
   balance: number;
   onClose: () => void;
-  onSubmit: (type: 'deposit' | 'withdraw', amount: number) => void;
+  onSubmitRequest: (
+    type: 'deposit' | 'withdraw',
+    amount: number,
+    reference: string
+  ) => void;
+  onCopy: (text: string, label: string) => void;
 }
 
-const PRESETS = [500, 1000, 2000, 5000, 10000, 25000];
+const PRESETS = [100, 500, 1000, 2000, 5000, 10000];
+const PLATFORM_UPI = 'wingopro.pay@okaxis';
 
 export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
   mode,
   balance,
   onClose,
-  onSubmit,
+  onSubmitRequest,
+  onCopy,
 }) => {
   const [amountStr, setAmountStr] = useState('1000');
+  const [reference, setReference] = useState('');
 
   useEffect(() => {
     if (mode) {
       setAmountStr(mode === 'deposit' ? '1000' : '500');
+      setReference('');
     }
   }, [mode]);
 
   const numericAmount = Number(amountStr) || 0;
   const isDeposit = mode === 'deposit';
+  const trimmedRef = reference.trim();
   const invalid =
-    numericAmount < 100 || (!isDeposit && numericAmount > balance);
+    numericAmount < 100 ||
+    (!isDeposit && numericAmount > balance) ||
+    trimmedRef.length < 4;
 
   const handleConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!mode || invalid) return;
-    onSubmit(mode, numericAmount);
+    onSubmitRequest(mode, numericAmount, trimmedRef);
     onClose();
   };
 
@@ -72,7 +91,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                   <ArrowUpFromLine className="w-5 h-5" />
                 )}
                 <span>
-                  {isDeposit ? 'Virtual Deposit' : 'Virtual Withdraw'}
+                  {isDeposit ? 'Deposit Request (UPI)' : 'Withdraw Request (UPI)'}
                 </span>
               </div>
               <button
@@ -85,13 +104,35 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleConfirm} className="p-5 space-y-4">
+            <form onSubmit={handleConfirm} className="p-5 space-y-3.5">
               <div className="flex items-center justify-between text-xs text-slate-500">
-                <span>Current Demo Balance</span>
+                <span>Wallet Balance</span>
                 <span className="font-mono-num font-bold text-slate-900">
                   {formatINR(balance)}
                 </span>
               </div>
+
+              {/* Platform UPI Box for Deposits */}
+              {isDeposit && (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold text-emerald-700">
+                      Pay to Official Demo UPI ID
+                    </div>
+                    <div className="font-mono-num text-xs font-extrabold text-emerald-950 truncate">
+                      {PLATFORM_UPI}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onCopy(PLATFORM_UPI, 'UPI ID')}
+                    className="shrink-0 h-8 px-2.5 rounded-lg bg-white border border-emerald-200 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer active:scale-95"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>Copy</span>
+                  </button>
+                </div>
+              )}
 
               {/* Preset Amounts Grid */}
               <div className="grid grid-cols-3 gap-2">
@@ -102,7 +143,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                       key={amt}
                       type="button"
                       onClick={() => setAmountStr(String(amt))}
-                      className={`h-10 rounded-xl font-mono-num text-xs font-extrabold border transition cursor-pointer ${
+                      className={`h-9 rounded-xl font-mono-num text-xs font-extrabold border transition cursor-pointer ${
                         selected
                           ? isDeposit
                             ? 'bg-[#17B15E] text-white border-[#17B15E]'
@@ -116,9 +157,9 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                 })}
               </div>
 
-              {/* Custom Input */}
+              {/* Amount Input */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                <label className="block text-xs font-bold text-slate-700 mb-1">
                   Amount (Min ₹100)
                 </label>
                 <div className="relative">
@@ -134,6 +175,33 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                     className="w-full h-11 pl-8 pr-4 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
                   />
                 </div>
+              </div>
+
+              {/* UTR / UPI Reference Input */}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isDeposit ? '12-Digit UTR / Transaction ID' : 'Your UPI ID'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder={
+                    isDeposit ? 'e.g. 432198765432' : 'e.g. player@okhdfcbank'
+                  }
+                  value={reference}
+                  onChange={(e) => setReference(e.target.value)}
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-400"
+                />
+              </div>
+
+              {/* Status Info Notice */}
+              <div className="flex items-start gap-2 text-[11px] text-slate-500 bg-[#F8F9FC] border border-slate-100 rounded-xl px-3 py-2">
+                <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                <span>
+                  {isDeposit
+                    ? 'Request will be submitted as Pending. Wallet is credited once approved by Admin.'
+                    : 'Withdrawal amount is held immediately. If rejected by Admin, it is automatically refunded.'}
+                </span>
               </div>
 
               {!isDeposit && numericAmount > balance && (
@@ -153,8 +221,8 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                 }`}
               >
                 {isDeposit
-                  ? `Confirm Deposit ${formatINR(numericAmount)}`
-                  : `Confirm Withdraw ${formatINR(numericAmount)}`}
+                  ? `Submit Deposit ${formatINR(numericAmount)}`
+                  : `Submit Withdraw ${formatINR(numericAmount)}`}
               </button>
             </form>
           </motion.div>

@@ -1,0 +1,496 @@
+import React, { useState } from 'react';
+import {
+  Phone,
+  Lock,
+  Eye,
+  EyeOff,
+  Check,
+  Globe,
+  Gift,
+  AlertCircle,
+  ShieldCheck,
+  UserPlus,
+  LogIn,
+} from 'lucide-react';
+import { Language, SiteConfig } from '../types/game';
+import { formatINR } from '../utils/gameLogic';
+import { t } from '../utils/i18n';
+
+interface AuthScreenProps {
+  siteConfig: SiteConfig;
+  language: Language;
+  rememberedMobile: string;
+  rememberedPassword: string;
+  rememberDefault: boolean;
+  onToggleLanguage: () => void;
+  onLogin: (params: {
+    mobile: string;
+    password: string;
+    remember: boolean;
+  }) => string | null; // returns error message or null on success
+  onRegister: (params: {
+    mobile: string;
+    password: string;
+    inviteCode: string;
+  }) => string | null; // returns error message or null on success
+}
+
+export const AuthScreen: React.FC<AuthScreenProps> = ({
+  siteConfig,
+  language,
+  rememberedMobile,
+  rememberedPassword,
+  rememberDefault,
+  onToggleLanguage,
+  onLogin,
+  onRegister,
+}) => {
+  const [tab, setTab] = useState<'login' | 'register'>('login');
+
+  // Login fields
+  const [loginMobile, setLoginMobile] = useState(rememberedMobile);
+  const [loginPassword, setLoginPassword] = useState(rememberedPassword);
+  const [showLoginPass, setShowLoginPass] = useState(false);
+  const [remember, setRemember] = useState(rememberDefault);
+
+  // Register fields
+  const [regMobile, setRegMobile] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirm, setRegConfirm] = useState('');
+  const [regInvite, setRegInvite] = useState('');
+  const [showRegPass, setShowRegPass] = useState(false);
+  const [showRegConfirm, setShowRegConfirm] = useState(false);
+  const [agreePrivacy, setAgreePrivacy] = useState(true);
+
+  const [error, setError] = useState<string | null>(null);
+
+  const sanitizeMobile = (raw: string) => raw.replace(/\D/g, '').slice(0, 10);
+
+  const handleLoginSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (loginMobile.length !== 10) {
+      setError('Please enter a valid 10-digit mobile number.');
+      return;
+    }
+    if (!loginPassword) {
+      setError('Please enter your password.');
+      return;
+    }
+    const err = onLogin({
+      mobile: loginMobile,
+      password: loginPassword,
+      remember,
+    });
+    if (err) setError(err);
+  };
+
+  const handleRegisterSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (regMobile.length !== 10) {
+      setError('Please enter a valid 10-digit mobile number.');
+      return;
+    }
+    if (regPassword.length < 4) {
+      setError('Password must be at least 4 characters long.');
+      return;
+    }
+    if (regPassword !== regConfirm) {
+      setError('Passwords do not match.');
+      return;
+    }
+    if (!agreePrivacy) {
+      setError('Please agree to the Privacy Agreement to register.');
+      return;
+    }
+    const err = onRegister({
+      mobile: regMobile,
+      password: regPassword,
+      inviteCode: regInvite.trim(),
+    });
+    if (err) setError(err);
+  };
+
+  const fillAdminDemo = () => {
+    setTab('login');
+    setLoginMobile('9999999999');
+    setLoginPassword('admin123');
+    setError(null);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#11131A] flex justify-center">
+      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] flex flex-col">
+        {/* Red-and-White Gaming Header */}
+        <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-5 pt-4 pb-10 rounded-b-[28px] text-white relative overflow-hidden">
+          <div
+            className="pointer-events-none absolute -top-12 -right-12 w-40 h-40 rounded-full bg-white/10"
+            aria-hidden="true"
+          />
+
+          {/* Top Bar: Brand Logo + Language Switch */}
+          <div className="relative z-10 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-9 h-9 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shadow-inner">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                  <path
+                    d="M3 7L7.5 11.5L12 5L16.5 11.5L21 7L19 18H5L3 7Z"
+                    fill="#FDE047"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.5"
+                    strokeLinejoin="round"
+                  />
+                  <circle cx="12" cy="14" r="1.8" fill="#DC2626" />
+                </svg>
+              </div>
+              <span className="text-xl font-extrabold tracking-tight text-white">
+                {siteConfig.siteName}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={onToggleLanguage}
+              className="h-9 px-3 rounded-full bg-white/15 hover:bg-white/25 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>{language === 'en' ? 'EN' : 'हिन्दी'}</span>
+            </button>
+          </div>
+
+          <div className="relative z-10 mt-5">
+            <h1 className="text-2xl font-black tracking-tight">
+              {tab === 'login' ? t(language, 'login') : t(language, 'register')}
+            </h1>
+            <p className="text-xs text-white/85 mt-1 leading-relaxed">
+              {tab === 'login'
+                ? 'Please log in with your registered mobile number and password.'
+                : `Create an account to receive a ${formatINR(siteConfig.welcomeBonus)} welcome bonus instantly.`}
+            </p>
+          </div>
+        </div>
+
+        {/* Mode Tabs */}
+        <div className="px-4 -mt-5 relative z-10">
+          <div className="bg-white rounded-2xl p-1.5 shadow-[0_6px_20px_rgba(24,26,32,0.08)] border border-slate-100 grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setTab('login');
+                setError(null);
+              }}
+              className={`h-11 rounded-xl text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer ${
+                tab === 'login'
+                  ? 'bg-gradient-to-r from-[#F95959] to-[#E52B2B] text-white shadow-sm'
+                  : 'text-slate-500 hover:bg-slate-50'
+              }`}
+            >
+              <LogIn className="w-4 h-4" />
+              <span>{t(language, 'login')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setTab('register');
+                setError(null);
+              }}
+              className={`h-11 rounded-xl text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer ${
+                tab === 'register'
+                  ? 'bg-gradient-to-r from-[#F95959] to-[#E52B2B] text-white shadow-sm'
+                  : 'text-slate-500 hover:bg-slate-50'
+              }`}
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>{t(language, 'register')}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Form Card */}
+        <div className="px-4 mt-4 pb-8 flex-1">
+          <div className="bg-white rounded-2xl p-5 shadow-[0_4px_18px_rgba(0,0,0,0.04)] border border-slate-100">
+            {error && (
+              <div className="mb-4 flex items-start gap-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {/* LOGIN FORM */}
+            {tab === 'login' ? (
+              <form onSubmit={handleLoginSubmit} className="space-y-4">
+                {/* Mobile Number (+91) */}
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                    <Phone className="w-3.5 h-3.5 text-red-500" />
+                    <span>{t(language, 'phoneNumber')}</span>
+                  </label>
+                  <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
+                    <span className="px-3.5 h-12 flex items-center font-mono-num text-sm font-extrabold text-slate-700 border-r border-slate-200 bg-slate-100/70">
+                      +91
+                    </span>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      placeholder="Enter 10-digit mobile number"
+                      value={loginMobile}
+                      onChange={(e) => setLoginMobile(sanitizeMobile(e.target.value))}
+                      className="flex-1 h-12 px-3.5 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Password */}
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                    <Lock className="w-3.5 h-3.5 text-red-500" />
+                    <span>{t(language, 'password')}</span>
+                  </label>
+                  <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
+                    <input
+                      type={showLoginPass ? 'text' : 'password'}
+                      placeholder="Enter password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      className="flex-1 h-12 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowLoginPass((v) => !v)}
+                      className="w-11 h-12 flex items-center justify-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                      aria-label={showLoginPass ? 'Hide password' : 'Show password'}
+                    >
+                      {showLoginPass ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Remember Password Checkbox */}
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={remember}
+                  onClick={() => setRemember((v) => !v)}
+                  className="flex items-center gap-2.5 text-xs font-semibold text-slate-600 cursor-pointer py-1"
+                >
+                  <span
+                    className={`w-5 h-5 rounded-full flex items-center justify-center border transition ${
+                      remember
+                        ? 'bg-red-500 border-red-500 text-white'
+                        : 'border-slate-300 bg-white'
+                    }`}
+                  >
+                    {remember && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                  </span>
+                  <span>{t(language, 'rememberPassword')}</span>
+                </button>
+
+                {/* Primary & Secondary Buttons */}
+                <div className="space-y-3 pt-1">
+                  <button
+                    type="submit"
+                    className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer"
+                  >
+                    {t(language, 'login')}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('register');
+                      setError(null);
+                    }}
+                    className="w-full h-12 rounded-full border-2 border-[#E52B2B] bg-white hover:bg-red-50 active:scale-[0.98] text-[#E52B2B] font-extrabold text-base transition cursor-pointer"
+                  >
+                    {t(language, 'register')}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              /* REGISTER FORM */
+              <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
+                {/* Welcome Bonus Banner */}
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 flex items-center justify-between text-xs">
+                  <span className="font-bold text-amber-800 flex items-center gap-1.5">
+                    <Gift className="w-4 h-4 text-amber-600" />
+                    <span>New Member Bonus</span>
+                  </span>
+                  <span className="font-mono-num font-extrabold text-amber-900">
+                    +{formatINR(siteConfig.welcomeBonus)}
+                  </span>
+                </div>
+
+                {/* Mobile Number */}
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                    <Phone className="w-3.5 h-3.5 text-red-500" />
+                    <span>{t(language, 'phoneNumber')}</span>
+                  </label>
+                  <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
+                    <span className="px-3.5 h-11 flex items-center font-mono-num text-sm font-extrabold text-slate-700 border-r border-slate-200 bg-slate-100/70">
+                      +91
+                    </span>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      placeholder="10-digit mobile number"
+                      value={regMobile}
+                      onChange={(e) => setRegMobile(sanitizeMobile(e.target.value))}
+                      className="flex-1 h-11 px-3.5 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Set Password */}
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                    <Lock className="w-3.5 h-3.5 text-red-500" />
+                    <span>{t(language, 'setPassword')}</span>
+                  </label>
+                  <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
+                    <input
+                      type={showRegPass ? 'text' : 'password'}
+                      placeholder="Minimum 4 characters"
+                      value={regPassword}
+                      onChange={(e) => setRegPassword(e.target.value)}
+                      className="flex-1 h-11 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRegPass((v) => !v)}
+                      className="w-11 h-11 flex items-center justify-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                      aria-label={showRegPass ? 'Hide password' : 'Show password'}
+                    >
+                      {showRegPass ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Confirm Password */}
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                    <Lock className="w-3.5 h-3.5 text-red-500" />
+                    <span>{t(language, 'confirmPassword')}</span>
+                  </label>
+                  <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
+                    <input
+                      type={showRegConfirm ? 'text' : 'password'}
+                      placeholder="Re-enter password"
+                      value={regConfirm}
+                      onChange={(e) => setRegConfirm(e.target.value)}
+                      className="flex-1 h-11 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRegConfirm((v) => !v)}
+                      className="w-11 h-11 flex items-center justify-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                      aria-label={showRegConfirm ? 'Hide confirm password' : 'Show confirm password'}
+                    >
+                      {showRegConfirm ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Invite Code (Optional) */}
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                    <Gift className="w-3.5 h-3.5 text-red-500" />
+                    <span>{t(language, 'inviteCode')}</span>
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Enter referral code if you have one"
+                    value={regInvite}
+                    onChange={(e) => setRegInvite(e.target.value.toUpperCase())}
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:border-red-400 focus:ring-2 focus:ring-red-100 transition"
+                  />
+                </div>
+
+                {/* Privacy Agreement */}
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={agreePrivacy}
+                  onClick={() => setAgreePrivacy((v) => !v)}
+                  className="flex items-center gap-2.5 text-xs font-medium text-slate-600 cursor-pointer pt-1 text-left"
+                >
+                  <span
+                    className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center border transition ${
+                      agreePrivacy
+                        ? 'bg-red-500 border-red-500 text-white'
+                        : 'border-slate-300 bg-white'
+                    }`}
+                  >
+                    {agreePrivacy && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                  </span>
+                  <span>
+                    {t(language, 'privacyAgree')}{' '}
+                    <span className="text-red-600 font-bold">
+                      《{t(language, 'privacyPolicy')}》
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="submit"
+                  className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer mt-2"
+                >
+                  {t(language, 'register')}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab('login');
+                    setError(null);
+                  }}
+                  className="w-full text-center text-xs font-bold text-slate-500 hover:text-red-600 pt-1 cursor-pointer"
+                >
+                  Already have an account? <span className="text-red-600">Log in</span>
+                </button>
+              </form>
+            )}
+          </div>
+
+          {/* Built-in Admin Quick Access Helper */}
+          <div className="mt-4 bg-white rounded-2xl p-3.5 border border-slate-200/80 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-slate-900 text-amber-300 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-slate-900">
+                  Built-in Admin Account
+                </div>
+                <div className="font-mono-num text-[11px] text-slate-500 truncate">
+                  9999999999 · admin123
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={fillAdminDemo}
+              className="shrink-0 h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold transition cursor-pointer active:scale-95"
+            >
+              Auto-fill
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

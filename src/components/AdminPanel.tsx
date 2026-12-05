@@ -1,0 +1,974 @@
+import React, { useState, useMemo } from 'react';
+import {
+  Crown,
+  LayoutDashboard,
+  Sliders,
+  Users,
+  Wallet,
+  Settings,
+  ArrowLeft,
+  LogOut,
+  Search,
+  Lock,
+  Shuffle,
+  CheckCircle2,
+  XCircle,
+  Ban,
+  Check,
+  Plus,
+  Minus,
+  Save,
+} from 'lucide-react';
+import {
+  ForcedResultsMap,
+  GameModeId,
+  PaymentRequest,
+  SiteConfig,
+  UserAccount,
+  UserBet,
+} from '../types/game';
+import {
+  formatINR,
+  formatTimeMMSS,
+  GAME_MODES,
+  getColorsForNumber,
+  getPeriodInfoForTime,
+  getSizeForNumber,
+  MODE_MAP,
+} from '../utils/gameLogic';
+import { NumberBall } from './NumberBall';
+
+type AdminTab = 'overview' | 'control' | 'users' | 'requests' | 'settings';
+
+interface AdminPanelProps {
+  currentAdminId: string;
+  nowMs: number;
+  users: UserAccount[];
+  allBets: UserBet[];
+  paymentRequests: PaymentRequest[];
+  siteConfig: SiteConfig;
+  forcedResults: ForcedResultsMap;
+  onExitToPlayer: () => void;
+  onLogout: () => void;
+  onSetForcedResult: (mode: GameModeId, number: number | null) => void;
+  onAdjustUserBalance: (userId: string, delta: number) => void;
+  onToggleBlockUser: (userId: string) => void;
+  onProcessRequest: (requestId: string, action: 'approve' | 'reject') => void;
+  onSaveSiteConfig: (config: SiteConfig) => void;
+}
+
+const NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const QUICK_ADJUST = [100, 500, 1000, 5000];
+
+export const AdminPanel: React.FC<AdminPanelProps> = ({
+  currentAdminId,
+  nowMs,
+  users,
+  allBets,
+  paymentRequests,
+  siteConfig,
+  forcedResults,
+  onExitToPlayer,
+  onLogout,
+  onSetForcedResult,
+  onAdjustUserBalance,
+  onToggleBlockUser,
+  onProcessRequest,
+  onSaveSiteConfig,
+}) => {
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [controlMode, setControlMode] = useState<GameModeId>('1m');
+
+  // Users tab state
+  const [userQuery, setUserQuery] = useState('');
+  const [adjustTarget, setAdjustTarget] = useState<{
+    userId: string;
+    mode: 'add' | 'deduct';
+  } | null>(null);
+  const [adjustAmount, setAdjustAmount] = useState('500');
+
+  // Requests tab state
+  const [requestFilter, setRequestFilter] = useState<'pending' | 'processed'>('pending');
+
+  // Settings tab state
+  const [draftSiteName, setDraftSiteName] = useState(siteConfig.siteName);
+  const [draftAnnouncement, setDraftAnnouncement] = useState(siteConfig.announcement);
+  const [draftWelcomeBonus, setDraftWelcomeBonus] = useState(String(siteConfig.welcomeBonus));
+
+  // Period info for controlMode
+  const controlPeriodInfo = useMemo(
+    () => getPeriodInfoForTime(controlMode, nowMs),
+    [controlMode, nowMs]
+  );
+  const { m1, m2, s1, s2 } = formatTimeMMSS(controlPeriodInfo.timeLeft);
+
+  // Overview stats
+  const startOfToday = useMemo(() => {
+    const d = new Date(nowMs);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  }, [nowMs]);
+
+  const betsToday = useMemo(
+    () => allBets.filter((b) => b.createdAt >= startOfToday),
+    [allBets, startOfToday]
+  );
+  const betsTodayVolume = useMemo(
+    () => betsToday.reduce((sum, b) => sum + b.totalAmount, 0),
+    [betsToday]
+  );
+
+  const pendingDeposits = useMemo(
+    () => paymentRequests.filter((r) => r.status === 'pending' && r.type === 'deposit'),
+    [paymentRequests]
+  );
+  const pendingWithdraws = useMemo(
+    () => paymentRequests.filter((r) => r.status === 'pending' && r.type === 'withdraw'),
+    [paymentRequests]
+  );
+  const totalPendingRequests = pendingDeposits.length + pendingWithdraws.length;
+
+  // Live bet volume for current period of controlMode
+  const livePeriodVolume = useMemo(() => {
+    const relevant = allBets.filter(
+      (b) =>
+        b.mode === controlMode &&
+        b.period === controlPeriodInfo.period &&
+        b.status === 'pending'
+    );
+    const vol = {
+      green: 0,
+      violet: 0,
+      red: 0,
+      big: 0,
+      small: 0,
+      numbers: Array(10).fill(0) as number[],
+      total: 0,
+    };
+    for (const b of relevant) {
+      vol.total += b.totalAmount;
+      if (b.selection.category === 'color') {
+        if (b.selection.value === 'green') vol.green += b.totalAmount;
+        if (b.selection.value === 'violet') vol.violet += b.totalAmount;
+        if (b.selection.value === 'red') vol.red += b.totalAmount;
+      } else if (b.selection.category === 'size') {
+        if (b.selection.value === 'big') vol.big += b.totalAmount;
+        if (b.selection.value === 'small') vol.small += b.totalAmount;
+      } else if (b.selection.category === 'number') {
+        const idx = Number(b.selection.value);
+        if (idx >= 0 && idx <= 9) vol.numbers[idx] += b.totalAmount;
+      }
+    }
+    return vol;
+  }, [allBets, controlMode, controlPeriodInfo.period]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userQuery.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter(
+      (u) =>
+        u.uid.toLowerCase().includes(q) ||
+        u.mobile.includes(q) ||
+        u.nickname.toLowerCase().includes(q)
+    );
+  }, [users, userQuery]);
+
+  const displayedRequests = useMemo(() => {
+    if (requestFilter === 'pending') {
+      return paymentRequests.filter((r) => r.status === 'pending');
+    }
+    return paymentRequests.filter((r) => r.status !== 'pending');
+  }, [paymentRequests, requestFilter]);
+
+  const lockedNumber = forcedResults[controlMode];
+
+  const handleConfirmAdjust = (userId: string, mode: 'add' | 'deduct') => {
+    const amt = Number(adjustAmount);
+    if (!Number.isFinite(amt) || amt <= 0) return;
+    onAdjustUserBalance(userId, mode === 'add' ? amt : -amt);
+    setAdjustTarget(null);
+  };
+
+  const handleSaveSettingsSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedName = draftSiteName.trim() || 'WinGoPro';
+    const cleanedBonus = Math.max(0, Number(draftWelcomeBonus) || 0);
+    onSaveSiteConfig({
+      siteName: cleanedName,
+      announcement: draftAnnouncement.trim(),
+      welcomeBonus: cleanedBonus,
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-[#11131A] flex justify-center">
+      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] pb-10 flex flex-col">
+        {/* Top Dark-Crimson Admin Bar */}
+        <header className="bg-gradient-to-r from-[#181B24] via-[#222634] to-[#181B24] text-white px-4 py-3.5 sticky top-0 z-30 shadow-md">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+                <Crown className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold tracking-tight truncate">
+                  Admin Panel
+                </div>
+                <div className="text-[10px] text-slate-400 truncate">
+                  {siteConfig.siteName} Control Center
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onExitToPlayer}
+                className="h-8 px-2.5 rounded-lg bg-[#E52B2B] hover:bg-[#CC1F28] text-white text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Player View</span>
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 flex items-center justify-center transition cursor-pointer"
+                aria-label="Log Out"
+                title="Log Out"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Admin Section Tabs */}
+          <div className="mt-3 grid grid-cols-5 gap-1">
+            {(
+              [
+                { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+                { id: 'control', label: 'Result', icon: Sliders },
+                { id: 'users', label: 'Users', icon: Users },
+                { id: 'requests', label: 'Requests', icon: Wallet },
+                { id: 'settings', label: 'Settings', icon: Settings },
+              ] as { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative py-2 px-1 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+                    active
+                      ? 'bg-[#E52B2B] text-white shadow-sm'
+                      : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span className="text-[10px] font-bold leading-none whitespace-nowrap">
+                    {tab.label}
+                  </span>
+                  {tab.id === 'requests' && totalPendingRequests > 0 && (
+                    <span className="absolute -top-1 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono-num text-[9px] font-black flex items-center justify-center">
+                      {totalPendingRequests}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </header>
+
+        {/* TAB 1: OVERVIEW */}
+        {activeTab === 'overview' && (
+          <div className="p-3.5 space-y-3.5">
+            {/* Active Period Live Card */}
+            <div className="rounded-2xl bg-gradient-to-br from-[#F95959] to-[#CC1F28] text-white p-4 shadow-md">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-white/85">
+                  Active Period ({MODE_MAP[controlMode].label})
+                </span>
+                <span className="font-mono-num text-sm font-black bg-black/20 px-2.5 py-0.5 rounded-lg">
+                  {m1}{m2}:{s1}{s2}
+                </span>
+              </div>
+              <div className="mt-1.5 font-mono-num text-lg font-black tracking-tight">
+                {controlPeriodInfo.period}
+              </div>
+              <div className="mt-2 flex items-center justify-between text-[11px] text-white/90">
+                <span>
+                  Mode:{' '}
+                  <strong>
+                    {lockedNumber !== null
+                      ? `Locked → #${lockedNumber}`
+                      : 'Auto / Random'}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('control')}
+                  className="underline font-bold cursor-pointer"
+                >
+                  Manage Result →
+                </button>
+              </div>
+            </div>
+
+            {/* 4 KPI Summary Cards */}
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab('users')}
+                className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs text-left hover:border-slate-200 transition cursor-pointer"
+              >
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Total Registered Users
+                </div>
+                <div className="mt-1.5 font-mono-num text-2xl font-black text-slate-900">
+                  {users.length}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  {users.filter((u) => u.status === 'active').length} active ·{' '}
+                  {users.filter((u) => u.status === 'blocked').length} blocked
+                </div>
+              </button>
+
+              <div className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Bets Placed Today
+                </div>
+                <div className="mt-1.5 font-mono-num text-2xl font-black text-slate-900">
+                  {betsToday.length}
+                </div>
+                <div className="mt-1 font-mono-num text-[11px] font-bold text-emerald-600">
+                  Vol {formatINR(betsTodayVolume)}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setRequestFilter('pending');
+                  setActiveTab('requests');
+                }}
+                className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs text-left hover:border-emerald-200 transition cursor-pointer"
+              >
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Pending Deposits
+                </div>
+                <div className="mt-1.5 font-mono-num text-2xl font-black text-[#17B15E]">
+                  {pendingDeposits.length}
+                </div>
+                <div className="mt-1 font-mono-num text-[11px] font-semibold text-slate-500">
+                  {formatINR(pendingDeposits.reduce((s, r) => s + r.amount, 0))}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setRequestFilter('pending');
+                  setActiveTab('requests');
+                }}
+                className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs text-left hover:border-red-200 transition cursor-pointer"
+              >
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Pending Withdrawals
+                </div>
+                <div className="mt-1.5 font-mono-num text-2xl font-black text-[#EE3E3E]">
+                  {pendingWithdraws.length}
+                </div>
+                <div className="mt-1 font-mono-num text-[11px] font-semibold text-slate-500">
+                  {formatINR(pendingWithdraws.reduce((s, r) => s + r.amount, 0))}
+                </div>
+              </button>
+            </div>
+
+            {/* All 4 Timers Quick Status */}
+            <div className="bg-white rounded-2xl p-4 border border-slate-100 shadow-xs">
+              <div className="text-xs font-extrabold text-slate-900 mb-3">
+                All WinGo Timers Live Status
+              </div>
+              <div className="divide-y divide-slate-100">
+                {GAME_MODES.map((m) => {
+                  const info = getPeriodInfoForTime(m.id, nowMs);
+                  const tm = formatTimeMMSS(info.timeLeft);
+                  const forced = forcedResults[m.id];
+                  return (
+                    <div
+                      key={m.id}
+                      className="py-2.5 flex items-center justify-between text-xs"
+                    >
+                      <div>
+                        <div className="font-bold text-slate-800">{m.label}</div>
+                        <div className="font-mono-num text-[10px] text-slate-400">
+                          {info.period}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`text-[10px] font-bold ${
+                            forced !== null ? 'text-amber-600' : 'text-slate-400'
+                          }`}
+                        >
+                          {forced !== null ? `Locked: #${forced}` : 'Auto'}
+                        </span>
+                        <span className="font-mono-num font-extrabold text-red-600 bg-red-50 px-2 py-0.5 rounded-md">
+                          {tm.m1}{tm.m2}:{tm.s1}{tm.s2}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: LIVE RESULT CONTROL */}
+        {activeTab === 'control' && (
+          <div className="p-3.5 space-y-3.5">
+            {/* Mode Selector */}
+            <div className="grid grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-100 shadow-xs">
+              {GAME_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setControlMode(m.id)}
+                  className={`py-2 rounded-xl text-xs font-extrabold transition cursor-pointer ${
+                    controlMode === m.id
+                      ? 'bg-[#E52B2B] text-white shadow-xs'
+                      : 'text-slate-500 hover:bg-slate-50'
+                  }`}
+                >
+                  {m.shortLabel}
+                </button>
+              ))}
+            </div>
+
+            {/* Live Period & Timer Box */}
+            <div className="bg-[#181B24] text-white rounded-2xl p-4 shadow-md">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[11px] font-semibold text-slate-400">
+                    {MODE_MAP[controlMode].label} · Active Period
+                  </div>
+                  <div className="font-mono-num text-sm font-extrabold mt-0.5">
+                    {controlPeriodInfo.period}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[10px] text-slate-400">Time Remaining</div>
+                  <div
+                    className={`font-mono-num text-2xl font-black ${
+                      controlPeriodInfo.timeLeft <= 5
+                        ? 'text-amber-400'
+                        : 'text-emerald-400'
+                    }`}
+                  >
+                    {m1}{m2}:{s1}{s2}
+                  </div>
+                </div>
+              </div>
+
+              {/* Current Period Bet Volume Breakdown */}
+              <div className="mt-4 pt-3 border-t border-white/10">
+                <div className="flex items-center justify-between text-[11px] text-slate-300 mb-2">
+                  <span>Current Round Bet Volume</span>
+                  <span className="font-mono-num font-bold text-white">
+                    Total {formatINR(livePeriodVolume.total)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5 text-center">
+                  <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/30 py-1.5 px-1">
+                    <div className="text-[10px] font-bold text-emerald-300">Green</div>
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                      ₹{livePeriodVolume.green}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-purple-500/20 border border-purple-500/30 py-1.5 px-1">
+                    <div className="text-[10px] font-bold text-purple-300">Violet</div>
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                      ₹{livePeriodVolume.violet}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-red-500/20 border border-red-500/30 py-1.5 px-1">
+                    <div className="text-[10px] font-bold text-red-300">Red</div>
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                      ₹{livePeriodVolume.red}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-amber-500/20 border border-amber-500/30 py-1.5 px-1">
+                    <div className="text-[10px] font-bold text-amber-300">Big</div>
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                      ₹{livePeriodVolume.big}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-blue-500/20 border border-blue-500/30 py-1.5 px-1">
+                    <div className="text-[10px] font-bold text-blue-300">Small</div>
+                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5">
+                      ₹{livePeriodVolume.small}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Result Lock Selector Card */}
+            <div className="bg-white rounded-2xl p-4 border border-slate-100 shadow-xs space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-extrabold text-slate-900">
+                    Next Round Result Setter
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Tap any ball (0–9) to lock the exact draw result
+                  </div>
+                </div>
+
+                {/* Auto / Random Mode Toggle */}
+                <button
+                  type="button"
+                  onClick={() => onSetForcedResult(controlMode, null)}
+                  className={`h-8 px-3 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+                    lockedNumber === null
+                      ? 'bg-[#17B15E] text-white shadow-xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  <span>Auto / Random</span>
+                </button>
+              </div>
+
+              {/* Active Lock Banner */}
+              <div
+                className={`rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs font-bold ${
+                  lockedNumber !== null
+                    ? 'bg-amber-50 border border-amber-300 text-amber-900'
+                    : 'bg-[#F5F6FA] border border-slate-200 text-slate-600'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {lockedNumber !== null ? (
+                    <Lock className="w-4 h-4 text-amber-600" />
+                  ) : (
+                    <Shuffle className="w-4 h-4 text-emerald-600" />
+                  )}
+                  <span>
+                    {lockedNumber !== null
+                      ? `Locked Next Result: #${lockedNumber} (${getColorsForNumber(
+                          lockedNumber
+                        ).join(' + ')}, ${getSizeForNumber(lockedNumber)})`
+                      : 'Auto / Random Mode Active'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 0-9 Ball Grid with per-number bet totals */}
+              <div className="grid grid-cols-5 gap-2.5 pt-1">
+                {NUMBERS.map((num) => {
+                  const isLocked = lockedNumber === num;
+                  const numVol = livePeriodVolume.numbers[num];
+                  return (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() =>
+                        onSetForcedResult(controlMode, isLocked ? null : num)
+                      }
+                      className={`flex flex-col items-center p-1.5 rounded-xl border transition cursor-pointer active:scale-95 ${
+                        isLocked
+                          ? 'bg-amber-50 border-amber-400 shadow-sm'
+                          : 'bg-[#F8F9FC] border-slate-100 hover:border-slate-300'
+                      }`}
+                    >
+                      <NumberBall num={num} size="sm" highlighted={isLocked} />
+                      <span className="mt-1 font-mono-num text-[10px] font-bold text-slate-600">
+                        {numVol > 0 ? `₹${numVol}` : isLocked ? 'LOCK' : '—'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: USERS MANAGEMENT */}
+        {activeTab === 'users' && (
+          <div className="p-3.5 space-y-3">
+            {/* Search Input */}
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search by UID, Mobile, or Nickname..."
+                value={userQuery}
+                onChange={(e) => setUserQuery(e.target.value)}
+                className="w-full h-11 pl-10 pr-4 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-red-400"
+              />
+            </div>
+
+            {/* Users List */}
+            <div className="space-y-2.5">
+              {filteredUsers.map((user) => {
+                const isSelf = user.id === currentAdminId;
+                const isBlocked = user.status === 'blocked';
+                const isAdjusting = adjustTarget?.userId === user.id;
+
+                return (
+                  <div
+                    key={user.id}
+                    className={`bg-white rounded-2xl p-3.5 border shadow-xs ${
+                      isBlocked ? 'border-red-200 bg-red-50/30' : 'border-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-extrabold text-slate-900 truncate">
+                            {user.nickname}
+                          </span>
+                          {user.role === 'admin' && (
+                            <span className="text-[10px] font-extrabold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
+                              ADMIN
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 font-mono-num text-[11px] text-slate-500">
+                          UID {user.uid} · +91 {user.mobile}
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <div className="font-mono-num text-sm font-black text-slate-900">
+                          {formatINR(user.balance)}
+                        </div>
+                        <div
+                          className={`text-[10px] font-extrabold mt-0.5 ${
+                            isBlocked ? 'text-red-600' : 'text-emerald-600'
+                          }`}
+                        >
+                          {isBlocked ? 'Blocked' : 'Active'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Action Row */}
+                    <div className="mt-3 grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdjustTarget(
+                            isAdjusting && adjustTarget?.mode === 'add'
+                              ? null
+                              : { userId: user.id, mode: 'add' }
+                          );
+                          setAdjustAmount('500');
+                        }}
+                        className="h-8 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Bal</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdjustTarget(
+                            isAdjusting && adjustTarget?.mode === 'deduct'
+                              ? null
+                              : { userId: user.id, mode: 'deduct' }
+                          );
+                          setAdjustAmount('500');
+                        }}
+                        className="h-8 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                        <span>Deduct</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isSelf}
+                        onClick={() => onToggleBlockUser(user.id)}
+                        className={`h-8 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                          isBlocked
+                            ? 'bg-slate-800 hover:bg-slate-900 text-white'
+                            : 'bg-red-50 hover:bg-red-100 text-red-600'
+                        }`}
+                      >
+                        {isBlocked ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Unblock</span>
+                          </>
+                        ) : (
+                          <>
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Block</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Inline Balance Adjustment Drawer */}
+                    {isAdjusting && adjustTarget && (
+                      <div className="mt-3 pt-3 border-t border-slate-100 space-y-2">
+                        <div className="flex items-center gap-1.5">
+                          {QUICK_ADJUST.map((amt) => (
+                            <button
+                              key={amt}
+                              type="button"
+                              onClick={() => setAdjustAmount(String(amt))}
+                              className={`flex-1 h-7 rounded-md font-mono-num text-[10px] font-bold cursor-pointer ${
+                                adjustAmount === String(amt)
+                                  ? 'bg-slate-900 text-white'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              ₹{amt}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min={1}
+                            value={adjustAmount}
+                            onChange={(e) => setAdjustAmount(e.target.value)}
+                            className="flex-1 h-9 px-3 rounded-lg bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-bold focus:outline-none focus:border-red-400"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleConfirmAdjust(user.id, adjustTarget.mode)
+                            }
+                            className={`h-9 px-4 rounded-lg text-white text-xs font-extrabold cursor-pointer ${
+                              adjustTarget.mode === 'add'
+                                ? 'bg-[#17B15E]'
+                                : 'bg-[#EE3E3E]'
+                            }`}
+                          >
+                            {adjustTarget.mode === 'add' ? '+ Add' : '− Deduct'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {filteredUsers.length === 0 && (
+                <div className="py-10 text-center text-xs text-slate-400">
+                  No users matched "{userQuery}".
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: DEPOSIT & WITHDRAW REQUESTS */}
+        {activeTab === 'requests' && (
+          <div className="p-3.5 space-y-3">
+            {/* Filter Toggle */}
+            <div className="grid grid-cols-2 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-100 shadow-xs">
+              <button
+                type="button"
+                onClick={() => setRequestFilter('pending')}
+                className={`h-9 rounded-xl text-xs font-extrabold transition cursor-pointer ${
+                  requestFilter === 'pending'
+                    ? 'bg-[#E52B2B] text-white'
+                    : 'text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                Pending ({totalPendingRequests})
+              </button>
+              <button
+                type="button"
+                onClick={() => setRequestFilter('processed')}
+                className={`h-9 rounded-xl text-xs font-extrabold transition cursor-pointer ${
+                  requestFilter === 'processed'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                Processed ({paymentRequests.length - totalPendingRequests})
+              </button>
+            </div>
+
+            {displayedRequests.length === 0 ? (
+              <div className="bg-white rounded-2xl p-10 text-center text-xs text-slate-400 border border-slate-100">
+                {requestFilter === 'pending'
+                  ? 'No pending deposit or withdrawal requests right now.'
+                  : 'No processed requests yet.'}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {displayedRequests.map((req) => {
+                  const isDep = req.type === 'deposit';
+                  return (
+                    <div
+                      key={req.id}
+                      className="bg-white rounded-2xl p-4 border border-slate-100 shadow-xs space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md ${
+                                isDep
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-orange-50 text-orange-700'
+                              }`}
+                            >
+                              {isDep ? 'DEPOSIT' : 'WITHDRAW'}
+                            </span>
+                            <span className="font-mono-num text-[11px] text-slate-500">
+                              UID {req.userUid}
+                            </span>
+                          </div>
+                          <div className="mt-1 font-mono-num text-xs font-bold text-slate-800">
+                            +91 {req.userMobile}
+                          </div>
+                        </div>
+
+                        <div className="text-right">
+                          <div className="font-mono-num text-base font-black text-slate-900">
+                            {formatINR(req.amount)}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {new Date(req.createdAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* UTR / UPI Reference */}
+                      <div className="bg-[#F5F6FA] rounded-xl px-3 py-2 flex items-center justify-between text-xs">
+                        <span className="text-slate-500 font-medium">
+                          {isDep ? 'UTR / Ref:' : 'UPI ID:'}
+                        </span>
+                        <span className="font-mono-num font-bold text-slate-800 truncate ml-2">
+                          {req.reference}
+                        </span>
+                      </div>
+
+                      {req.status === 'pending' ? (
+                        <div className="grid grid-cols-2 gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => onProcessRequest(req.id, 'approve')}
+                            className="h-9 rounded-xl bg-[#17B15E] hover:bg-[#129A50] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Approve</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onProcessRequest(req.id, 'reject')}
+                            className="h-9 rounded-xl bg-[#EE3E3E] hover:bg-[#D92626] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
+                          >
+                            <XCircle className="w-4 h-4" />
+                            <span>Reject</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div
+                          className={`text-xs font-extrabold text-center py-1.5 rounded-lg ${
+                            req.status === 'approved'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-red-50 text-red-600'
+                          }`}
+                        >
+                          {req.status === 'approved'
+                            ? 'Approved'
+                            : isDep
+                            ? 'Rejected'
+                            : 'Rejected (Refunded to Wallet)'}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 5: SETTINGS */}
+        {activeTab === 'settings' && (
+          <div className="p-3.5">
+            <form
+              onSubmit={handleSaveSettingsSubmit}
+              className="bg-white rounded-2xl p-4 border border-slate-100 shadow-xs space-y-4"
+            >
+              <div className="text-sm font-extrabold text-slate-900">
+                Platform Configuration
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Website Name
+                </label>
+                <input
+                  type="text"
+                  value={draftSiteName}
+                  onChange={(e) => setDraftSiteName(e.target.value)}
+                  placeholder="WinGoPro"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-sm font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Scrolling Announcement (Marquee)
+                </label>
+                <textarea
+                  rows={3}
+                  value={draftAnnouncement}
+                  onChange={(e) => setDraftAnnouncement(e.target.value)}
+                  placeholder="Welcome announcement shown in the live ticker..."
+                  className="w-full p-3 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-red-400 resize-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Default Welcome Bonus (₹)
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-mono-num font-bold text-slate-500">
+                    ₹
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    value={draftWelcomeBonus}
+                    onChange={(e) => setDraftWelcomeBonus(e.target.value)}
+                    className="w-full h-11 pl-8 pr-4 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Automatically credited to newly registered users.
+                </p>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full h-11 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] text-white font-extrabold text-sm shadow-md inline-flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>Save Platform Settings</span>
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -6,14 +6,21 @@ import {
   RotateCcw,
   ArrowUpRight,
   ArrowDownLeft,
+  Clock,
 } from 'lucide-react';
-import { Language, UserBet, WalletTransaction } from '../types/game';
+import {
+  Language,
+  PaymentRequest,
+  UserBet,
+  WalletTransaction,
+} from '../types/game';
 import { formatINR, INITIAL_BALANCE } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 
 interface WalletViewProps {
   balance: number;
   transactions: WalletTransaction[];
+  paymentRequests: PaymentRequest[];
   userBets: UserBet[];
   language: Language;
   onOpenDeposit: () => void;
@@ -24,20 +31,30 @@ interface WalletViewProps {
 export const WalletView: React.FC<WalletViewProps> = ({
   balance,
   transactions,
+  paymentRequests,
   userBets,
   language,
   onOpenDeposit,
   onOpenWithdraw,
   onResetDemoBalance,
 }) => {
+  const [section, setSection] = useState<'ledger' | 'requests'>('ledger');
   const [filter, setFilter] = useState<'all' | 'deposit' | 'withdraw' | 'game'>('all');
 
   const totalWagered = userBets.reduce((s, b) => s + b.totalAmount, 0);
   const totalWon = userBets.reduce((s, b) => s + b.payout, 0);
+  const pendingCount = paymentRequests.filter((r) => r.status === 'pending').length;
 
   const filteredTx = transactions.filter((tx) => {
     if (filter === 'all') return true;
-    if (filter === 'deposit') return tx.type === 'deposit' || tx.type === 'bonus' || tx.type === 'reset';
+    if (filter === 'deposit')
+      return (
+        tx.type === 'deposit' ||
+        tx.type === 'bonus' ||
+        tx.type === 'reset' ||
+        tx.type === 'refund' ||
+        tx.type === 'admin_adjust'
+      );
     if (filter === 'withdraw') return tx.type === 'withdraw';
     return tx.type === 'bet' || tx.type === 'win';
   });
@@ -54,7 +71,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
           {formatINR(balance)}
         </div>
         <div className="text-[11px] text-white/80 mt-0.5">
-          Total Demo Wallet Balance
+          Total Wallet Balance
         </div>
 
         <div className="grid grid-cols-2 gap-3 mt-4 text-center">
@@ -108,96 +125,181 @@ export const WalletView: React.FC<WalletViewProps> = ({
           </button>
         </div>
 
-        {/* Transaction Ledger */}
-        <div className="bg-white rounded-2xl shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100 overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
-            <span className="text-xs font-extrabold text-slate-900">
-              Transaction History
+        {/* Toggle between Transactions & Deposit/Withdraw Requests */}
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => setSection('ledger')}
+            className={`h-10 rounded-xl text-xs font-extrabold transition cursor-pointer ${
+              section === 'ledger'
+                ? 'bg-[#E52B2B] text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-100'
+            }`}
+          >
+            Transaction History
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('requests')}
+            className={`h-10 rounded-xl text-xs font-extrabold transition cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+              section === 'requests'
+                ? 'bg-[#E52B2B] text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-100'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>
+              Requests {pendingCount > 0 ? `(${pendingCount})` : ''}
             </span>
-            <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'deposit', label: 'In' },
-                  { id: 'withdraw', label: 'Out' },
-                  { id: 'game', label: 'Game' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setFilter(tab.id)}
-                  className={`px-2 py-1 text-[10px] font-bold rounded-md transition cursor-pointer ${
-                    filter === tab.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          </button>
+        </div>
 
-          {filteredTx.length === 0 ? (
-            <div className="py-10 text-center text-xs text-slate-400">
-              No transactions recorded in this category yet.
+        {/* TRANSACTION LEDGER */}
+        {section === 'ledger' && (
+          <div className="bg-white rounded-2xl shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+              <span className="text-xs font-extrabold text-slate-900">
+                Ledger
+              </span>
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'deposit', label: 'In' },
+                    { id: 'withdraw', label: 'Out' },
+                    { id: 'game', label: 'Game' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilter(tab.id)}
+                    className={`px-2 py-1 text-[10px] font-bold rounded-md transition cursor-pointer ${
+                      filter === tab.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {filteredTx.slice(0, 40).map((tx) => {
-                const isCredit = tx.amount >= 0;
-                return (
+
+            {filteredTx.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-400">
+                No transactions recorded in this category yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {filteredTx.slice(0, 40).map((tx) => {
+                  const isCredit = tx.amount >= 0;
+                  return (
+                    <div
+                      key={tx.id}
+                      className="px-4 py-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className={`w-9 h-9 rounded-xl shrink-0 flex items-center justify-center ${
+                            isCredit
+                              ? 'bg-emerald-50 text-emerald-600'
+                              : 'bg-red-50 text-red-600'
+                          }`}
+                        >
+                          {isCredit ? (
+                            <ArrowDownLeft className="w-4 h-4" />
+                          ) : (
+                            <ArrowUpRight className="w-4 h-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-800 truncate">
+                            {tx.title}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                            {tx.subtitle} ·{' '}
+                            {new Date(tx.timestamp).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div
+                          className={`font-mono-num text-xs font-extrabold ${
+                            isCredit ? 'text-[#17B15E]' : 'text-[#EE3E3E]'
+                          }`}
+                        >
+                          {isCredit ? '+' : ''}
+                          {formatINR(tx.amount)}
+                        </div>
+                        <div className="font-mono-num text-[10px] text-slate-400 mt-0.5">
+                          Bal {formatINR(tx.balanceAfter)}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* DEPOSIT & WITHDRAW REQUESTS STATUS LIST */}
+        {section === 'requests' && (
+          <div className="bg-white rounded-2xl shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100 overflow-hidden">
+            {paymentRequests.length === 0 ? (
+              <div className="py-10 px-4 text-center text-xs text-slate-400">
+                No deposit or withdrawal requests submitted yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {paymentRequests.map((req) => (
                   <div
-                    key={tx.id}
+                    key={req.id}
                     className="px-4 py-3 flex items-center justify-between gap-3"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div
-                        className={`w-9 h-9 rounded-xl shrink-0 flex items-center justify-center ${
-                          isCredit
-                            ? 'bg-emerald-50 text-emerald-600'
-                            : 'bg-red-50 text-red-600'
-                        }`}
-                      >
-                        {isCredit ? (
-                          <ArrowDownLeft className="w-4 h-4" />
-                        ) : (
-                          <ArrowUpRight className="w-4 h-4" />
-                        )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-extrabold text-slate-900 capitalize">
+                          {req.type}
+                        </span>
+                        <span
+                          className={`text-[10px] font-extrabold capitalize ${
+                            req.status === 'approved'
+                              ? 'text-[#17B15E]'
+                              : req.status === 'rejected'
+                              ? 'text-[#EE3E3E]'
+                              : 'text-amber-600'
+                          }`}
+                        >
+                          · {req.status}
+                        </span>
                       </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-slate-800 truncate">
-                          {tx.title}
-                        </div>
-                        <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                          {tx.subtitle} ·{' '}
-                          {new Date(tx.timestamp).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </div>
+                      <div className="font-mono-num text-[10px] text-slate-400 truncate mt-0.5">
+                        {req.type === 'deposit' ? 'UTR: ' : 'UPI: '}
+                        {req.reference}
                       </div>
                     </div>
                     <div className="text-right shrink-0">
-                      <div
-                        className={`font-mono-num text-xs font-extrabold ${
-                          isCredit ? 'text-[#17B15E]' : 'text-[#EE3E3E]'
-                        }`}
-                      >
-                        {isCredit ? '+' : ''}
-                        {formatINR(tx.amount)}
+                      <div className="font-mono-num text-xs font-black text-slate-900">
+                        {formatINR(req.amount)}
                       </div>
-                      <div className="font-mono-num text-[10px] text-slate-400 mt-0.5">
-                        Bal {formatINR(tx.balanceAfter)}
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {new Date(req.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
                       </div>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
