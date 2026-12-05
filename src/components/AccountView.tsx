@@ -1,0 +1,313 @@
+import React, { useState } from 'react';
+import {
+  Copy,
+  Volume2,
+  Globe,
+  Timer,
+  Trash2,
+  Shield,
+  Check,
+  Edit3,
+  Crown,
+} from 'lucide-react';
+import { UserBet, UserSettings } from '../types/game';
+import { formatINR } from '../utils/gameLogic';
+import { t } from '../utils/i18n';
+
+interface AccountViewProps {
+  settings: UserSettings;
+  balance: number;
+  userBets: UserBet[];
+  onUpdateSettings: (partial: Partial<UserSettings>) => void;
+  onCopy: (text: string, label: string) => void;
+  onOpenRules: () => void;
+  onClearAllData: () => void;
+}
+
+export const AccountView: React.FC<AccountViewProps> = ({
+  settings,
+  balance,
+  userBets,
+  onUpdateSettings,
+  onCopy,
+  onOpenRules,
+  onClearAllData,
+}) => {
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(settings.nickname);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const totalWagered = userBets.reduce((s, b) => s + b.totalAmount, 0);
+  const vipLevel = Math.min(10, Math.floor(totalWagered / 2500) + 1);
+  const vipProgress = Math.min(100, Math.round(((totalWagered % 2500) / 2500) * 100));
+
+  const saveNickname = () => {
+    const trimmed = draftName.trim();
+    if (trimmed) {
+      onUpdateSettings({ nickname: trimmed.slice(0, 20) });
+    }
+    setEditingName(false);
+  };
+
+  return (
+    <div className="pb-6">
+      {/* Profile Hero */}
+      <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-4 pt-6 pb-12 rounded-b-[28px] text-white">
+        <div className="flex items-center gap-3.5">
+          {/* Avatar */}
+          <div className="w-16 h-16 rounded-full bg-white/20 border-2 border-white/60 flex items-center justify-center text-2xl font-black shadow-md shrink-0">
+            {settings.nickname.charAt(0).toUpperCase()}
+          </div>
+
+          <div className="flex-1 min-w-0">
+            {editingName ? (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && saveNickname()}
+                  autoFocus
+                  className="h-8 px-2.5 rounded-lg bg-white text-slate-900 text-sm font-bold w-36 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={saveNickname}
+                  className="w-8 h-8 rounded-lg bg-emerald-500 text-white flex items-center justify-center cursor-pointer"
+                  aria-label="Save nickname"
+                >
+                  <Check className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-extrabold truncate">
+                  {settings.nickname}
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftName(settings.nickname);
+                    setEditingName(true);
+                  }}
+                  className="w-7 h-7 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+                  aria-label="Edit nickname"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="mt-1 flex items-center gap-2">
+              <span className="font-mono-num text-xs bg-black/20 px-2.5 py-0.5 rounded-full">
+                UID | {settings.uid}
+              </span>
+              <button
+                type="button"
+                onClick={() => onCopy(settings.uid, 'UID')}
+                className="p-1 hover:bg-white/15 rounded cursor-pointer"
+                aria-label="Copy UID"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* VIP Tier Bar */}
+        <div className="mt-4 bg-black/15 rounded-xl p-3">
+          <div className="flex items-center justify-between text-xs font-bold">
+            <span className="inline-flex items-center gap-1.5 text-amber-300">
+              <Crown className="w-4 h-4" />
+              <span>VIP {vipLevel}</span>
+            </span>
+            <span className="font-mono-num text-white/90">
+              {formatINR(balance)}
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 rounded-full bg-white/20 overflow-hidden">
+            <div
+              className="h-full bg-amber-300 rounded-full transition-all"
+              style={{ width: `${vipProgress}%` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Settings List */}
+      <div className="px-3.5 -mt-6 space-y-3.5">
+        <div className="bg-white rounded-2xl shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100 divide-y divide-slate-100 overflow-hidden">
+          {/* Sound Toggle */}
+          <div className="px-4 py-3.5 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-red-50 text-red-600 flex items-center justify-center">
+                <Volume2 className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  {t(settings.language, 'soundEffects')}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Countdown ticks & win chimes
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.soundEnabled}
+              onClick={() =>
+                onUpdateSettings({ soundEnabled: !settings.soundEnabled })
+              }
+              className={`w-12 h-7 rounded-full p-1 transition-colors cursor-pointer ${
+                settings.soundEnabled ? 'bg-[#17B15E]' : 'bg-slate-200'
+              }`}
+            >
+              <div
+                className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                  settings.soundEnabled ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Language Switcher */}
+          <div className="px-4 py-3.5 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                <Globe className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  {t(settings.language, 'language')}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  English / हिन्दी interface
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ language: 'en' })}
+                className={`px-2.5 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                  settings.language === 'en'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ language: 'hi' })}
+                className={`px-2.5 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                  settings.language === 'hi'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+              >
+                हिन्दी
+              </button>
+            </div>
+          </div>
+
+          {/* Auto-close Result Modal */}
+          <div className="px-4 py-3.5 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                <Timer className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  {t(settings.language, 'autoClosePopup')}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Dismiss win/loss popup after 3s
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.autoCloseResult}
+              onClick={() =>
+                onUpdateSettings({ autoCloseResult: !settings.autoCloseResult })
+              }
+              className={`w-12 h-7 rounded-full p-1 transition-colors cursor-pointer ${
+                settings.autoCloseResult ? 'bg-[#17B15E]' : 'bg-slate-200'
+              }`}
+            >
+              <div
+                className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                  settings.autoCloseResult ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Rules Link */}
+          <button
+            type="button"
+            onClick={onOpenRules}
+            className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 transition text-left cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center">
+                <Shield className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  Game Rules & Fair Play
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Payout multipliers & 2% fee rules
+                </div>
+              </div>
+            </div>
+            <span className="text-xs font-bold text-slate-400">View</span>
+          </button>
+        </div>
+
+        {/* Reset Local Storage */}
+        <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100">
+          {!confirmClear ? (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(true)}
+              className="w-full h-10 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>Clear All Local Data & Restart Fresh</span>
+            </button>
+          ) : (
+            <div className="space-y-2.5 text-center">
+              <p className="text-xs font-semibold text-slate-700">
+                Reset wallet to ₹10,000, clear all bets, and regenerate fresh history?
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="h-9 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearAllData();
+                    setConfirmClear(false);
+                  }}
+                  className="h-9 rounded-lg bg-red-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Confirm Reset
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
