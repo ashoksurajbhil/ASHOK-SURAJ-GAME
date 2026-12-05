@@ -58,9 +58,9 @@ export interface GameStateDoc {
 }
 
 export const DEFAULT_SITE_CONFIG: SiteConfig = {
-  siteName: 'WinGoPro',
+  siteName: 'ASHOK SURAJ GAME',
   announcement:
-    'Welcome to WinGoPro! Enjoy instant 30s, 1Min, 3Min & 5Min color prediction rounds.',
+    'Welcome to ASHOK SURAJ GAME! Enjoy instant 30s, 1Min, 3Min & 5Min color prediction rounds.',
   welcomeBonus: 100,
 };
 
@@ -152,7 +152,7 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
     reportFirestoreError(error, OperationType.WRITE, 'users/9999999999');
   }
 
-  // 2. Pre-seed settings/global if missing
+  // 2. Pre-seed settings/global if missing, or migrate legacy WinGoPro default name
   try {
     const settingsRef = doc(db, 'settings', 'global');
     const settingsSnap = await getDoc(settingsRef);
@@ -161,6 +161,32 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
         ...DEFAULT_SITE_CONFIG,
         updatedAt: now,
       });
+    } else {
+      const existing = settingsSnap.data() as Partial<SiteConfig>;
+      const legacyName =
+        typeof existing.siteName === 'string' &&
+        /^wingo\s*pro$/i.test(existing.siteName.trim());
+      const legacyAnnouncement =
+        typeof existing.announcement === 'string' &&
+        /wingo\s*pro/i.test(existing.announcement);
+      if (legacyName || legacyAnnouncement) {
+        await setDoc(
+          settingsRef,
+          {
+            ...(legacyName ? { siteName: DEFAULT_SITE_CONFIG.siteName } : {}),
+            ...(legacyAnnouncement && typeof existing.announcement === 'string'
+              ? {
+                  announcement: existing.announcement.replace(
+                    /wingo\s*pro/gi,
+                    'ASHOK SURAJ GAME'
+                  ),
+                }
+              : {}),
+            updatedAt: now,
+          },
+          { merge: true }
+        );
+      }
     }
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, 'settings/global');

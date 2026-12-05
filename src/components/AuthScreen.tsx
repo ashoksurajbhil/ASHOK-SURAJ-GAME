@@ -15,6 +15,7 @@ import {
 import { Language, SiteConfig } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
+import { BrandLogo } from './BrandLogo';
 
 interface AuthScreenProps {
   siteConfig: SiteConfig;
@@ -143,21 +144,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           />
 
           {/* Top Bar: Brand Logo + Language Switch */}
-          <div className="relative z-10 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <div className="w-9 h-9 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shadow-inner">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-                  <path
-                    d="M3 7L7.5 11.5L12 5L16.5 11.5L21 7L19 18H5L3 7Z"
-                    fill="#FDE047"
-                    stroke="#FFFFFF"
-                    strokeWidth="1.5"
-                    strokeLinejoin="round"
-                  />
-                  <circle cx="12" cy="14" r="1.8" fill="#DC2626" />
-                </svg>
-              </div>
-              <span className="text-xl font-extrabold tracking-tight text-white">
+          <div className="relative z-10 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <BrandLogo alt={siteConfig.siteName} sizeClass="w-10 h-10" />
+              <span className="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
                 {siteConfig.siteName}
               </span>
             </div>
@@ -165,7 +155,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             <button
               type="button"
               onClick={onToggleLanguage}
-              className="h-9 px-3 rounded-full bg-white/15 hover:bg-white/25 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+              className="h-9 px-3 rounded-full bg-white/15 hover:bg-white/25 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shrink-0"
             >
               <Globe className="w-3.5 h-3.5" />
               <span>{language === 'en' ? 'EN' : 'हिन्दी'}</span>

@@ -9,7 +9,9 @@ interface PromotionViewProps {
 }
 
 export const PromotionView: React.FC<PromotionViewProps> = ({ settings, onCopy }) => {
-  const inviteLink = `https://wingopro.app/register?invite=${settings.inviteCode}`;
+  const inviteLink = `${
+    typeof window !== 'undefined' ? window.location.origin : 'https://ashoksurajgame.app'
+  }/?invite=${settings.inviteCode}`;
 
   const tiers = [
     { level: 'Level 1 (Direct)', rate: '0.60%', members: 14, volume: 42800 },

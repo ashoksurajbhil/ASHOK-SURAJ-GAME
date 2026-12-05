@@ -10,6 +10,7 @@ import {
 import { Language } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
+import { BrandLogo } from './BrandLogo';
 
 interface WalletHeaderProps {
   siteName: string;
@@ -49,28 +50,17 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
       {/* Curved Crimson Header Backdrop */}
       <div className="bg-gradient-to-b from-[#DF2626] via-[#EC3A35] to-[#F95959] pt-3.5 pb-16 px-4 rounded-b-[28px] shadow-sm">
         {/* Top App Bar */}
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           {/* Brand Logo */}
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-white/15 backdrop-blur-sm border border-white/25 flex items-center justify-center shadow-inner">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-                <path
-                  d="M3 7L7.5 11.5L12 5L16.5 11.5L21 7L19 18H5L3 7Z"
-                  fill="#FDE047"
-                  stroke="#FFFFFF"
-                  strokeWidth="1.5"
-                  strokeLinejoin="round"
-                />
-                <circle cx="12" cy="14" r="1.8" fill="#DC2626" />
-              </svg>
-            </div>
-            <span className="text-xl font-extrabold tracking-tight text-white whitespace-nowrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <BrandLogo alt={siteName} sizeClass="w-9 h-9" />
+            <span className="text-[15px] sm:text-base font-extrabold tracking-tight text-white truncate">
               {siteName}
             </span>
           </div>
 
           {/* Right Functional Controls */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onToggleLanguage}

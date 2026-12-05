@@ -23,7 +23,7 @@ interface DepositWithdrawModalProps {
 }
 
 const PRESETS = [100, 500, 1000, 2000, 5000, 10000];
-const PLATFORM_UPI = 'wingopro.pay@okaxis';
+const PLATFORM_UPI = 'ashoksurajgame.pay@okaxis';
 
 export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
   mode,

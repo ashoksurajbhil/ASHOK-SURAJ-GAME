@@ -197,7 +197,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleSaveSettingsSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedName = draftSiteName.trim() || 'WinGoPro';
+    const cleanedName = draftSiteName.trim() || 'ASHOK SURAJ GAME';
     const rawBonus = Number(draftWelcomeBonus);
     const cleanedBonus =
       Number.isFinite(rawBonus) && rawBonus >= 0
@@ -929,7 +929,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="text"
                   value={draftSiteName}
                   onChange={(e) => setDraftSiteName(e.target.value)}
-                  placeholder="WinGoPro"
+                  placeholder="ASHOK SURAJ GAME"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-sm font-bold text-slate-900 focus:outline-none focus:border-red-400"
                 />
               </div>
