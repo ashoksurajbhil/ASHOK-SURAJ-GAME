@@ -4,20 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>ASHOK SURAJ GAME — Live Color Prediction Game</title>
-    <meta name="description" content="ASHOK SURAJ GAME — Live Color Prediction Game with multi-timer rounds, SVG trend charts, interactive bet slips, and real-time wallet sync." />
+    <meta name="description" content="ASHOK SURAJ GAME — Live Color Prediction Game with multi-timer rounds, SVG trend" />
     <meta property="og:title" content="ASHOK SURAJ GAME — Live Color Prediction Game" />
-    <meta property="og:description" content="ASHOK SURAJ GAME — Live Color Prediction Game with multi-timer rounds, SVG trend charts, interactive bet slips, and real-time wallet sync." />
+    <meta property="og:description" content="ASHOK SURAJ GAME — Live Color Prediction Game with multi-timer rounds, SVG" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/jpeg" href="/profile.jpg" />
     <link rel="apple-touch-icon" href="/profile.jpg" />
+    <link rel="manifest" href="/manifest.json" />
+    <meta name="theme-color" content="#e53935" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   </head>
-  <body class="bg-[#11131A] text-[#181A20] antialiased selection:bg-red-500/20">
+  <body class="bg-[#11131A] text-[#F8FAFC] antialiased selection:bg-red-500/20">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js');
+      }
+    </script>
   </body>
 </html>
-<link rel="manifest" href="/manifest.json" />
