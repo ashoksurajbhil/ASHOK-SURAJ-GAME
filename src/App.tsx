@@ -30,6 +30,7 @@ import { testFirestoreConnection } from './firebase';
 import {
   adjustUserBalanceInFirestore,
   bootstrapFirestoreDefaults,
+  changeAdminPasswordInFirestore,
   claimCheckInInFirestore,
   claimMissionInFirestore,
   DEFAULT_SITE_CONFIG,
@@ -75,7 +76,6 @@ interface DeviceSession {
   currentUserMobile: string | null;
   rememberedLogin: {
     mobile: string;
-    password: string;
     remember: boolean;
   };
   preferences: {
@@ -88,21 +88,29 @@ interface DeviceSession {
 function loadDeviceSession(): DeviceSession {
   const fallback: DeviceSession = {
     currentUserMobile: null,
-    rememberedLogin: { mobile: '', password: '', remember: true },
+    rememberedLogin: { mobile: '', remember: true },
     preferences: { soundEnabled: true, language: 'en', autoCloseResult: true },
   };
   try {
     const raw = localStorage.getItem(DEVICE_SESSION_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<DeviceSession>;
+    const rawMobile =
+      typeof parsed.currentUserMobile === 'string' && /^\d{10}$/.test(parsed.currentUserMobile)
+        ? parsed.currentUserMobile
+        : null;
+    const remMobile =
+      typeof parsed.rememberedLogin?.mobile === 'string'
+        ? parsed.rememberedLogin.mobile.replace(/\D/g, '').slice(0, 10)
+        : '';
     return {
-      currentUserMobile:
-        typeof parsed.currentUserMobile === 'string'
-          ? parsed.currentUserMobile
-          : null,
+      currentUserMobile: rawMobile,
       rememberedLogin: {
-        ...fallback.rememberedLogin,
-        ...(parsed.rememberedLogin ?? {}),
+        mobile: remMobile,
+        remember:
+          typeof parsed.rememberedLogin?.remember === 'boolean'
+            ? parsed.rememberedLogin.remember
+            : fallback.rememberedLogin.remember,
       },
       preferences: {
         ...fallback.preferences,
@@ -148,12 +156,14 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [quickMultiplier, setQuickMultiplier] = useState<number>(1);
   const [betSelection, setBetSelection] = useState<BetSelection | null>(null);
+  const [betSubmitting, setBetSubmitting] = useState<boolean>(false);
   const [howToPlayOpen, setHowToPlayOpen] = useState<boolean>(false);
   const [walletModalMode, setWalletModalMode] = useState<'deposit' | 'withdraw' | null>(null);
   const [resultPopup, setResultPopup] = useState<ResultPopupData | null>(null);
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  const betTxLockRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
@@ -280,7 +290,7 @@ export default function App() {
     [users, session.currentUserMobile]
   );
 
-  // Immediately enforce logout if Admin blocks this user from another device!
+  // Strict Session Integrity: verify blocked status, account existence, and admin role strictly from live Firestore snapshot
   useEffect(() => {
     if (currentUser && currentUser.status === 'blocked') {
       setSession((prev) => ({ ...prev, currentUserMobile: null }));
@@ -288,8 +298,21 @@ export default function App() {
       setBetSelection(null);
       setWalletModalMode(null);
       showToast('Your account has been blocked by the administrator.', 'info');
+      return;
     }
-  }, [currentUser, showToast]);
+
+    if (usersLoaded && session.currentUserMobile && !currentUser) {
+      setSession((prev) => ({ ...prev, currentUserMobile: null }));
+      setAdminViewOpen(false);
+      setBetSelection(null);
+      setWalletModalMode(null);
+      return;
+    }
+
+    if (adminViewOpen && (!currentUser || currentUser.role !== 'admin')) {
+      setAdminViewOpen(false);
+    }
+  }, [currentUser, usersLoaded, session.currentUserMobile, adminViewOpen, showToast]);
 
   // Compute live period info for active mode
   const activePeriodInfo = useMemo(
@@ -440,10 +463,13 @@ export default function App() {
       mobile: string;
       password: string;
       remember: boolean;
-    }): Promise<string | null> => {
+    }): Promise<{ error?: string; countAsFailure?: boolean } | null> => {
       const res = await loginUserFromFirestore(mobile, password);
       if (res.error || !res.user) {
-        return res.error || 'Login failed.';
+        return {
+          error: res.error || 'Login failed.',
+          countAsFailure: res.countAsFailure,
+        };
       }
 
       // Ensure user exists in local state immediately while snapshot catches up
@@ -456,8 +482,8 @@ export default function App() {
         ...prev,
         currentUserMobile: res.user!.mobile,
         rememberedLogin: remember
-          ? { mobile, password, remember: true }
-          : { mobile: '', password: '', remember: false },
+          ? { mobile, remember: true }
+          : { mobile: '', remember: false },
       }));
       setNavTab('home');
       setAdminViewOpen(false);
@@ -536,8 +562,46 @@ export default function App() {
       quantity: number;
       multiplier: number;
     }) => {
+      // Strict transaction lock prevents double-tap or rapid bet spam
+      if (betTxLockRef.current) return;
+
       const mobile = currentUserMobileRef.current;
       if (!mobile) return;
+
+      const liveUser = usersRef.current.find((u) => u.mobile === mobile);
+      if (!liveUser) {
+        showToast('Session expired. Please log in again.', 'info');
+        setBetSelection(null);
+        return;
+      }
+      if (liveUser.status === 'blocked') {
+        showToast('Your account is blocked.', 'info');
+        setBetSelection(null);
+        return;
+      }
+
+      // Strict input validation: reject NaN, negative, < ₹1, or > live Firestore balance
+      if (
+        !Number.isFinite(unitAmount) ||
+        !Number.isFinite(quantity) ||
+        !Number.isFinite(multiplier) ||
+        unitAmount < 1 ||
+        quantity < 1 ||
+        multiplier < 1
+      ) {
+        showToast('Invalid bet amount. Minimum bet is ₹1.', 'info');
+        return;
+      }
+
+      const computedTotal = roundCurrency(unitAmount * quantity * multiplier);
+      if (!Number.isFinite(computedTotal) || computedTotal < 1) {
+        showToast('Invalid bet amount. Minimum bet is ₹1.', 'info');
+        return;
+      }
+      if (computedTotal > liveUser.balance) {
+        showToast('Insufficient wallet balance.', 'info');
+        return;
+      }
 
       const currentInfo = getPeriodInfoForTime(activeMode, Date.now());
       if (currentInfo.timeLeft <= 5) {
@@ -546,28 +610,35 @@ export default function App() {
         return;
       }
 
-      const res = await placeBetInFirestore({
-        mobile,
-        mode: activeMode,
-        period: currentInfo.period,
-        selection,
-        unitAmount,
-        quantity,
-        multiplier,
-      });
+      betTxLockRef.current = true;
+      setBetSubmitting(true);
+      try {
+        const res = await placeBetInFirestore({
+          mobile,
+          mode: activeMode,
+          period: currentInfo.period,
+          selection,
+          unitAmount,
+          quantity,
+          multiplier,
+        });
 
-      if (res.error || !res.bet) {
-        showToast(res.error || 'Could not place bet.', 'info');
-        return;
+        if (res.error || !res.bet) {
+          showToast(res.error || 'Could not place bet.', 'info');
+          return;
+        }
+
+        soundEngine.playBetConfirm();
+        setBetSelection(null);
+        showToast(
+          `Bet placed: ${formatINR(res.bet.totalAmount)} (Contract ${formatINR(
+            res.bet.contractAmount
+          )}) on ${selection.label}`
+        );
+      } finally {
+        betTxLockRef.current = false;
+        setBetSubmitting(false);
       }
-
-      soundEngine.playBetConfirm();
-      setBetSelection(null);
-      showToast(
-        `Bet placed: ${formatINR(res.bet.totalAmount)} (Contract ${formatINR(
-          res.bet.contractAmount
-        )}) on ${selection.label}`
-      );
     },
     [activeMode, showToast]
   );
@@ -703,6 +774,34 @@ export default function App() {
         soundEngine.playBetConfirm();
         showToast('Global settings synced to Firebase!');
       }
+    },
+    [showToast]
+  );
+
+  const handleChangeAdminPassword = useCallback(
+    async ({
+      currentPassword,
+      newPassword,
+    }: {
+      currentPassword: string;
+      newPassword: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const mobile = currentUserMobileRef.current;
+      const liveUser = mobile ? usersRef.current.find((u) => u.mobile === mobile) : null;
+      if (!mobile || !liveUser || liveUser.role !== 'admin') {
+        return { ok: false, error: 'Unauthorized: admin access required.' };
+      }
+
+      const res = await changeAdminPasswordInFirestore({
+        mobile,
+        currentPassword,
+        newPassword,
+      });
+      if (res.ok) {
+        soundEngine.playBetConfirm();
+        showToast('Admin password updated and encrypted with SHA-256!');
+      }
+      return res;
     },
     [showToast]
   );
@@ -845,7 +944,6 @@ export default function App() {
           siteConfig={siteConfig}
           language={session.preferences.language}
           rememberedMobile={session.rememberedLogin.mobile}
-          rememberedPassword={session.rememberedLogin.password}
           rememberDefault={session.rememberedLogin.remember}
           onToggleLanguage={() => {
             const next = session.preferences.language === 'en' ? 'hi' : 'en';
@@ -881,6 +979,7 @@ export default function App() {
           onToggleBlockUser={handleToggleBlockUser}
           onProcessRequest={handleProcessRequest}
           onSaveSiteConfig={handleSaveSiteConfig}
+          onChangeAdminPassword={handleChangeAdminPassword}
         />
       </>
     );
@@ -1063,7 +1162,10 @@ export default function App() {
           balance={currentUser.balance}
           initialMultiplier={quickMultiplier}
           language={session.preferences.language}
-          onClose={() => setBetSelection(null)}
+          isSubmitting={betSubmitting}
+          onClose={() => {
+            if (!betSubmitting) setBetSelection(null);
+          }}
           onConfirmBet={handleConfirmBet}
           onOpenRules={() => setHowToPlayOpen(true)}
         />

@@ -38,6 +38,13 @@ import {
   roundCurrency,
   seedInitialHistory,
 } from '../utils/gameLogic';
+import {
+  constantTimeEqual,
+  DEFAULT_ADMIN_PASSWORD_HASH,
+  hashPasswordSHA256,
+  isSha256Hash,
+  LEGACY_ADMIN_PASSWORD_HASH,
+} from '../utils/security';
 
 export interface FirestoreTransactionDoc extends WalletTransaction {
   isPaymentRequest?: boolean;
@@ -64,7 +71,11 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   welcomeBonus: 100,
 };
 
-function normalizeUserDoc(docId: string, data: Record<string, unknown>): UserAccount {
+function normalizeUserDoc(
+  docId: string,
+  data: Record<string, unknown>,
+  includePassword = false
+): UserAccount {
   const mobile = typeof data.mobile === 'string' && data.mobile ? data.mobile : docId;
   const blocked = data.blocked === true || data.status === 'blocked';
   const rawBal = typeof data.balance === 'number' ? data.balance : 0;
@@ -78,7 +89,8 @@ function normalizeUserDoc(docId: string, data: Record<string, unknown>): UserAcc
     id: mobile,
     uid: typeof data.uid === 'string' && data.uid ? data.uid : mobile.slice(-6),
     mobile,
-    password: typeof data.password === 'string' ? data.password : '',
+    password:
+      includePassword && typeof data.password === 'string' ? data.password : '',
     nickname:
       typeof data.nickname === 'string' && data.nickname
         ? data.nickname
@@ -124,7 +136,8 @@ function generateUniqueUidFromList(existingUsers: UserAccount[]): string {
 export async function bootstrapFirestoreDefaults(): Promise<void> {
   const now = Date.now();
 
-  // 1. Pre-seed Default Admin (doc ID = 9999999999) if missing
+  // 1. Pre-seed Default Admin (doc ID = 9999999999) with SHA-256 hashed password if missing,
+  //    or auto-migrate legacy plaintext admin password to the hardened SHA-256 digest
   try {
     const adminRef = doc(db, 'users', '9999999999');
     const adminSnap = await getDoc(adminRef);
@@ -133,7 +146,7 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
         id: '9999999999',
         uid: '100001',
         mobile: '9999999999',
-        password: 'admin123',
+        password: DEFAULT_ADMIN_PASSWORD_HASH,
         nickname: 'Admin Master',
         inviteCode: 'WGADMIN1',
         role: 'admin',
@@ -147,6 +160,17 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
           claimedMissions: [],
         },
       });
+    } else {
+      const existingData = adminSnap.data() as Record<string, unknown>;
+      const storedPass =
+        typeof existingData.password === 'string' ? existingData.password : '';
+      if (storedPass && !isSha256Hash(storedPass)) {
+        const storedHash = await hashPasswordSHA256(storedPass);
+        const migratedHash = constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
+          ? DEFAULT_ADMIN_PASSWORD_HASH
+          : storedHash;
+        await updateDoc(adminRef, { password: migratedHash });
+      }
     }
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, 'users/9999999999');
@@ -387,26 +411,149 @@ export function subscribeToSettings(
 export async function loginUserFromFirestore(
   mobile: string,
   password: string
-): Promise<{ user?: UserAccount; error?: string }> {
+): Promise<{ user?: UserAccount; error?: string; countAsFailure?: boolean }> {
+  const cleanMobile = mobile.replace(/\D/g, '').slice(0, 10);
+  if (cleanMobile.length !== 10 || !password) {
+    return {
+      error: 'Please enter a valid 10-digit mobile number and password.',
+      countAsFailure: false,
+    };
+  }
+
   try {
-    const userRef = doc(db, 'users', mobile);
+    const userRef = doc(db, 'users', cleanMobile);
     const snap = await getDoc(userRef);
     if (!snap.exists()) {
       return {
-        error: 'Account not found. Please check your mobile number or register.',
+        error: 'Invalid mobile number or password.',
+        countAsFailure: true,
       };
     }
-    const user = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-    if (user.password !== password) {
-      return { error: 'Incorrect password. Please try again.' };
+
+    const userWithPass = normalizeUserDoc(
+      snap.id,
+      snap.data() as Record<string, unknown>,
+      true
+    );
+    const stored = userWithPass.password;
+    const inputHash = await hashPasswordSHA256(password);
+
+    let passwordMatches = false;
+    let shouldMigrateToHash: string | null = null;
+
+    if (isSha256Hash(stored)) {
+      passwordMatches = constantTimeEqual(stored, inputHash);
+    } else if (stored) {
+      // Legacy plaintext account in Firestore: verify & auto-migrate to SHA-256
+      const storedHash = await hashPasswordSHA256(stored);
+      if (
+        cleanMobile === '9999999999' &&
+        constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
+      ) {
+        if (constantTimeEqual(inputHash, DEFAULT_ADMIN_PASSWORD_HASH)) {
+          passwordMatches = true;
+          shouldMigrateToHash = DEFAULT_ADMIN_PASSWORD_HASH;
+        }
+      } else if (constantTimeEqual(storedHash, inputHash)) {
+        passwordMatches = true;
+        shouldMigrateToHash = inputHash;
+      }
     }
-    if (user.status === 'blocked') {
-      return { error: 'Your account has been blocked by the administrator.' };
+
+    if (!passwordMatches) {
+      return {
+        error: 'Incorrect password. Please try again.',
+        countAsFailure: true,
+      };
     }
-    return { user };
+
+    if (shouldMigrateToHash) {
+      try {
+        await updateDoc(userRef, { password: shouldMigrateToHash });
+      } catch {
+        // Non-fatal; will retry migration on next login
+      }
+    }
+
+    if (userWithPass.status === 'blocked') {
+      return {
+        error: 'Your account has been blocked by the administrator.',
+        countAsFailure: false,
+      };
+    }
+
+    // Never expose password hash to React state
+    return { user: { ...userWithPass, password: '' } };
   } catch (error) {
-    reportFirestoreError(error, OperationType.GET, `users/${mobile}`);
-    return { error: 'Unable to reach Firebase server. Please try again.' };
+    reportFirestoreError(error, OperationType.GET, `users/${cleanMobile}`);
+    return {
+      error: 'Unable to reach Firebase server. Please try again.',
+      countAsFailure: false,
+    };
+  }
+}
+
+export async function changeAdminPasswordInFirestore(params: {
+  mobile: string;
+  currentPassword: string;
+  newPassword: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { mobile, currentPassword, newPassword } = params;
+  if (!currentPassword || !newPassword) {
+    return { ok: false, error: 'Please fill in all password fields.' };
+  }
+  if (newPassword.length < 8) {
+    return { ok: false, error: 'New admin password must be at least 8 characters.' };
+  }
+  if (newPassword === currentPassword) {
+    return {
+      ok: false,
+      error: 'New password must be different from your current password.',
+    };
+  }
+
+  try {
+    const currentHash = await hashPasswordSHA256(currentPassword);
+    const nextHash = await hashPasswordSHA256(newPassword);
+
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('ADMIN_NOT_FOUND');
+      const adminUser = normalizeUserDoc(
+        snap.id,
+        snap.data() as Record<string, unknown>,
+        true
+      );
+      if (adminUser.role !== 'admin') throw new Error('NOT_ADMIN');
+
+      let verified = false;
+      if (isSha256Hash(adminUser.password)) {
+        verified = constantTimeEqual(adminUser.password, currentHash);
+      } else if (adminUser.password) {
+        const legacyStoredHash = await hashPasswordSHA256(adminUser.password);
+        verified =
+          constantTimeEqual(legacyStoredHash, currentHash) ||
+          (constantTimeEqual(legacyStoredHash, LEGACY_ADMIN_PASSWORD_HASH) &&
+            constantTimeEqual(currentHash, DEFAULT_ADMIN_PASSWORD_HASH));
+      }
+      if (!verified) throw new Error('WRONG_CURRENT_PASSWORD');
+
+      tx.update(userRef, { password: nextHash });
+    });
+
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message === 'WRONG_CURRENT_PASSWORD') {
+        return { ok: false, error: 'Current password is incorrect.' };
+      }
+      if (error.message === 'NOT_ADMIN') {
+        return { ok: false, error: 'Only administrators can perform this action.' };
+      }
+    }
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return { ok: false, error: 'Failed to update password. Please try again.' };
   }
 }
 
@@ -417,12 +564,23 @@ export async function registerUserInFirestore(params: {
   existingUsers: UserAccount[];
   welcomeBonus: number;
 }): Promise<{ user?: UserAccount; error?: string }> {
-  const { mobile, password, inviteCode, existingUsers, welcomeBonus } = params;
+  const { password, inviteCode, existingUsers, welcomeBonus } = params;
+  const mobile = params.mobile.replace(/\D/g, '').slice(0, 10);
+  if (mobile.length !== 10) {
+    return { error: 'Please enter a valid 10-digit mobile number.' };
+  }
+  if (password.length < 6) {
+    return { error: 'Password must be at least 6 characters long.' };
+  }
+
   const now = Date.now();
   const uid = generateUniqueUidFromList(existingUsers);
-  const safeBonus = roundCurrency(Math.max(0, welcomeBonus));
+  const safeBonus = roundCurrency(
+    Number.isFinite(welcomeBonus) ? Math.max(0, welcomeBonus) : 0
+  );
 
   try {
+    const hashedPassword = await hashPasswordSHA256(password);
     const userRef = doc(db, 'users', mobile);
     const newUser = await runTransaction(db, async (tx) => {
       const existing = await tx.get(userRef);
@@ -433,7 +591,7 @@ export async function registerUserInFirestore(params: {
         id: mobile,
         uid,
         mobile,
-        password,
+        password: hashedPassword,
         nickname: `Player_${uid.slice(-4)}`,
         inviteCode: `WG${uid}`,
         ...(inviteCode ? { referredBy: inviteCode } : {}),
@@ -465,7 +623,7 @@ export async function registerUserInFirestore(params: {
       return userObj;
     });
 
-    return { user: newUser };
+    return { user: { ...newUser, password: '' } };
   } catch (error) {
     if (error instanceof Error && error.message === 'MOBILE_EXISTS') {
       return {
@@ -487,9 +645,30 @@ export async function placeBetInFirestore(params: {
   multiplier: number;
 }): Promise<{ bet?: UserBet; error?: string }> {
   const { mobile, mode, period, selection, unitAmount, quantity, multiplier } = params;
+
+  // Strict anti-cheat numeric validation
+  if (
+    !Number.isFinite(unitAmount) ||
+    !Number.isFinite(quantity) ||
+    !Number.isFinite(multiplier) ||
+    unitAmount <= 0 ||
+    quantity < 1 ||
+    multiplier < 1 ||
+    !Number.isInteger(quantity) ||
+    !Number.isInteger(multiplier)
+  ) {
+    return { error: 'Invalid bet parameters.' };
+  }
+
   const totalAmount = roundCurrency(unitAmount * quantity * multiplier);
-  if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
-    return { error: 'Invalid bet amount.' };
+  if (!Number.isFinite(totalAmount) || totalAmount < 1) {
+    return { error: 'Minimum bet amount is ₹1.' };
+  }
+
+  // Enforce strict 5-second lock even at the Firestore service layer
+  const livePeriodInfo = getPeriodInfoForTime(mode, Date.now());
+  if (livePeriodInfo.timeLeft <= 5 || livePeriodInfo.period !== period) {
+    return { error: 'Betting is locked for the final 5 seconds of this round.' };
   }
 
   const fee = roundCurrency(totalAmount * PLATFORM_FEE_RATE);
@@ -501,7 +680,7 @@ export async function placeBetInFirestore(params: {
   try {
     const userRef = doc(db, 'users', mobile);
     const betRef = doc(db, 'bets', betId);
-    const txId = `tx-bet-${now}-${Math.random().toString(36).slice(2, 5)}`;
+    const txId = `tx-bet-${mobile}-${now}-${Math.random().toString(36).slice(2, 5)}`;
     const txRef = doc(db, 'transactions', txId);
 
     const createdBet = await runTransaction(db, async (tx) => {
@@ -509,7 +688,9 @@ export async function placeBetInFirestore(params: {
       if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
       const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
       if (user.status === 'blocked') throw new Error('USER_BLOCKED');
-      if (totalAmount > user.balance) throw new Error('INSUFFICIENT_BALANCE');
+      if (!Number.isFinite(user.balance) || totalAmount > user.balance) {
+        throw new Error('INSUFFICIENT_BALANCE');
+      }
 
       const nextBalance = roundCurrency(Math.max(0, user.balance - totalAmount));
       const newBet: UserBet = {

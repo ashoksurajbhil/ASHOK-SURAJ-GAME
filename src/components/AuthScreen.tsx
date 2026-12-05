@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Phone,
   Lock,
@@ -8,27 +8,32 @@ import {
   Globe,
   Gift,
   AlertCircle,
-  ShieldCheck,
+  ShieldAlert,
   UserPlus,
   LogIn,
 } from 'lucide-react';
 import { Language, SiteConfig } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
+import {
+  getLoginRateLimitState,
+  MAX_LOGIN_ATTEMPTS,
+  recordFailedLoginAttempt,
+  resetLoginRateLimit,
+} from '../utils/security';
 import { BrandLogo } from './BrandLogo';
 
 interface AuthScreenProps {
   siteConfig: SiteConfig;
   language: Language;
   rememberedMobile: string;
-  rememberedPassword: string;
   rememberDefault: boolean;
   onToggleLanguage: () => void;
   onLogin: (params: {
     mobile: string;
     password: string;
     remember: boolean;
-  }) => Promise<string | null> | string | null;
+  }) => Promise<{ error?: string; countAsFailure?: boolean } | null>;
   onRegister: (params: {
     mobile: string;
     password: string;
@@ -40,7 +45,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   siteConfig,
   language,
   rememberedMobile,
-  rememberedPassword,
   rememberDefault,
   onToggleLanguage,
   onLogin,
@@ -48,11 +52,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 }) => {
   const [tab, setTab] = useState<'login' | 'register'>('login');
 
-  // Login fields
+  // Login fields (never pre-populate plaintext passwords from localStorage)
   const [loginMobile, setLoginMobile] = useState(rememberedMobile);
-  const [loginPassword, setLoginPassword] = useState(rememberedPassword);
+  const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPass, setShowLoginPass] = useState(false);
   const [remember, setRemember] = useState(rememberDefault);
+
+  // Brute-force protection (5 failed attempts -> 60s lockout with live countdown)
+  const [lockSeconds, setLockSeconds] = useState<number>(
+    () => getLoginRateLimitState().remainingSeconds
+  );
+  const [failedAttempts, setFailedAttempts] = useState<number>(
+    () => getLoginRateLimitState().attempts
+  );
 
   // Register fields
   const [regMobile, setRegMobile] = useState('');
@@ -66,11 +78,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Live 1-second countdown during login lockout
+  useEffect(() => {
+    if (lockSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      const st = getLoginRateLimitState();
+      setLockSeconds(st.remainingSeconds);
+      setFailedAttempts(st.attempts);
+      if (st.remainingSeconds <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [lockSeconds]);
+
   const sanitizeMobile = (raw: string) => raw.replace(/\D/g, '').slice(0, 10);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+
+    const currentLimit = getLoginRateLimitState();
+    if (currentLimit.remainingSeconds > 0) {
+      setLockSeconds(currentLimit.remainingSeconds);
+      setError(
+        `Too many wrong password attempts. Login locked for ${currentLimit.remainingSeconds}s.`
+      );
+      return;
+    }
+
     setError(null);
     if (loginMobile.length !== 10) {
       setError('Please enter a valid 10-digit mobile number.');
@@ -80,14 +116,39 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setError('Please enter your password.');
       return;
     }
+
     setSubmitting(true);
     try {
-      const err = await onLogin({
+      const res = await onLogin({
         mobile: loginMobile,
         password: loginPassword,
         remember,
       });
-      if (err) setError(err);
+
+      if (!res || !res.error) {
+        resetLoginRateLimit();
+        setFailedAttempts(0);
+        setLockSeconds(0);
+        return;
+      }
+
+      if (res.countAsFailure) {
+        const updated = recordFailedLoginAttempt();
+        setFailedAttempts(updated.attempts);
+        setLockSeconds(updated.remainingSeconds);
+        if (updated.remainingSeconds > 0) {
+          setError(
+            `Too many failed attempts (${MAX_LOGIN_ATTEMPTS}/${MAX_LOGIN_ATTEMPTS}). Login locked for ${updated.remainingSeconds}s.`
+          );
+        } else {
+          const left = MAX_LOGIN_ATTEMPTS - updated.attempts;
+          setError(
+            `${res.error} (${left} ${left === 1 ? 'attempt' : 'attempts'} left before 60s lock)`
+          );
+        }
+      } else {
+        setError(res.error);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -101,8 +162,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setError('Please enter a valid 10-digit mobile number.');
       return;
     }
-    if (regPassword.length < 4) {
-      setError('Password must be at least 4 characters long.');
+    if (regPassword.length < 6) {
+      setError('Password must be at least 6 characters long.');
       return;
     }
     if (regPassword !== regConfirm) {
@@ -126,12 +187,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
-  const fillAdminDemo = () => {
-    setTab('login');
-    setLoginMobile('9999999999');
-    setLoginPassword('admin123');
-    setError(null);
-  };
+  const isLockedOut = lockSeconds > 0;
 
   return (
     <div className="min-h-screen bg-[#11131A] flex justify-center">
@@ -214,7 +270,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         {/* Form Card */}
         <div className="px-4 mt-4 pb-8 flex-1">
           <div className="bg-white rounded-2xl p-5 shadow-[0_4px_18px_rgba(0,0,0,0.04)] border border-slate-100">
-            {error && (
+            {/* Brute-force lockout banner */}
+            {tab === 'login' && isLockedOut && (
+              <div className="mb-4 flex items-center gap-2.5 text-xs font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-3.5 py-3">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  Login temporarily locked after {MAX_LOGIN_ATTEMPTS} failed attempts. Try
+                  again in{' '}
+                  <span className="font-mono-num font-black text-red-600">
+                    {lockSeconds}s
+                  </span>
+                  .
+                </span>
+              </div>
+            )}
+
+            {error && !isLockedOut && (
               <div className="mb-4 flex items-start gap-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{error}</span>
@@ -237,6 +308,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="tel"
                       inputMode="numeric"
+                      autoComplete="tel"
                       placeholder="Enter 10-digit mobile number"
                       value={loginMobile}
                       onChange={(e) => setLoginMobile(sanitizeMobile(e.target.value))}
@@ -254,6 +326,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
                     <input
                       type={showLoginPass ? 'text' : 'password'}
+                      autoComplete="current-password"
                       placeholder="Enter password"
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
@@ -274,34 +347,46 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </div>
                 </div>
 
-                {/* Remember Password Checkbox */}
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={remember}
-                  onClick={() => setRemember((v) => !v)}
-                  className="flex items-center gap-2.5 text-xs font-semibold text-slate-600 cursor-pointer py-1"
-                >
-                  <span
-                    className={`w-5 h-5 rounded-full flex items-center justify-center border transition ${
-                      remember
-                        ? 'bg-red-500 border-red-500 text-white'
-                        : 'border-slate-300 bg-white'
-                    }`}
+                {/* Remember Mobile Checkbox */}
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={remember}
+                    onClick={() => setRemember((v) => !v)}
+                    className="flex items-center gap-2.5 text-xs font-semibold text-slate-600 cursor-pointer py-1"
                   >
-                    {remember && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-                  </span>
-                  <span>{t(language, 'rememberPassword')}</span>
-                </button>
+                    <span
+                      className={`w-5 h-5 rounded-full flex items-center justify-center border transition ${
+                        remember
+                          ? 'bg-red-500 border-red-500 text-white'
+                          : 'border-slate-300 bg-white'
+                      }`}
+                    >
+                      {remember && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                    </span>
+                    <span>Remember mobile number</span>
+                  </button>
+
+                  {failedAttempts > 0 && !isLockedOut && (
+                    <span className="font-mono-num text-[11px] font-bold text-amber-600">
+                      {failedAttempts}/{MAX_LOGIN_ATTEMPTS} failed
+                    </span>
+                  )}
+                </div>
 
                 {/* Primary & Secondary Buttons */}
                 <div className="space-y-3 pt-1">
                   <button
                     type="submit"
-                    disabled={submitting}
-                    className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-60 text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer"
+                    disabled={submitting || isLockedOut}
+                    className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-55 disabled:cursor-not-allowed text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer"
                   >
-                    {submitting ? 'Please wait...' : t(language, 'login')}
+                    {isLockedOut
+                      ? `Locked (${lockSeconds}s)`
+                      : submitting
+                      ? 'Verifying...'
+                      : t(language, 'login')}
                   </button>
 
                   <button
@@ -343,6 +428,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="tel"
                       inputMode="numeric"
+                      autoComplete="tel"
                       placeholder="10-digit mobile number"
                       value={regMobile}
                       onChange={(e) => setRegMobile(sanitizeMobile(e.target.value))}
@@ -360,7 +446,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
                     <input
                       type={showRegPass ? 'text' : 'password'}
-                      placeholder="Minimum 4 characters"
+                      autoComplete="new-password"
+                      placeholder="Minimum 6 characters"
                       value={regPassword}
                       onChange={(e) => setRegPassword(e.target.value)}
                       className="flex-1 h-11 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -389,6 +476,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
                     <input
                       type={showRegConfirm ? 'text' : 'password'}
+                      autoComplete="new-password"
                       placeholder="Re-enter password"
                       value={regConfirm}
                       onChange={(e) => setRegConfirm(e.target.value)}
@@ -398,7 +486,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       type="button"
                       onClick={() => setShowRegConfirm((v) => !v)}
                       className="w-11 h-11 flex items-center justify-center text-slate-400 hover:text-slate-600 cursor-pointer"
-                      aria-label={showRegConfirm ? 'Hide confirm password' : 'Show confirm password'}
+                      aria-label={
+                        showRegConfirm ? 'Hide confirm password' : 'Show confirm password'
+                      }
                     >
                       {showRegConfirm ? (
                         <EyeOff className="w-4 h-4" />
@@ -469,30 +559,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </button>
               </form>
             )}
-          </div>
-
-          {/* Built-in Admin Quick Access Helper */}
-          <div className="mt-4 bg-white rounded-2xl p-3.5 border border-slate-200/80 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-slate-900 text-amber-300 flex items-center justify-center shrink-0">
-                <ShieldCheck className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-extrabold text-slate-900">
-                  Built-in Admin Account
-                </div>
-                <div className="font-mono-num text-[11px] text-slate-500 truncate">
-                  9999999999 · admin123
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={fillAdminDemo}
-              className="shrink-0 h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold transition cursor-pointer active:scale-95"
-            >
-              Auto-fill
-            </button>
           </div>
         </div>
       </div>

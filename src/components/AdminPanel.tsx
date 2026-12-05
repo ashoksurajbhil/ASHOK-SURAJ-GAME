@@ -18,6 +18,10 @@ import {
   Plus,
   Minus,
   Save,
+  KeyRound,
+  Eye,
+  EyeOff,
+  AlertCircle,
 } from 'lucide-react';
 import {
   ForcedResultsMap,
@@ -58,6 +62,10 @@ interface AdminPanelProps {
     action: 'approve' | 'reject'
   ) => Promise<void> | void;
   onSaveSiteConfig: (config: SiteConfig) => void;
+  onChangeAdminPassword: (params: {
+    currentPassword: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -78,6 +86,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onToggleBlockUser,
   onProcessRequest,
   onSaveSiteConfig,
+  onChangeAdminPassword,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [controlMode, setControlMode] = useState<GameModeId>('1m');
@@ -111,6 +120,53 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftSiteName, setDraftSiteName] = useState(siteConfig.siteName);
   const [draftAnnouncement, setDraftAnnouncement] = useState(siteConfig.announcement);
   const [draftWelcomeBonus, setDraftWelcomeBonus] = useState(String(siteConfig.welcomeBonus));
+
+  // Change Admin Password form state
+  const [currentAdminPass, setCurrentAdminPass] = useState('');
+  const [newAdminPass, setNewAdminPass] = useState('');
+  const [confirmAdminPass, setConfirmAdminPass] = useState('');
+  const [showPassFields, setShowPassFields] = useState(false);
+  const [passError, setPassError] = useState<string | null>(null);
+  const [passSuccess, setPassSuccess] = useState<string | null>(null);
+  const [changingPass, setChangingPass] = useState(false);
+
+  const handlePasswordChangeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (changingPass) return;
+    setPassError(null);
+    setPassSuccess(null);
+
+    if (!currentAdminPass) {
+      setPassError('Please enter your current admin password.');
+      return;
+    }
+    if (newAdminPass.length < 8) {
+      setPassError('New admin password must be at least 8 characters long.');
+      return;
+    }
+    if (newAdminPass !== confirmAdminPass) {
+      setPassError('New passwords do not match.');
+      return;
+    }
+
+    setChangingPass(true);
+    try {
+      const res = await onChangeAdminPassword({
+        currentPassword: currentAdminPass,
+        newPassword: newAdminPass,
+      });
+      if (!res.ok) {
+        setPassError(res.error || 'Could not update password.');
+      } else {
+        setPassSuccess('Admin password updated and encrypted with SHA-256!');
+        setCurrentAdminPass('');
+        setNewAdminPass('');
+        setConfirmAdminPass('');
+      }
+    } finally {
+      setChangingPass(false);
+    }
+  };
 
   useEffect(() => {
     setDraftSiteName(siteConfig.siteName);
@@ -996,6 +1052,103 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               >
                 <Save className="w-4 h-4" />
                 <span>Save Platform Settings</span>
+              </button>
+            </form>
+
+            {/* Change Admin Password Card */}
+            <form
+              onSubmit={handlePasswordChangeSubmit}
+              className="mt-4 bg-white rounded-2xl p-4 border border-slate-100 shadow-xs space-y-3.5"
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
+                  <KeyRound className="w-4 h-4 text-[#E52B2B]" />
+                  <span>Change Admin Password</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPassFields((v) => !v)}
+                  className="text-[11px] font-bold text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {showPassFields ? (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5" />
+                      <span>Hide</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Show</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {passError && (
+                <div className="flex items-start gap-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{passError}</span>
+                </div>
+              )}
+
+              {passSuccess && (
+                <div className="flex items-start gap-2 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{passSuccess}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Current Password
+                </label>
+                <input
+                  type={showPassFields ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={currentAdminPass}
+                  onChange={(e) => setCurrentAdminPass(e.target.value)}
+                  placeholder="Enter current admin password"
+                  className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-red-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  New Strong Password (min 8 chars)
+                </label>
+                <input
+                  type={showPassFields ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={newAdminPass}
+                  onChange={(e) => setNewAdminPass(e.target.value)}
+                  placeholder="Enter new strong password"
+                  className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-red-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  type={showPassFields ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={confirmAdminPass}
+                  onChange={(e) => setConfirmAdminPass(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-red-400"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={changingPass}
+                className="w-full h-11 rounded-full bg-slate-900 hover:bg-slate-800 disabled:opacity-55 text-white font-extrabold text-xs shadow-sm inline-flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4" />
+                <span>
+                  {changingPass ? 'Encrypting & Updating...' : 'Update Admin Password'}
+                </span>
               </button>
             </form>
           </div>

@@ -26,6 +26,7 @@ interface BetSlipModalProps {
     quantity: number;
     multiplier: number;
   }) => Promise<void> | void;
+  isSubmitting?: boolean;
   onOpenRules: () => void;
 }
 
@@ -114,6 +115,7 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
   language,
   onClose,
   onConfirmBet,
+  isSubmitting = false,
   onOpenRules,
 }) => {
   const [unitAmount, setUnitAmount] = useState<number>(10);
@@ -145,13 +147,15 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
       ? roundCurrency(contractAmount * 1.5)
       : null;
 
+  const isBusy = submitting || isSubmitting;
   const insufficient = totalAmount > safeBalance;
+  const invalidAmount = !Number.isFinite(totalAmount) || totalAmount < 1;
   const canConfirm = Boolean(
-    selection && agreed && totalAmount > 0 && !insufficient && !submitting
+    selection && agreed && !invalidAmount && !insufficient && !isBusy
   );
 
   const handleConfirm = async () => {
-    if (!canConfirm || !selection) return;
+    if (!canConfirm || !selection || isBusy) return;
     setSubmitting(true);
     try {
       await onConfirmBet({ selection, unitAmount, quantity: safeQuantity, multiplier });
@@ -378,7 +382,9 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
                 onClick={handleConfirm}
                 className={`col-span-8 h-13 text-white text-sm font-extrabold font-mono-num transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${theme.btnBg}`}
               >
-                {t(language, 'totalAmount')} {formatINR(totalAmount)}
+                {isBusy
+                  ? 'Placing Bet...'
+                  : `${t(language, 'totalAmount')} ${formatINR(totalAmount)}`}
               </button>
             </div>
           </motion.div>
