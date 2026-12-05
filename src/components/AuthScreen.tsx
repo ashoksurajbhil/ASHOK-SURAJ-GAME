@@ -27,12 +27,12 @@ interface AuthScreenProps {
     mobile: string;
     password: string;
     remember: boolean;
-  }) => string | null; // returns error message or null on success
+  }) => Promise<string | null> | string | null;
   onRegister: (params: {
     mobile: string;
     password: string;
     inviteCode: string;
-  }) => string | null; // returns error message or null on success
+  }) => Promise<string | null> | string | null;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
@@ -63,11 +63,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [agreePrivacy, setAgreePrivacy] = useState(true);
 
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const sanitizeMobile = (raw: string) => raw.replace(/\D/g, '').slice(0, 10);
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     if (loginMobile.length !== 10) {
       setError('Please enter a valid 10-digit mobile number.');
@@ -77,16 +79,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setError('Please enter your password.');
       return;
     }
-    const err = onLogin({
-      mobile: loginMobile,
-      password: loginPassword,
-      remember,
-    });
-    if (err) setError(err);
+    setSubmitting(true);
+    try {
+      const err = await onLogin({
+        mobile: loginMobile,
+        password: loginPassword,
+        remember,
+      });
+      if (err) setError(err);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleRegisterSubmit = (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     if (regMobile.length !== 10) {
       setError('Please enter a valid 10-digit mobile number.');
@@ -104,12 +112,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setError('Please agree to the Privacy Agreement to register.');
       return;
     }
-    const err = onRegister({
-      mobile: regMobile,
-      password: regPassword,
-      inviteCode: regInvite.trim(),
-    });
-    if (err) setError(err);
+    setSubmitting(true);
+    try {
+      const err = await onRegister({
+        mobile: regMobile,
+        password: regPassword,
+        inviteCode: regInvite.trim(),
+      });
+      if (err) setError(err);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const fillAdminDemo = () => {
@@ -295,9 +308,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <div className="space-y-3 pt-1">
                   <button
                     type="submit"
-                    className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer"
+                    disabled={submitting}
+                    className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-60 text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer"
                   >
-                    {t(language, 'login')}
+                    {submitting ? 'Please wait...' : t(language, 'login')}
                   </button>
 
                   <button
@@ -447,9 +461,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button
                   type="submit"
-                  className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer mt-2"
+                  disabled={submitting}
+                  className="w-full h-12 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-60 text-white font-extrabold text-base shadow-[0_6px_16px_rgba(229,43,43,0.32)] transition cursor-pointer mt-2"
                 >
-                  {t(language, 'register')}
+                  {submitting ? 'Creating account...' : t(language, 'register')}
                 </button>
 
                 <button

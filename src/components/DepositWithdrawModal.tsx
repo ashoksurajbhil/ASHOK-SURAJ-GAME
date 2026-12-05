@@ -18,7 +18,7 @@ interface DepositWithdrawModalProps {
     type: 'deposit' | 'withdraw',
     amount: number,
     reference: string
-  ) => void;
+  ) => Promise<void> | void;
   onCopy: (text: string, label: string) => void;
 }
 
@@ -59,12 +59,16 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
     (!isDeposit && numericAmount > safeBalance) ||
     trimmedRef.length < 4;
 
-  const handleConfirm = (e: React.FormEvent) => {
+  const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mode || invalid) return;
     setSubmitting(true);
-    onSubmitRequest(mode, numericAmount, trimmedRef);
-    onClose();
+    try {
+      await onSubmitRequest(mode, numericAmount, trimmedRef);
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (

@@ -25,7 +25,7 @@ interface BetSlipModalProps {
     unitAmount: number;
     quantity: number;
     multiplier: number;
-  }) => void;
+  }) => Promise<void> | void;
   onOpenRules: () => void;
 }
 
@@ -150,10 +150,14 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
     selection && agreed && totalAmount > 0 && !insufficient && !submitting
   );
 
-  const handleConfirm = () => {
+  const handleConfirm = async () => {
     if (!canConfirm || !selection) return;
     setSubmitting(true);
-    onConfirmBet({ selection, unitAmount, quantity: safeQuantity, multiplier });
+    try {
+      await onConfirmBet({ selection, unitAmount, quantity: safeQuantity, multiplier });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (

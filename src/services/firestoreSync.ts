@@ -1,0 +1,1122 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { db, OperationType, reportFirestoreError } from '../firebase';
+import {
+  BetSelection,
+  ForcedResultsMap,
+  GameModeId,
+  PaymentRequest,
+  PaymentRequestStatus,
+  PaymentRequestType,
+  RoundResult,
+  SiteConfig,
+  UserAccount,
+  UserBet,
+  WalletTransaction,
+} from '../types/game';
+import {
+  evaluateBet,
+  GAME_MODES,
+  generateRoundResult,
+  getPeriodInfoForTime,
+  INITIAL_BALANCE,
+  MODE_MAP,
+  PLATFORM_FEE_RATE,
+  roundCurrency,
+  seedInitialHistory,
+} from '../utils/gameLogic';
+
+export interface FirestoreTransactionDoc extends WalletTransaction {
+  isPaymentRequest?: boolean;
+  requestType?: PaymentRequestType;
+  requestStatus?: PaymentRequestStatus;
+  reference?: string;
+  userUid?: string;
+  userMobile?: string;
+  processedAt?: number;
+}
+
+export interface GameStateDoc {
+  mode: GameModeId;
+  periodId: string;
+  forcedNextNumber: number | null;
+  history: RoundResult[];
+  updatedAt: number;
+}
+
+export const DEFAULT_SITE_CONFIG: SiteConfig = {
+  siteName: 'WinGoPro',
+  announcement:
+    'Welcome to WinGoPro! Enjoy instant 30s, 1Min, 3Min & 5Min color prediction rounds.',
+  welcomeBonus: 100,
+};
+
+function normalizeUserDoc(docId: string, data: Record<string, unknown>): UserAccount {
+  const mobile = typeof data.mobile === 'string' && data.mobile ? data.mobile : docId;
+  const blocked = data.blocked === true || data.status === 'blocked';
+  const rawBal = typeof data.balance === 'number' ? data.balance : 0;
+  const activityRaw = (data.activity as UserAccount['activity']) ?? {
+    checkInStreak: 0,
+    lastCheckInDate: null,
+    claimedMissions: [],
+  };
+
+  return {
+    id: mobile,
+    uid: typeof data.uid === 'string' && data.uid ? data.uid : mobile.slice(-6),
+    mobile,
+    password: typeof data.password === 'string' ? data.password : '',
+    nickname:
+      typeof data.nickname === 'string' && data.nickname
+        ? data.nickname
+        : `Player_${mobile.slice(-4)}`,
+    inviteCode:
+      typeof data.inviteCode === 'string' && data.inviteCode
+        ? data.inviteCode
+        : `WG${mobile.slice(-6)}`,
+    referredBy: typeof data.referredBy === 'string' ? data.referredBy : undefined,
+    role: data.role === 'admin' ? 'admin' : 'user',
+    status: blocked ? 'blocked' : 'active',
+    balance: roundCurrency(Math.max(0, Number.isFinite(rawBal) ? rawBal : 0)),
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+    activity: {
+      checkInStreak:
+        typeof activityRaw.checkInStreak === 'number' ? activityRaw.checkInStreak : 0,
+      lastCheckInDate:
+        typeof activityRaw.lastCheckInDate === 'string'
+          ? activityRaw.lastCheckInDate
+          : null,
+      claimedMissions: Array.isArray(activityRaw.claimedMissions)
+        ? activityRaw.claimedMissions
+        : [],
+    },
+  };
+}
+
+function generateUniqueUidFromList(existingUsers: UserAccount[]): string {
+  const used = new Set(existingUsers.map((u) => u.uid));
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const candidate = String(100000 + Math.floor(Math.random() * 899999));
+    if (!used.has(candidate)) return candidate;
+  }
+  return String(Date.now()).slice(-6);
+}
+
+/**
+ * Idempotently seeds required Firestore documents if missing:
+ * - users/9999999999 (Default Admin account)
+ * - settings/global (Default Website Name, Announcement, Welcome Bonus)
+ * - gameState/{30s,1m,3m,5m} (Shared live periodId, forcedNextNumber, and history)
+ */
+export async function bootstrapFirestoreDefaults(): Promise<void> {
+  const now = Date.now();
+
+  // 1. Pre-seed Default Admin (doc ID = 9999999999) if missing
+  try {
+    const adminRef = doc(db, 'users', '9999999999');
+    const adminSnap = await getDoc(adminRef);
+    if (!adminSnap.exists()) {
+      await setDoc(adminRef, {
+        id: '9999999999',
+        uid: '100001',
+        mobile: '9999999999',
+        password: 'admin123',
+        nickname: 'Admin Master',
+        inviteCode: 'WGADMIN1',
+        role: 'admin',
+        status: 'active',
+        blocked: false,
+        balance: INITIAL_BALANCE,
+        createdAt: now,
+        activity: {
+          checkInStreak: 0,
+          lastCheckInDate: null,
+          claimedMissions: [],
+        },
+      });
+    }
+  } catch (error) {
+    reportFirestoreError(error, OperationType.WRITE, 'users/9999999999');
+  }
+
+  // 2. Pre-seed settings/global if missing
+  try {
+    const settingsRef = doc(db, 'settings', 'global');
+    const settingsSnap = await getDoc(settingsRef);
+    if (!settingsSnap.exists()) {
+      await setDoc(settingsRef, {
+        ...DEFAULT_SITE_CONFIG,
+        updatedAt: now,
+      });
+    }
+  } catch (error) {
+    reportFirestoreError(error, OperationType.WRITE, 'settings/global');
+  }
+
+  // 3. Pre-seed gameState/{30s, 1m, 3m, 5m} if missing
+  const seeded = seedInitialHistory(now);
+  for (const cfg of GAME_MODES) {
+    try {
+      const modeRef = doc(db, 'gameState', cfg.id);
+      const modeSnap = await getDoc(modeRef);
+      if (!modeSnap.exists()) {
+        const currentInfo = getPeriodInfoForTime(cfg.id, now);
+        await setDoc(modeRef, {
+          mode: cfg.id,
+          periodId: currentInfo.period,
+          forcedNextNumber: null,
+          history: seeded[cfg.id].slice(0, 50),
+          updatedAt: now,
+        });
+      }
+    } catch (error) {
+      reportFirestoreError(error, OperationType.WRITE, `gameState/${cfg.id}`);
+    }
+  }
+}
+
+// ============================================================================
+// REAL-TIME onSnapshot SUBSCRIPTIONS
+// ============================================================================
+
+export function subscribeToUsers(
+  onData: (users: UserAccount[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = query(collection(db, 'users'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeUserDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onData(list);
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.LIST, 'users');
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeToGameState(
+  onData: (
+    historyByMode: Partial<Record<GameModeId, RoundResult[]>>,
+    forcedResults: Partial<ForcedResultsMap>
+  ) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = collection(db, 'gameState');
+  return onSnapshot(
+    q,
+    (snap) => {
+      const historyByMode: Partial<Record<GameModeId, RoundResult[]>> = {};
+      const forcedResults: Partial<ForcedResultsMap> = {};
+      for (const d of snap.docs) {
+        const mode = d.id as GameModeId;
+        if (!MODE_MAP[mode]) continue;
+        const data = d.data() as Partial<GameStateDoc>;
+        if (Array.isArray(data.history) && data.history.length > 0) {
+          historyByMode[mode] = data.history;
+        }
+        forcedResults[mode] =
+          typeof data.forcedNextNumber === 'number' &&
+          data.forcedNextNumber >= 0 &&
+          data.forcedNextNumber <= 9
+            ? data.forcedNextNumber
+            : null;
+      }
+      onData(historyByMode, forcedResults);
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.LIST, 'gameState');
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeToBets(
+  onData: (bets: UserBet[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = query(collection(db, 'bets'), orderBy('createdAt', 'desc'), limit(250));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => d.data() as UserBet);
+      onData(list);
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.LIST, 'bets');
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeToTransactions(
+  onData: (
+    ledgerTxs: WalletTransaction[],
+    paymentRequests: PaymentRequest[]
+  ) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = query(
+    collection(db, 'transactions'),
+    orderBy('timestamp', 'desc'),
+    limit(250)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const ledger: WalletTransaction[] = [];
+      const requests: PaymentRequest[] = [];
+
+      for (const d of snap.docs) {
+        const raw = d.data() as FirestoreTransactionDoc;
+        if (raw.isPaymentRequest) {
+          requests.push({
+            id: raw.id || d.id,
+            userId: raw.userId,
+            userUid: raw.userUid || raw.userId.slice(-6),
+            userMobile: raw.userMobile || raw.userId,
+            type: raw.requestType === 'withdraw' ? 'withdraw' : 'deposit',
+            amount: roundCurrency(Math.abs(raw.amount)),
+            reference: raw.reference || '',
+            status: raw.requestStatus || 'pending',
+            createdAt: raw.timestamp,
+            processedAt: raw.processedAt,
+          });
+        } else {
+          ledger.push({
+            id: raw.id || d.id,
+            userId: raw.userId,
+            type: raw.type,
+            amount: raw.amount,
+            balanceAfter: raw.balanceAfter,
+            title: raw.title,
+            subtitle: raw.subtitle,
+            timestamp: raw.timestamp,
+          });
+        }
+      }
+
+      onData(ledger, requests);
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.LIST, 'transactions');
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeToSettings(
+  onData: (config: SiteConfig) => void,
+  onError?: (err: unknown) => void
+) {
+  const ref = doc(db, 'settings', 'global');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data() as Partial<SiteConfig>;
+      onData({
+        siteName:
+          typeof d.siteName === 'string' && d.siteName.trim()
+            ? d.siteName.trim()
+            : DEFAULT_SITE_CONFIG.siteName,
+        announcement:
+          typeof d.announcement === 'string'
+            ? d.announcement
+            : DEFAULT_SITE_CONFIG.announcement,
+        welcomeBonus:
+          typeof d.welcomeBonus === 'number' && Number.isFinite(d.welcomeBonus)
+            ? Math.max(0, roundCurrency(d.welcomeBonus))
+            : DEFAULT_SITE_CONFIG.welcomeBonus,
+      });
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.GET, 'settings/global');
+      onError?.(err);
+    }
+  );
+}
+
+// ============================================================================
+// ATOMIC FIRESTORE MUTATIONS
+// ============================================================================
+
+export async function loginUserFromFirestore(
+  mobile: string,
+  password: string
+): Promise<{ user?: UserAccount; error?: string }> {
+  try {
+    const userRef = doc(db, 'users', mobile);
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) {
+      return {
+        error: 'Account not found. Please check your mobile number or register.',
+      };
+    }
+    const user = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (user.password !== password) {
+      return { error: 'Incorrect password. Please try again.' };
+    }
+    if (user.status === 'blocked') {
+      return { error: 'Your account has been blocked by the administrator.' };
+    }
+    return { user };
+  } catch (error) {
+    reportFirestoreError(error, OperationType.GET, `users/${mobile}`);
+    return { error: 'Unable to reach Firebase server. Please try again.' };
+  }
+}
+
+export async function registerUserInFirestore(params: {
+  mobile: string;
+  password: string;
+  inviteCode: string;
+  existingUsers: UserAccount[];
+  welcomeBonus: number;
+}): Promise<{ user?: UserAccount; error?: string }> {
+  const { mobile, password, inviteCode, existingUsers, welcomeBonus } = params;
+  const now = Date.now();
+  const uid = generateUniqueUidFromList(existingUsers);
+  const safeBonus = roundCurrency(Math.max(0, welcomeBonus));
+
+  try {
+    const userRef = doc(db, 'users', mobile);
+    const newUser = await runTransaction(db, async (tx) => {
+      const existing = await tx.get(userRef);
+      if (existing.exists()) {
+        throw new Error('MOBILE_EXISTS');
+      }
+      const userObj: UserAccount & { blocked: boolean } = {
+        id: mobile,
+        uid,
+        mobile,
+        password,
+        nickname: `Player_${uid.slice(-4)}`,
+        inviteCode: `WG${uid}`,
+        ...(inviteCode ? { referredBy: inviteCode } : {}),
+        role: 'user',
+        status: 'active',
+        blocked: false,
+        balance: safeBonus,
+        createdAt: now,
+        activity: {
+          checkInStreak: 0,
+          lastCheckInDate: null,
+          claimedMissions: [],
+        },
+      };
+      tx.set(userRef, userObj);
+
+      const txId = `tx-welcome-${mobile}-${now}`;
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'bonus',
+        amount: safeBonus,
+        balanceAfter: safeBonus,
+        title: 'Welcome Registration Bonus',
+        subtitle: `UID ${uid}`,
+        timestamp: now,
+      };
+      tx.set(doc(db, 'transactions', txId), txDoc);
+      return userObj;
+    });
+
+    return { user: newUser };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'MOBILE_EXISTS') {
+      return {
+        error: 'This mobile number is already registered. Please log in.',
+      };
+    }
+    reportFirestoreError(error, OperationType.CREATE, `users/${mobile}`);
+    return { error: 'Registration failed. Please check Firestore rules or network.' };
+  }
+}
+
+export async function placeBetInFirestore(params: {
+  mobile: string;
+  mode: GameModeId;
+  period: string;
+  selection: BetSelection;
+  unitAmount: number;
+  quantity: number;
+  multiplier: number;
+}): Promise<{ bet?: UserBet; error?: string }> {
+  const { mobile, mode, period, selection, unitAmount, quantity, multiplier } = params;
+  const totalAmount = roundCurrency(unitAmount * quantity * multiplier);
+  if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+    return { error: 'Invalid bet amount.' };
+  }
+
+  const fee = roundCurrency(totalAmount * PLATFORM_FEE_RATE);
+  const contractAmount = roundCurrency(totalAmount - fee);
+  const now = Date.now();
+  const orderNumber = `WG${now}${Math.floor(100 + Math.random() * 900)}`;
+  const betId = `bet-${now}-${Math.random().toString(36).slice(2, 7)}`;
+
+  try {
+    const userRef = doc(db, 'users', mobile);
+    const betRef = doc(db, 'bets', betId);
+    const txId = `tx-bet-${now}-${Math.random().toString(36).slice(2, 5)}`;
+    const txRef = doc(db, 'transactions', txId);
+
+    const createdBet = await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
+      const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
+      if (user.status === 'blocked') throw new Error('USER_BLOCKED');
+      if (totalAmount > user.balance) throw new Error('INSUFFICIENT_BALANCE');
+
+      const nextBalance = roundCurrency(Math.max(0, user.balance - totalAmount));
+      const newBet: UserBet = {
+        id: betId,
+        userId: mobile,
+        orderNumber,
+        period,
+        mode,
+        selection,
+        unitAmount,
+        quantity,
+        multiplier,
+        totalAmount,
+        fee,
+        contractAmount,
+        status: 'pending',
+        payout: 0,
+        netProfit: 0,
+        createdAt: now,
+      };
+
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'bet',
+        amount: -totalAmount,
+        balanceAfter: nextBalance,
+        title: `Bet on ${selection.label}`,
+        subtitle: `${MODE_MAP[mode].label} · ${period}`,
+        timestamp: now,
+      };
+
+      tx.update(userRef, { balance: nextBalance });
+      tx.set(betRef, newBet);
+      tx.set(txRef, txDoc);
+      return newBet;
+    });
+
+    return { bet: createdBet };
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message === 'USER_BLOCKED') {
+        return { error: 'Your account is blocked and cannot place bets.' };
+      }
+      if (error.message === 'INSUFFICIENT_BALANCE') {
+        return { error: 'Insufficient wallet balance.' };
+      }
+    }
+    reportFirestoreError(error, OperationType.WRITE, `bets/${betId}`);
+    return { error: 'Failed to place bet. Please try again.' };
+  }
+}
+
+/**
+ * Multi-device atomic round rollover:
+ * 1. Transactionally resolves `gameState/{mode}` so ALL phones get the EXACT same winning number
+ *    (honoring Admin's `forcedNextNumber` and clearing it to null for the next round).
+ * 2. Transactionally settles each pending bet for that `mode` and `period <= finishedPeriod`
+ *    so no bet is ever double-settled or double-credited across multiple open phones!
+ */
+export async function rollRoundAndSettleInFirestore(params: {
+  mode: GameModeId;
+  finishedPeriod: string;
+  nextPeriod: string;
+  nowMs: number;
+  currentUserMobile: string | null;
+}): Promise<{
+  roundResult: RoundResult;
+  currentUserSummary: {
+    totalBet: number;
+    totalPayout: number;
+    betsCount: number;
+  } | null;
+  winnerAnnouncements: string[];
+}> {
+  const { mode, finishedPeriod, nextPeriod, nowMs, currentUserMobile } = params;
+  const modeRef = doc(db, 'gameState', mode);
+
+  // Step 1: Atomically lock/fetch the canonical RoundResult in Firestore
+  const roundResult = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(modeRef);
+    const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
+    const existingHistory = Array.isArray(data.history) ? data.history : [];
+
+    const existing = existingHistory.find((r) => r.period === finishedPeriod);
+    if (existing) {
+      // Another phone already rolled this exact period — reuse canonical result!
+      if (data.periodId !== nextPeriod) {
+        tx.update(modeRef, { periodId: nextPeriod, updatedAt: nowMs });
+      }
+      return existing;
+    }
+
+    const forcedNum =
+      typeof data.forcedNextNumber === 'number' &&
+      data.forcedNextNumber >= 0 &&
+      data.forcedNextNumber <= 9
+        ? data.forcedNextNumber
+        : null;
+
+    const generated = generateRoundResult(mode, finishedPeriod, nowMs, forcedNum);
+    const updatedHistory = [generated, ...existingHistory].slice(0, 60);
+
+    tx.set(modeRef, {
+      mode,
+      periodId: nextPeriod,
+      forcedNextNumber: null,
+      history: updatedHistory,
+      updatedAt: nowMs,
+    });
+
+    return generated;
+  });
+
+  // Step 2: Query pending bets for this mode and settle each atomically
+  let myTotalBet = 0;
+  let myTotalPayout = 0;
+  let myCount = 0;
+  const winnerAnnouncements: string[] = [];
+
+  try {
+    const pendingQ = query(
+      collection(db, 'bets'),
+      where('mode', '==', mode),
+      where('status', '==', 'pending'),
+      limit(100)
+    );
+    const pendingSnap = await getDocs(pendingQ);
+
+    const eligible = pendingSnap.docs
+      .map((d) => d.data() as UserBet)
+      .filter((b) => b.period <= finishedPeriod);
+
+    for (const candidate of eligible) {
+      try {
+        const settledOutcome = await runTransaction(db, async (tx) => {
+          const betRef = doc(db, 'bets', candidate.id);
+          const betSnap = await tx.get(betRef);
+          if (!betSnap.exists()) return null;
+          const liveBet = betSnap.data() as UserBet;
+          if (liveBet.status !== 'pending') {
+            // Already settled by another device; still return for local popup if it belongs to this user
+            return { settled: liveBet, freshlySettled: false, nickname: '' };
+          }
+
+          const settled = evaluateBet(liveBet, roundResult);
+          tx.update(betRef, {
+            status: settled.status,
+            payout: settled.payout,
+            netProfit: settled.netProfit,
+            resultNumber: settled.resultNumber,
+            resultColors: settled.resultColors,
+            resultSize: settled.resultSize,
+          });
+
+          let nickname = `Player_${liveBet.userId.slice(-4)}`;
+          if (settled.payout > 0) {
+            const userRef = doc(db, 'users', liveBet.userId);
+            const userSnap = await tx.get(userRef);
+            if (userSnap.exists()) {
+              const u = normalizeUserDoc(
+                userSnap.id,
+                userSnap.data() as Record<string, unknown>
+              );
+              nickname = u.nickname;
+              const nextBal = roundCurrency(u.balance + settled.payout);
+              tx.update(userRef, { balance: nextBal });
+
+              const winTxId = `tx-win-${liveBet.id}`;
+              const winTx: FirestoreTransactionDoc = {
+                id: winTxId,
+                userId: liveBet.userId,
+                type: 'win',
+                amount: settled.payout,
+                balanceAfter: nextBal,
+                title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
+                subtitle: `Period ${finishedPeriod} · Result ${roundResult.number}`,
+                timestamp: nowMs,
+              };
+              tx.set(doc(db, 'transactions', winTxId), winTx);
+            }
+          }
+
+          return { settled, freshlySettled: true, nickname };
+        });
+
+        if (settledOutcome) {
+          if (
+            settledOutcome.freshlySettled &&
+            settledOutcome.settled.payout > 0
+          ) {
+            winnerAnnouncements.push(
+              `${settledOutcome.nickname} won ₹${settledOutcome.settled.payout.toFixed(
+                2
+              )} in ${MODE_MAP[mode].label}`
+            );
+          }
+          if (
+            currentUserMobile &&
+            settledOutcome.settled.userId === currentUserMobile
+          ) {
+            myTotalBet = roundCurrency(
+              myTotalBet + settledOutcome.settled.totalAmount
+            );
+            myTotalPayout = roundCurrency(
+              myTotalPayout + settledOutcome.settled.payout
+            );
+            myCount += 1;
+          }
+        }
+      } catch (err) {
+        reportFirestoreError(err, OperationType.UPDATE, `bets/${candidate.id}`);
+      }
+    }
+  } catch (err) {
+    reportFirestoreError(err, OperationType.LIST, 'bets');
+  }
+
+  return {
+    roundResult,
+    currentUserSummary:
+      myCount > 0
+        ? { totalBet: myTotalBet, totalPayout: myTotalPayout, betsCount: myCount }
+        : null,
+    winnerAnnouncements,
+  };
+}
+
+export async function setForcedNumberInFirestore(
+  mode: GameModeId,
+  forcedNextNumber: number | null
+): Promise<void> {
+  const modeRef = doc(db, 'gameState', mode);
+  try {
+    await setDoc(
+      modeRef,
+      {
+        mode,
+        forcedNextNumber,
+        updatedAt: Date.now(),
+      },
+      { merge: true }
+    );
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `gameState/${mode}`);
+  }
+}
+
+export async function submitPaymentRequestInFirestore(params: {
+  mobile: string;
+  type: PaymentRequestType;
+  amount: number;
+  reference: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { mobile, type, reference } = params;
+  const amount = roundCurrency(params.amount);
+  if (!Number.isFinite(amount) || amount < 100) {
+    return { ok: false, error: 'Minimum request amount is ₹100.' };
+  }
+
+  const now = Date.now();
+  const reqId = `req-${now}-${Math.random().toString(36).slice(2, 6)}`;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
+      const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
+
+      let balanceAfter = user.balance;
+      if (type === 'withdraw') {
+        if (amount > user.balance) throw new Error('INSUFFICIENT_BALANCE');
+        balanceAfter = roundCurrency(Math.max(0, user.balance - amount));
+        tx.update(userRef, { balance: balanceAfter });
+
+        const holdTxId = `tx-wreq-${now}-${Math.random().toString(36).slice(2, 5)}`;
+        const holdTx: FirestoreTransactionDoc = {
+          id: holdTxId,
+          userId: mobile,
+          type: 'withdraw',
+          amount: -amount,
+          balanceAfter,
+          title: 'Withdraw Request (Pending)',
+          subtitle: `UPI: ${reference.trim()}`,
+          timestamp: now,
+        };
+        tx.set(doc(db, 'transactions', holdTxId), holdTx);
+      }
+
+      const reqDoc: FirestoreTransactionDoc = {
+        id: reqId,
+        userId: mobile,
+        userUid: user.uid,
+        userMobile: user.mobile,
+        type: type === 'deposit' ? 'deposit' : 'withdraw',
+        amount,
+        balanceAfter,
+        title: type === 'deposit' ? 'Deposit Request' : 'Withdraw Request',
+        subtitle: reference.trim(),
+        timestamp: now,
+        isPaymentRequest: true,
+        requestType: type,
+        requestStatus: 'pending',
+        reference: reference.trim(),
+      };
+      tx.set(doc(db, 'transactions', reqId), reqDoc);
+    });
+
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'INSUFFICIENT_BALANCE') {
+      return { ok: false, error: 'Insufficient wallet balance for withdrawal.' };
+    }
+    reportFirestoreError(error, OperationType.CREATE, `transactions/${reqId}`);
+    return { ok: false, error: 'Could not submit request. Please try again.' };
+  }
+}
+
+export async function processPaymentRequestInFirestore(
+  requestId: string,
+  action: 'approve' | 'reject'
+): Promise<{ ok: boolean; toastText?: string }> {
+  const now = Date.now();
+  try {
+    const toastText = await runTransaction(db, async (tx) => {
+      const reqRef = doc(db, 'transactions', requestId);
+      const reqSnap = await tx.get(reqRef);
+      if (!reqSnap.exists()) return '';
+      const req = reqSnap.data() as FirestoreTransactionDoc;
+      if (!req.isPaymentRequest || req.requestStatus !== 'pending') return '';
+
+      const nextStatus: PaymentRequestStatus =
+        action === 'approve' ? 'approved' : 'rejected';
+      const amt = roundCurrency(Math.abs(req.amount));
+      const userRef = doc(db, 'users', req.userId);
+
+      if (req.requestType === 'deposit' && action === 'approve') {
+        const userSnap = await tx.get(userRef);
+        if (userSnap.exists()) {
+          const u = normalizeUserDoc(
+            userSnap.id,
+            userSnap.data() as Record<string, unknown>
+          );
+          const nextBal = roundCurrency(u.balance + amt);
+          tx.update(userRef, { balance: nextBal });
+
+          const creditTxId = `tx-dep-ok-${now}-${Math.random().toString(36).slice(2, 5)}`;
+          const creditTx: FirestoreTransactionDoc = {
+            id: creditTxId,
+            userId: req.userId,
+            type: 'deposit',
+            amount: amt,
+            balanceAfter: nextBal,
+            title: 'Deposit Approved',
+            subtitle: `UTR: ${req.reference || ''}`,
+            timestamp: now,
+          };
+          tx.set(doc(db, 'transactions', creditTxId), creditTx);
+        }
+        tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
+        return `Approved deposit of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`;
+      }
+
+      if (req.requestType === 'withdraw' && action === 'reject') {
+        const userSnap = await tx.get(userRef);
+        if (userSnap.exists()) {
+          const u = normalizeUserDoc(
+            userSnap.id,
+            userSnap.data() as Record<string, unknown>
+          );
+          const nextBal = roundCurrency(u.balance + amt);
+          tx.update(userRef, { balance: nextBal });
+
+          const refundTxId = `tx-w-ref-${now}-${Math.random().toString(36).slice(2, 5)}`;
+          const refundTx: FirestoreTransactionDoc = {
+            id: refundTxId,
+            userId: req.userId,
+            type: 'refund',
+            amount: amt,
+            balanceAfter: nextBal,
+            title: 'Withdrawal Rejected — Refunded',
+            subtitle: `UPI: ${req.reference || ''}`,
+            timestamp: now,
+          };
+          tx.set(doc(db, 'transactions', refundTxId), refundTx);
+        }
+        tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
+        return `Rejected withdrawal & refunded ₹${amt.toFixed(2)} to UID ${req.userUid || req.userId}`;
+      }
+
+      tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
+      return req.requestType === 'deposit'
+        ? `Rejected deposit request (₹${amt.toFixed(2)})`
+        : `Approved withdrawal of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`;
+    });
+
+    return { ok: true, toastText };
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `transactions/${requestId}`);
+    return { ok: false };
+  }
+}
+
+export async function adjustUserBalanceInFirestore(
+  mobile: string,
+  rawDelta: number
+): Promise<{ actualDelta: number; nickname: string } | null> {
+  if (!Number.isFinite(rawDelta) || rawDelta === 0) return null;
+  const delta = roundCurrency(rawDelta);
+  const now = Date.now();
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return null;
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      const nextBal = roundCurrency(Math.max(0, u.balance + delta));
+      const actualDelta = roundCurrency(nextBal - u.balance);
+
+      tx.update(userRef, { balance: nextBal });
+      const txId = `tx-admin-${now}-${Math.random().toString(36).slice(2, 5)}`;
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'admin_adjust',
+        amount: actualDelta,
+        balanceAfter: nextBal,
+        title: actualDelta >= 0 ? 'Admin Credit' : 'Admin Deduction',
+        subtitle: 'Balance updated by Administrator',
+        timestamp: now,
+      };
+      tx.set(doc(db, 'transactions', txId), txDoc);
+      return { actualDelta, nickname: u.nickname };
+    });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return null;
+  }
+}
+
+export async function toggleUserBlockedInFirestore(
+  mobile: string
+): Promise<{ nextBlocked: boolean; nickname: string } | null> {
+  try {
+    return await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return null;
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      const nextBlocked = u.status !== 'blocked';
+      tx.update(userRef, {
+        blocked: nextBlocked,
+        status: nextBlocked ? 'blocked' : 'active',
+      });
+      return { nextBlocked, nickname: u.nickname };
+    });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return null;
+  }
+}
+
+export async function resetUserDemoBalanceInFirestore(
+  mobile: string
+): Promise<boolean> {
+  const now = Date.now();
+  try {
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return;
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      const diff = roundCurrency(INITIAL_BALANCE - u.balance);
+      tx.update(userRef, { balance: INITIAL_BALANCE });
+      const txId = `tx-reset-${now}-${Math.random().toString(36).slice(2, 5)}`;
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'reset',
+        amount: diff,
+        balanceAfter: INITIAL_BALANCE,
+        title: 'Demo Balance Reset',
+        subtitle: 'Restored to ₹10,000.00',
+        timestamp: now,
+      };
+      tx.set(doc(db, 'transactions', txId), txDoc);
+    });
+    return true;
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return false;
+  }
+}
+
+export async function claimCheckInInFirestore(
+  mobile: string,
+  reward: number
+): Promise<boolean> {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const now = Date.now();
+  try {
+    return await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return false;
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      if (u.activity.lastCheckInDate === todayStr) return false;
+
+      const nextStreak =
+        u.activity.checkInStreak >= 7 ? 1 : u.activity.checkInStreak + 1;
+      const nextBal = roundCurrency(u.balance + reward);
+      tx.update(userRef, {
+        balance: nextBal,
+        activity: {
+          ...u.activity,
+          checkInStreak: nextStreak,
+          lastCheckInDate: todayStr,
+        },
+      });
+      const txId = `tx-checkin-${now}`;
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'bonus',
+        amount: reward,
+        balanceAfter: nextBal,
+        title: `Day ${nextStreak} Attendance Bonus`,
+        subtitle: 'Daily check-in reward',
+        timestamp: now,
+      };
+      tx.set(doc(db, 'transactions', txId), txDoc);
+      return true;
+    });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return false;
+  }
+}
+
+export async function claimMissionInFirestore(
+  mobile: string,
+  missionId: string,
+  reward: number,
+  title: string
+): Promise<boolean> {
+  const now = Date.now();
+  try {
+    return await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return false;
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      if (u.activity.claimedMissions.includes(missionId)) return false;
+
+      const nextBal = roundCurrency(u.balance + reward);
+      tx.update(userRef, {
+        balance: nextBal,
+        activity: {
+          ...u.activity,
+          claimedMissions: [...u.activity.claimedMissions, missionId],
+        },
+      });
+      const txId = `tx-mission-${missionId}-${now}`;
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'bonus',
+        amount: reward,
+        balanceAfter: nextBal,
+        title: `Mission: ${title}`,
+        subtitle: 'Activity milestone reward',
+        timestamp: now,
+      };
+      tx.set(doc(db, 'transactions', txId), txDoc);
+      return true;
+    });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return false;
+  }
+}
+
+export async function updateUserNicknameInFirestore(
+  mobile: string,
+  nickname: string
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', mobile), { nickname });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+  }
+}
+
+export async function saveGlobalSettingsInFirestore(
+  config: SiteConfig
+): Promise<boolean> {
+  try {
+    await setDoc(
+      doc(db, 'settings', 'global'),
+      {
+        siteName: config.siteName,
+        announcement: config.announcement,
+        welcomeBonus: roundCurrency(Math.max(0, config.welcomeBonus)),
+        updatedAt: Date.now(),
+      },
+      { merge: true }
+    );
+    return true;
+  } catch (error) {
+    reportFirestoreError(error, OperationType.WRITE, 'settings/global');
+    return false;
+  }
+}
+
+export async function resetGameAndWalletDefaultsInFirestore(
+  mobile: string
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    const now = Date.now();
+    batch.update(doc(db, 'users', mobile), {
+      balance: INITIAL_BALANCE,
+      activity: { checkInStreak: 0, lastCheckInDate: null, claimedMissions: [] },
+    });
+    batch.set(
+      doc(db, 'settings', 'global'),
+      { ...DEFAULT_SITE_CONFIG, updatedAt: now },
+      { merge: true }
+    );
+    await batch.commit();
+  } catch (error) {
+    reportFirestoreError(error, OperationType.WRITE, `users/${mobile}`);
+  }
+}
