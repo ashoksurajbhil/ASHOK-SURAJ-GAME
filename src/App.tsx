@@ -157,6 +157,12 @@ export default function App() {
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
 
+  const activeModeRef = useRef<GameModeId>(activeMode);
+  activeModeRef.current = activeMode;
+
+  const navTabRef = useRef<NavTab>(navTab);
+  navTabRef.current = navTab;
+
   const currentUserMobileRef = useRef<string | null>(session.currentUserMobile);
   currentUserMobileRef.current = session.currentUserMobile;
 
@@ -190,10 +196,14 @@ export default function App() {
     }
   }, [session]);
 
-  // Sync audio & page title
+  // Sync audio & install mobile browser first-tap AudioContext unlock
   useEffect(() => {
     soundEngine.setEnabled(session.preferences.soundEnabled);
   }, [session.preferences.soundEnabled]);
+
+  useEffect(() => {
+    return soundEngine.installAutoUnlock();
+  }, []);
 
   useEffect(() => {
     document.title = `${siteConfig.siteName} — Live Color Prediction Game`;
@@ -293,8 +303,8 @@ export default function App() {
     }
   }, [activePeriodInfo.timeLeft, betSelection]);
 
-  // Countdown tick sound during final 5 seconds on Home tab
-  const prevTickSecRef = useRef<number>(-1);
+  // Authentic WinGo countdown beep strictly once per second at 5, 4, 3, 2, 1
+  const lastCountdownKeyRef = useRef<string>('');
   useEffect(() => {
     const tl = activePeriodInfo.timeLeft;
     if (
@@ -302,22 +312,52 @@ export default function App() {
       !adminViewOpen &&
       navTab === 'home' &&
       tl <= 5 &&
-      tl > 0 &&
-      prevTickSecRef.current !== tl
+      tl >= 1
     ) {
-      prevTickSecRef.current = tl;
-      soundEngine.playTick(tl <= 2);
+      const beepKey = `${activeMode}:${activePeriodInfo.period}:${tl}`;
+      if (lastCountdownKeyRef.current !== beepKey) {
+        lastCountdownKeyRef.current = beepKey;
+        soundEngine.playCountdownBeep(beepKey);
+      }
     } else if (tl > 5) {
-      prevTickSecRef.current = -1;
+      lastCountdownKeyRef.current = '';
     }
-  }, [activePeriodInfo.timeLeft, navTab, currentUser, adminViewOpen]);
+  }, [
+    activeMode,
+    activePeriodInfo.period,
+    activePeriodInfo.timeLeft,
+    navTab,
+    currentUser,
+    adminViewOpen,
+  ]);
+
+  // Play Win or Loss sound strictly ONCE per settled round right when ResultModal opens
+  const lastResultSoundRoundRef = useRef<string>('');
+  useEffect(() => {
+    if (!resultPopup) return;
+    const roundKey = `${resultPopup.mode}:${resultPopup.period}`;
+    if (lastResultSoundRoundRef.current === roundKey) return;
+    lastResultSoundRoundRef.current = roundKey;
+
+    if (resultPopup.isWin) {
+      soundEngine.playWin(roundKey);
+    } else {
+      soundEngine.playLoss(roundKey);
+    }
+  }, [resultPopup]);
 
   // ============================================================================
   // MASTER 1-SECOND MULTI-MODE CLOCK & ATOMIC FIRESTORE ROUND SETTLEMENT
   // ============================================================================
   useEffect(() => {
+    let lastWholeSecond = Math.floor(Date.now() / 1000);
+
     const interval = window.setInterval(() => {
       const currentNow = Date.now();
+      const wholeSecond = Math.floor(currentNow / 1000);
+      if (wholeSecond === lastWholeSecond) return;
+      lastWholeSecond = wholeSecond;
+
       setNowMs(currentNow);
 
       for (const cfg of GAME_MODES) {
@@ -325,6 +365,17 @@ export default function App() {
         const prevPeriod = lastPeriodMapRef.current[cfg.id];
         if (info.period !== prevPeriod) {
           lastPeriodMapRef.current[cfg.id] = info.period;
+
+          // At 0 seconds (round close / reveal), play distinct confirmation chime for active mode
+          if (
+            cfg.id === activeModeRef.current &&
+            currentUserMobileRef.current &&
+            !adminViewOpenRef.current &&
+            navTabRef.current === 'home'
+          ) {
+            soundEngine.playRoundCloseChime(`${cfg.id}:${prevPeriod}`);
+          }
+
           const rollKey = `${cfg.id}-${prevPeriod}`;
           if (rollingPeriodsRef.current.has(rollKey)) continue;
           rollingPeriodsRef.current.add(rollKey);
@@ -357,11 +408,6 @@ export default function App() {
                   isWin,
                   betsCount: currentUserSummary.betsCount,
                 });
-                if (isWin) {
-                  soundEngine.playWin();
-                } else {
-                  soundEngine.playLoss();
-                }
               }
             })
             .catch(() => {
@@ -376,7 +422,7 @@ export default function App() {
             });
         }
       }
-    }, 1000);
+    }, 200);
 
     return () => window.clearInterval(interval);
   }, []);
@@ -657,6 +703,13 @@ export default function App() {
   );
 
   const handleUpdatePreferences = useCallback((partial: Partial<UserSettings>) => {
+    if (typeof partial.soundEnabled === 'boolean') {
+      soundEngine.setEnabled(partial.soundEnabled);
+      if (partial.soundEnabled) {
+        soundEngine.unlock();
+        soundEngine.playClick();
+      }
+    }
     setSession((prev) => ({
       ...prev,
       preferences: {
