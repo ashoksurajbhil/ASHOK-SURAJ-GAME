@@ -23,7 +23,6 @@ import {
   generateRoundResult,
   getPeriodInfoForTime,
   getServerNowMs,
-  INITIAL_BALANCE,
   INITIAL_MARQUEE_WINNERS,
   MODE_MAP,
   roundCurrency,
@@ -57,8 +56,6 @@ import {
   placeBetInFirestore,
   processPaymentRequestInFirestore,
   registerUserInFirestore,
-  resetGameAndWalletDefaultsInFirestore,
-  resetUserDemoBalanceInFirestore,
   rollRoundAndSettleInFirestore,
   saveGlobalSettingsInFirestore,
   setPeriodPresetInFirestore,
@@ -67,12 +64,16 @@ import {
   subscribeToAdminPresets,
   subscribeToBets,
   subscribeToGameState,
+  subscribeToPendingPaymentRequests,
   subscribeToRoundDoc,
   subscribeToRounds,
   subscribeToSettings,
   subscribeToSingleUser,
   subscribeToTransactions,
+  subscribeToUserBets,
+  subscribeToUserReferrals,
   subscribeToUsers,
+  subscribeToUserTransactions,
   toggleUserBlockedInFirestore,
   updateUserNicknameInFirestore,
   verifyAdminRoleInFirestore,
@@ -189,6 +190,8 @@ export default function App() {
   const [allBets, setAllBets] = useState<UserBet[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequest[]>([]);
+  const [pendingPaymentRequests, setPendingPaymentRequests] = useState<PaymentRequest[]>([]);
+  const [activeUserRole, setActiveUserRole] = useState<'admin' | 'user' | null>(null);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
 
   // Active UI state
@@ -343,6 +346,10 @@ export default function App() {
   // FIREBASE BOOTSTRAP + REAL-TIME onSnapshot LISTENERS + OFFLINE/CLOCK RECOVERY
   // ============================================================================
   const hasActiveSession = Boolean(session.currentUserMobile || authUid);
+  const shouldLoadAdminFeeds = Boolean(
+    session.currentUserMobile &&
+      (isConfiguredAdminMobile(session.currentUserMobile) || activeUserRole === 'admin')
+  );
 
   const reauthenticateActiveSession = useCallback(async (): Promise<boolean> => {
     const mobile = currentUserMobileRef.current;
@@ -511,6 +518,7 @@ export default function App() {
             session.currentUserMobile,
             (liveUser) => {
               markLiveReadSucceeded();
+              setActiveUserRole(liveUser.role);
               setUsers((prev) =>
                 prev.some((u) => u.mobile === liveUser.mobile)
                   ? prev.map((u) => (u.mobile === liveUser.mobile ? liveUser : u))
@@ -523,28 +531,50 @@ export default function App() {
         );
       }
 
-      unsubs.push(
-        subscribeToUsers(
-          (list) => {
-            markLiveReadSucceeded();
-            setUsers((prev) => {
-              if (list.length === 0) return prev;
-              const activeMobile = currentUserMobileRef.current;
-              if (
-                activeMobile &&
-                isConfiguredAdminMobile(activeMobile) &&
-                !list.some((u) => u.mobile === activeMobile)
-              ) {
-                const existingLocal = prev.find((u) => u.mobile === activeMobile);
-                return existingLocal ? [existingLocal, ...list] : list;
-              }
-              return list;
-            });
-            setUsersLoaded(true);
-          },
-          handleSnapshotError
-        )
-      );
+      if (shouldLoadAdminFeeds) {
+        // Admin gets full sorted users list (up to 500)
+        unsubs.push(
+          subscribeToUsers(
+            (list) => {
+              markLiveReadSucceeded();
+              setUsers((prev) => {
+                if (list.length === 0) return prev;
+                const activeMobile = currentUserMobileRef.current;
+                if (
+                  activeMobile &&
+                  isConfiguredAdminMobile(activeMobile) &&
+                  !list.some((u) => u.mobile === activeMobile)
+                ) {
+                  const existingLocal = prev.find((u) => u.mobile === activeMobile);
+                  return existingLocal ? [existingLocal, ...list] : list;
+                }
+                return list;
+              });
+              setUsersLoaded(true);
+            },
+            handleSnapshotError
+          )
+        );
+      } else if (session.currentUserMobile) {
+        // Regular players only load their own direct referrals (protects privacy & Firestore quota)
+        unsubs.push(
+          subscribeToUserReferrals(
+            session.currentUserMobile,
+            (referrals) => {
+              markLiveReadSucceeded();
+              setUsers((prev) => {
+                const self = prev.find((u) => u.mobile === session.currentUserMobile);
+                const merged = new Map<string, UserAccount>();
+                if (self) merged.set(self.mobile, self);
+                for (const r of referrals) merged.set(r.mobile, r);
+                return Array.from(merged.values());
+              });
+              setUsersLoaded(true);
+            },
+            handleSnapshotError
+          )
+        );
+      }
 
       unsubs.push(
         subscribeToGameState(
@@ -654,26 +684,62 @@ export default function App() {
         })
       );
 
-      unsubs.push(
-        subscribeToBets(
-          (list) => {
-            markLiveReadSucceeded();
-            setAllBets(list);
-          },
-          handleSnapshotError
-        )
-      );
+      if (shouldLoadAdminFeeds) {
+        unsubs.push(
+          subscribeToBets(
+            (list) => {
+              markLiveReadSucceeded();
+              setAllBets(list);
+            },
+            handleSnapshotError
+          )
+        );
 
-      unsubs.push(
-        subscribeToTransactions(
-          (ledger, reqs) => {
-            markLiveReadSucceeded();
-            setTransactions(ledger);
-            setPaymentRequests(reqs);
-          },
-          handleSnapshotError
-        )
-      );
+        unsubs.push(
+          subscribeToTransactions(
+            (ledger, reqs) => {
+              markLiveReadSucceeded();
+              setTransactions(ledger);
+              setPaymentRequests(reqs);
+            },
+            handleSnapshotError
+          )
+        );
+
+        unsubs.push(
+          subscribeToPendingPaymentRequests(
+            (pendingReqs) => {
+              markLiveReadSucceeded();
+              setPendingPaymentRequests(pendingReqs);
+            },
+            handleSnapshotError
+          )
+        );
+      } else if (session.currentUserMobile) {
+        setPendingPaymentRequests([]);
+        unsubs.push(
+          subscribeToUserBets(
+            session.currentUserMobile,
+            (list) => {
+              markLiveReadSucceeded();
+              setAllBets(list);
+            },
+            handleSnapshotError
+          )
+        );
+
+        unsubs.push(
+          subscribeToUserTransactions(
+            session.currentUserMobile,
+            (ledger, reqs) => {
+              markLiveReadSucceeded();
+              setTransactions(ledger);
+              setPaymentRequests(reqs);
+            },
+            handleSnapshotError
+          )
+        );
+      }
 
       unsubs.push(
         subscribeToSettings(
@@ -738,6 +804,7 @@ export default function App() {
     firestoreRetryKey,
     confirmOfficialRound,
     hasActiveSession,
+    shouldLoadAdminFeeds,
     authReady,
     session.currentUserMobile,
     reauthenticateActiveSession,
@@ -1233,6 +1300,12 @@ export default function App() {
     silentAuthRetriedRef.current = false;
     void signOutFirebaseAuth();
     setSession((prev) => ({ ...prev, currentUserMobile: null }));
+    setActiveUserRole(null);
+    setUsers([]);
+    setAllBets([]);
+    setTransactions([]);
+    setPaymentRequests([]);
+    setPendingPaymentRequests([]);
     setConnectionStatus('online');
     setAdminViewOpen(false);
     setBetSelection(null);
@@ -1428,15 +1501,7 @@ export default function App() {
     [reauthenticateActiveSession, showToast]
   );
 
-  const handleResetDemoBalance = useCallback(async () => {
-    const mobile = currentUserMobileRef.current;
-    if (!mobile) return;
-    const ok = await resetUserDemoBalanceInFirestore(mobile);
-    if (ok) {
-      soundEngine.playClick();
-      showToast(`Wallet balance reset to ${formatINR(INITIAL_BALANCE)}`);
-    }
-  }, [showToast]);
+
 
   const handleClaimCheckIn = useCallback(async () => {
     if (checkInTxLockRef.current) return;
@@ -1723,7 +1788,11 @@ export default function App() {
     }): Promise<{ ok: boolean; error?: string }> => {
       const mobile = currentUserMobileRef.current;
       const liveUser = mobile ? usersRef.current.find((u) => u.mobile === mobile) : null;
-      if (!mobile || !liveUser || liveUser.role !== 'admin') {
+      const isAllowed = Boolean(
+        mobile &&
+          (isConfiguredAdminMobile(mobile) || (liveUser && liveUser.role === 'admin'))
+      );
+      if (!mobile || !isAllowed) {
         return { ok: false, error: 'Unauthorized: admin access required.' };
       }
 
@@ -1733,6 +1802,7 @@ export default function App() {
         newPassword,
       });
       if (res.ok) {
+        sessionAuthCredRef.current = { mobile, password: newPassword };
         soundEngine.playBetConfirm();
         showToast('Admin password updated and encrypted with SHA-256!');
       }
@@ -1777,6 +1847,7 @@ export default function App() {
         newPassword,
       });
       if (res.ok) {
+        sessionAuthCredRef.current = { mobile, password: newPassword };
         soundEngine.playBetConfirm();
         showToast('Password updated successfully!');
       }
@@ -1806,15 +1877,15 @@ export default function App() {
     [showToast]
   );
 
-  const handleClearAllData = useCallback(async () => {
-    const mobile = currentUserMobileRef.current;
-    if (mobile) {
-      await resetGameAndWalletDefaultsInFirestore(mobile);
-    }
-    setResultPopup(null);
-    setBetSelection(null);
-    showToast('Wallet & settings restored to defaults', 'info');
-  }, [showToast]);
+  // Merge dedicated pending payment requests with recent requests so pending approvals never drop off
+  const mergedPaymentRequests = useMemo(() => {
+    const byId = new Map<string, PaymentRequest>();
+    for (const r of paymentRequests) byId.set(r.id, r);
+    for (const r of pendingPaymentRequests) byId.set(r.id, r);
+    return Array.from(byId.values()).sort(
+      (a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)
+    );
+  }, [paymentRequests, pendingPaymentRequests]);
 
   // Derived user-scoped data
   const currentUserBets = useMemo(
@@ -1831,9 +1902,9 @@ export default function App() {
   const currentUserRequests = useMemo(
     () =>
       currentUser
-        ? paymentRequests.filter((r) => r.userId === currentUser.mobile)
+        ? mergedPaymentRequests.filter((r) => r.userId === currentUser.mobile)
         : [],
-    [paymentRequests, currentUser]
+    [mergedPaymentRequests, currentUser]
   );
 
   const activeRoundBets = useMemo(
@@ -1968,7 +2039,7 @@ export default function App() {
           nowMs={nowMs}
           users={users}
           allBets={allBets}
-          paymentRequests={paymentRequests}
+          paymentRequests={mergedPaymentRequests}
           siteConfig={siteConfig}
           forcedResults={forcedResults}
           periodPresets={periodPresets}
@@ -1998,7 +2069,7 @@ export default function App() {
     inviteCode: currentUser.inviteCode,
   };
 
-  const pendingPaymentRequestsCount = paymentRequests.filter(
+  const pendingPaymentRequestsCount = mergedPaymentRequests.filter(
     (r) => r.status === 'pending'
   ).length;
 
@@ -2161,7 +2232,6 @@ export default function App() {
               soundEngine.playClick();
               setWalletModalMode('withdraw');
             }}
-            onResetDemoBalance={handleResetDemoBalance}
           />
         )}
 
@@ -2178,7 +2248,6 @@ export default function App() {
             onOpenRules={() => setHowToPlayOpen(true)}
             onOpenAdminPanel={handleOpenAdminPanel}
             onLogout={handleLogout}
-            onClearAllData={handleClearAllData}
           />
         )}
 

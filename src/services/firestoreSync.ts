@@ -58,6 +58,7 @@ import {
   getPeriodInfoForTime,
   getServerNowMs,
   getSizeForNumber,
+  getStartOfIstDayMs,
   getYesterdayIstDateKey,
   INITIAL_BALANCE,
   MIN_DEPOSIT_AMOUNT,
@@ -313,15 +314,17 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
       }
     }
 
-    // Revoke admin role from previous default account (9999999999) if present
-    try {
-      const oldAdminRef = doc(db, 'users', '9999999999');
-      const oldSnap = await getDoc(oldAdminRef);
-      if (oldSnap.exists() && (oldSnap.data() as { role?: unknown }).role === 'admin') {
-        await updateDoc(oldAdminRef, { role: 'user' });
+    // Revoke admin role from previous/legacy default accounts if present
+    for (const oldMobile of ['9999999999', '9571157445']) {
+      try {
+        const oldAdminRef = doc(db, 'users', oldMobile);
+        const oldSnap = await getDoc(oldAdminRef);
+        if (oldSnap.exists() && (oldSnap.data() as { role?: unknown }).role === 'admin') {
+          await updateDoc(oldAdminRef, { role: 'user' });
+        }
+      } catch {
+        // Non-fatal
       }
-    } catch {
-      // Non-fatal
     }
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, `users/${DEFAULT_ADMIN_MOBILE}`);
@@ -397,7 +400,7 @@ export function subscribeToUsers(
   onData: (users: UserAccount[]) => void,
   onError?: (err: unknown) => void
 ) {
-  const q = query(collection(db, 'users'), limit(200));
+  const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(500));
   return onSnapshot(
     q,
     (snap) => {
@@ -435,6 +438,38 @@ export function subscribeToSingleUser(
     (err) => {
       if (!isPermissionDeniedError(err)) {
         reportFirestoreError(err, OperationType.GET, `users/${clean}`);
+      }
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Scoped real-time listener for a regular player's direct referrals (`referredBy == mobile`).
+ * Avoids downloading unrelated players while keeping Promotion stats live.
+ */
+export function subscribeToUserReferrals(
+  mobile: string,
+  onData: (referrals: UserAccount[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const q = query(
+    collection(db, 'users'),
+    where('referredBy', '==', clean),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeUserDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onData(list);
+    },
+    (err) => {
+      if (!isPermissionDeniedError(err)) {
+        reportFirestoreError(err, OperationType.LIST, 'users');
       }
       onError?.(err);
     }
@@ -608,7 +643,7 @@ export function subscribeToBets(
   onData: (bets: UserBet[]) => void,
   onError?: (err: unknown) => void
 ) {
-  const q = query(collection(db, 'bets'), orderBy('createdAt', 'desc'), limit(250));
+  const q = query(collection(db, 'bets'), orderBy('createdAt', 'desc'), limit(300));
   return onSnapshot(
     q,
     (snap) => {
@@ -622,6 +657,77 @@ export function subscribeToBets(
   );
 }
 
+/**
+ * Scoped real-time listener for a single player's bets (`where('userId', '==', mobile)`).
+ * Sorted client-side so no composite Firestore index is required and quota usage stays minimal.
+ */
+export function subscribeToUserBets(
+  mobile: string,
+  onData: (bets: UserBet[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const q = query(
+    collection(db, 'bets'),
+    where('userId', '==', clean),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as UserBet)
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+      onData(list);
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.LIST, 'bets');
+      onError?.(err);
+    }
+  );
+}
+
+function splitTransactionDocs(
+  docs: Array<{ id: string; data: () => unknown }>
+): { ledger: WalletTransaction[]; requests: PaymentRequest[] } {
+  const ledger: WalletTransaction[] = [];
+  const requests: PaymentRequest[] = [];
+
+  for (const d of docs) {
+    const raw = d.data() as FirestoreTransactionDoc;
+    if (raw.isPaymentRequest) {
+      requests.push({
+        id: raw.id || d.id,
+        userId: raw.userId,
+        userUid: raw.userUid || raw.userId.slice(-6),
+        userMobile: raw.userMobile || raw.userId,
+        type: raw.requestType === 'withdraw' ? 'withdraw' : 'deposit',
+        amount: roundCurrency(Math.abs(raw.amount)),
+        reference: raw.reference || '',
+        method: raw.method === 'bank' ? 'bank' : 'upi',
+        status: raw.requestStatus || 'pending',
+        createdAt: raw.timestamp,
+        processedAt: raw.processedAt,
+      });
+    } else {
+      ledger.push({
+        id: raw.id || d.id,
+        userId: raw.userId,
+        type: raw.type,
+        amount: raw.amount,
+        balanceAfter: raw.balanceAfter,
+        title: raw.title,
+        subtitle: raw.subtitle,
+        timestamp: raw.timestamp,
+      });
+    }
+  }
+
+  ledger.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
+  requests.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  return { ledger, requests };
+}
+
 export function subscribeToTransactions(
   onData: (
     ledgerTxs: WalletTransaction[],
@@ -632,48 +738,74 @@ export function subscribeToTransactions(
   const q = query(
     collection(db, 'transactions'),
     orderBy('timestamp', 'desc'),
-    limit(250)
+    limit(300)
   );
   return onSnapshot(
     q,
     (snap) => {
-      const ledger: WalletTransaction[] = [];
-      const requests: PaymentRequest[] = [];
-
-      for (const d of snap.docs) {
-        const raw = d.data() as FirestoreTransactionDoc;
-        if (raw.isPaymentRequest) {
-          requests.push({
-            id: raw.id || d.id,
-            userId: raw.userId,
-            userUid: raw.userUid || raw.userId.slice(-6),
-            userMobile: raw.userMobile || raw.userId,
-            type: raw.requestType === 'withdraw' ? 'withdraw' : 'deposit',
-            amount: roundCurrency(Math.abs(raw.amount)),
-            reference: raw.reference || '',
-            method: raw.method === 'bank' ? 'bank' : 'upi',
-            status: raw.requestStatus || 'pending',
-            createdAt: raw.timestamp,
-            processedAt: raw.processedAt,
-          });
-        } else {
-          ledger.push({
-            id: raw.id || d.id,
-            userId: raw.userId,
-            type: raw.type,
-            amount: raw.amount,
-            balanceAfter: raw.balanceAfter,
-            title: raw.title,
-            subtitle: raw.subtitle,
-            timestamp: raw.timestamp,
-          });
-        }
-      }
-
+      const { ledger, requests } = splitTransactionDocs(snap.docs);
       onData(ledger, requests);
     },
     (err) => {
       reportFirestoreError(err, OperationType.LIST, 'transactions');
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Scoped real-time listener for a single player's wallet transactions & payment requests.
+ */
+export function subscribeToUserTransactions(
+  mobile: string,
+  onData: (
+    ledgerTxs: WalletTransaction[],
+    paymentRequests: PaymentRequest[]
+  ) => void,
+  onError?: (err: unknown) => void
+) {
+  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const q = query(
+    collection(db, 'transactions'),
+    where('userId', '==', clean),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const { ledger, requests } = splitTransactionDocs(snap.docs);
+      onData(ledger, requests);
+    },
+    (err) => {
+      reportFirestoreError(err, OperationType.LIST, 'transactions');
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Dedicated Admin listener for ALL pending deposit/withdrawal requests (`requestStatus == 'pending'`).
+ * Ensures pending payment approvals are never pushed out of view by high bet transaction volume.
+ */
+export function subscribeToPendingPaymentRequests(
+  onData: (pendingRequests: PaymentRequest[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = query(
+    collection(db, 'transactions'),
+    where('requestStatus', '==', 'pending'),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const { requests } = splitTransactionDocs(snap.docs);
+      onData(requests);
+    },
+    (err) => {
+      if (!isPermissionDeniedError(err)) {
+        reportFirestoreError(err, OperationType.LIST, 'transactions');
+      }
       onError?.(err);
     }
   );
@@ -940,8 +1072,9 @@ export async function loginUserFromFirestore(
       }
     }
 
-    // Configured Admin mobile + configured Admin password always grants verified Admin access
-    if (isPrimaryDefaultAdminLogin) {
+    // Only allow initial default Admin password when the Firestore doc has NO SHA-256 hash stored yet.
+    // Once the Admin changes their password in Settings, the old default password can NEVER override it.
+    if (isPrimaryDefaultAdminLogin && !isSha256Hash(stored)) {
       passwordMatches = true;
       if (userWithPass.role !== 'admin' || userWithPass.status !== 'active') {
         shouldPromoteAdmin = true;
@@ -1210,7 +1343,10 @@ export async function changeAdminPasswordInFirestore(params: {
           snap.data() as Record<string, unknown>,
           true
         );
-        if (adminUser.role !== 'admin' || adminUser.status !== 'active') {
+        const isAllowedAdmin =
+          (adminUser.role === 'admin' && adminUser.status === 'active') ||
+          isConfiguredAdminMobile(mobile);
+        if (!isAllowedAdmin) {
           throw new Error('NOT_ADMIN');
         }
 
@@ -1223,10 +1359,17 @@ export async function changeAdminPasswordInFirestore(params: {
             constantTimeEqual(legacyStoredHash, currentHash) ||
             (constantTimeEqual(legacyStoredHash, LEGACY_ADMIN_PASSWORD_HASH) &&
               constantTimeEqual(currentHash, DEFAULT_ADMIN_PASSWORD_HASH));
+        } else if (isConfiguredAdminMobile(mobile)) {
+          verified = matchesConfiguredAdminPasswordHash(currentHash);
         }
         if (!verified) throw new Error('WRONG_CURRENT_PASSWORD');
 
-        tx.update(userRef, { password: nextHash });
+        tx.update(userRef, {
+          password: nextHash,
+          role: 'admin',
+          status: 'active',
+          blocked: false,
+        });
       }),
       12000
     );
@@ -3079,37 +3222,7 @@ export async function toggleUserBlockedInFirestore(
   }
 }
 
-export async function resetUserDemoBalanceInFirestore(
-  mobile: string
-): Promise<boolean> {
-  const now = Date.now();
-  try {
-    await runTransaction(db, async (tx) => {
-      const userRef = doc(db, 'users', mobile);
-      const snap = await tx.get(userRef);
-      if (!snap.exists()) return;
-      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-      const diff = roundCurrency(INITIAL_BALANCE - u.balance);
-      tx.update(userRef, { balance: INITIAL_BALANCE });
-      const txId = `tx-reset-${now}-${Math.random().toString(36).slice(2, 5)}`;
-      const txDoc: FirestoreTransactionDoc = {
-        id: txId,
-        userId: mobile,
-        type: 'reset',
-        amount: diff,
-        balanceAfter: INITIAL_BALANCE,
-        title: 'Demo Balance Reset',
-        subtitle: 'Restored to ₹10,000.00',
-        timestamp: now,
-      };
-      tx.set(doc(db, 'transactions', txId), txDoc);
-    });
-    return true;
-  } catch (error) {
-    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return false;
-  }
-}
+
 
 export async function claimCheckInInFirestore(
   mobile: string
@@ -3212,7 +3325,54 @@ export async function claimMissionInFirestore(
   // Tamper-proof server-synced UTC -> IST date (`serverNow + 19800000`)
   const serverNow = await getAuthoritativeServerNowMs(mobile);
   const todayStr = getIstDateKey(serverNow);
+  const startOfTodayMs = getStartOfIstDayMs(serverNow);
   const missionTxId = `tx-mission-${mobile}-${todayStr}-${canonicalId}`;
+
+  // Verify real mission progress directly from Firestore bets before paying out
+  try {
+    const userBetsQ = query(
+      collection(db, 'bets'),
+      where('userId', '==', mobile),
+      limit(200)
+    );
+    const betsSnap = await withTimeout(getDocs(userBetsQ), 8000);
+    let todayBetsCount = 0;
+    let todayWinsCount = 0;
+    let todayWagerVolume = 0;
+    for (const d of betsSnap.docs) {
+      const b = d.data() as Partial<UserBet>;
+      if (typeof b.createdAt === 'number' && b.createdAt >= startOfTodayMs) {
+        todayBetsCount += 1;
+        if (b.status === 'win') todayWinsCount += 1;
+        if (typeof b.totalAmount === 'number' && Number.isFinite(b.totalAmount)) {
+          todayWagerVolume = roundCurrency(todayWagerVolume + Math.max(0, b.totalAmount));
+        }
+      }
+    }
+
+    const actualProgress =
+      catalogMission.unit === 'bets'
+        ? todayBetsCount
+        : catalogMission.unit === 'wins'
+        ? todayWinsCount
+        : todayWagerVolume;
+
+    if (actualProgress < catalogMission.target) {
+      return {
+        ok: false,
+        error: `Mission target not completed yet (${actualProgress}/${catalogMission.target}).`,
+      };
+    }
+  } catch (verifyErr) {
+    reportFirestoreError(verifyErr, OperationType.LIST, 'bets');
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        verifyErr,
+        'Could not verify mission progress right now. Please retry.'
+      ),
+    };
+  }
 
   try {
     return await withTimeout(
@@ -3400,33 +3560,5 @@ export async function saveGlobalSettingsInFirestore(
         'Failed to save platform settings. Please try again.'
       ),
     };
-  }
-}
-
-export async function resetGameAndWalletDefaultsInFirestore(
-  mobile: string
-): Promise<boolean> {
-  try {
-    await runTransaction(db, async (tx) => {
-      const userRef = doc(db, 'users', mobile);
-      const snap = await tx.get(userRef);
-      if (!snap.exists()) return;
-      tx.update(userRef, {
-        balance: INITIAL_BALANCE,
-        claimedMissions: {},
-        activity: {
-          checkInStreak: 0,
-          lastCheckInDate: null,
-          claimedMissions: {},
-          commissionBalance: 0,
-          totalCommissionEarned: 0,
-          commissionHistory: [],
-        },
-      });
-    });
-    return true;
-  } catch (error) {
-    reportFirestoreError(error, OperationType.WRITE, `users/${mobile}`);
-    return false;
   }
 }

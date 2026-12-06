@@ -4,7 +4,6 @@ import {
   Volume2,
   Globe,
   Timer,
-  Trash2,
   Shield,
   Check,
   Edit3,
@@ -21,6 +20,7 @@ import {
 import { UserAccount, UserBet, UserSettings } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
+import { isConfiguredAdminMobile } from '../utils/security';
 
 interface AccountViewProps {
   currentUser: UserAccount;
@@ -36,7 +36,6 @@ interface AccountViewProps {
   onOpenRules: () => void;
   onOpenAdminPanel: () => void;
   onLogout: () => void;
-  onClearAllData: () => void;
 }
 
 export const AccountView: React.FC<AccountViewProps> = ({
@@ -50,11 +49,9 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onOpenRules,
   onOpenAdminPanel,
   onLogout,
-  onClearAllData,
 }) => {
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(currentUser.nickname);
-  const [confirmClear, setConfirmClear] = useState(false);
 
   // Change Password form state
   const [passwordFormOpen, setPasswordFormOpen] = useState(false);
@@ -128,7 +125,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
       {/* Profile Hero */}
       <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-4 pt-6 pb-12 rounded-b-[28px] text-white">
         {/* Prominent Admin Panel Button for Admin Role */}
-        {currentUser.role === 'admin' && (
+        {(currentUser.role === 'admin' || isConfiguredAdminMobile(currentUser.mobile)) && (
           <button
             type="button"
             onClick={onOpenAdminPanel}
@@ -496,45 +493,6 @@ export const AccountView: React.FC<AccountViewProps> = ({
           <LogOut className="w-4 h-4" />
           <span>{t(settings.language, 'logOut')}</span>
         </button>
-
-        {/* Reset Local Storage */}
-        <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100">
-          {!confirmClear ? (
-            <button
-              type="button"
-              onClick={() => setConfirmClear(true)}
-              className="w-full h-10 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4 text-slate-400" />
-              <span>Reset Demo Wallet & Defaults</span>
-            </button>
-          ) : (
-            <div className="space-y-2.5 text-center">
-              <p className="text-xs font-semibold text-slate-700">
-                Reset your demo wallet balance, daily streak, and default site settings?
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(false)}
-                  className="h-9 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClearAllData();
-                    setConfirmClear(false);
-                  }}
-                  className="h-9 rounded-lg bg-red-600 text-white text-xs font-bold cursor-pointer"
-                >
-                  Confirm Reset
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
 
         {/* Compact 18+ & Responsible Gaming / Terms Notice */}
         <div className="bg-slate-100/90 border border-slate-200/80 rounded-2xl px-3.5 py-3 flex items-start gap-2.5">

@@ -3,7 +3,6 @@ import {
   Wallet as WalletIcon,
   ArrowDownToLine,
   ArrowUpFromLine,
-  RotateCcw,
   ArrowUpRight,
   ArrowDownLeft,
   Clock,
@@ -14,7 +13,7 @@ import {
   UserBet,
   WalletTransaction,
 } from '../types/game';
-import { formatINR, INITIAL_BALANCE } from '../utils/gameLogic';
+import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 
 interface WalletViewProps {
@@ -25,7 +24,6 @@ interface WalletViewProps {
   language: Language;
   onOpenDeposit: () => void;
   onOpenWithdraw: () => void;
-  onResetDemoBalance: () => void;
 }
 
 export const WalletView: React.FC<WalletViewProps> = ({
@@ -36,7 +34,6 @@ export const WalletView: React.FC<WalletViewProps> = ({
   language,
   onOpenDeposit,
   onOpenWithdraw,
-  onResetDemoBalance,
 }) => {
   const [section, setSection] = useState<'ledger' | 'requests'>('ledger');
   const [filter, setFilter] = useState<'all' | 'deposit' | 'withdraw' | 'game'>('all');
@@ -111,18 +108,6 @@ export const WalletView: React.FC<WalletViewProps> = ({
               <span>{t(language, 'withdraw')}</span>
             </button>
           </div>
-
-          {/* 1-Tap Reset Demo Balance */}
-          <button
-            type="button"
-            onClick={onResetDemoBalance}
-            className="w-full h-10 rounded-xl border border-slate-200 bg-[#F8F9FC] hover:bg-slate-100 active:scale-[0.99] text-slate-700 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-red-500" />
-            <span>
-              {t(language, 'resetDemo')} ({formatINR(INITIAL_BALANCE)})
-            </span>
-          </button>
         </div>
 
         {/* Toggle between Transactions & Deposit/Withdraw Requests */}

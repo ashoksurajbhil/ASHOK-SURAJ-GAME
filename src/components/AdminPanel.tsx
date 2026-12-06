@@ -44,6 +44,7 @@ import {
   MODE_MAP,
 } from '../utils/gameLogic';
 import { NumberBall } from './NumberBall';
+import { isConfiguredAdminMobile } from '../utils/security';
 
 type AdminTab = 'overview' | 'control' | 'users' | 'requests' | 'settings';
 
@@ -462,9 +463,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   // Explicit defense-in-depth Admin role verification
-  const verifiedAdmin = users.find(
-    (u) => u.mobile === currentAdminId && u.role === 'admin' && u.status === 'active'
-  );
+  const verifiedAdmin =
+    isConfiguredAdminMobile(currentAdminId) ||
+    users.some(
+      (u) => u.mobile === currentAdminId && u.role === 'admin' && u.status === 'active'
+    );
   if (!verifiedAdmin) {
     return (
       <div className="min-h-screen bg-[#11131A] flex items-center justify-center p-4">

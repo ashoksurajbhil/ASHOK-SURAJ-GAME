@@ -8,7 +8,7 @@
 export const SHA256_PREFIX = 'sha256:';
 
 export const DEFAULT_ADMIN_MOBILE = '9571157545';
-export const ADMIN_MOBILES: readonly string[] = ['9571157545', '9571157445'];
+export const ADMIN_MOBILES: readonly string[] = ['9571157545'];
 
 export function isConfiguredAdminMobile(mobile?: string | null): boolean {
   if (!mobile) return false;
@@ -19,16 +19,11 @@ export function isConfiguredAdminMobile(mobile?: string | null): boolean {
 // Pre-computed SHA-256 digests (no plaintext admin credentials in source bundle)
 export const DEFAULT_ADMIN_PASSWORD_HASH =
   'sha256:caa36e8928d8390500ad68f18a2f70aa0cc00d5a5c5f0ae412467acc99b8f83d';
-export const SECONDARY_ADMIN_PASSWORD_HASH =
-  'sha256:0c1d2bcce6a0a95713e464c47fce130806dbfda7ed29adc8f32c1e419e7f4d34';
 export const LEGACY_ADMIN_PASSWORD_HASH =
   'sha256:240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9';
 
 export function matchesConfiguredAdminPasswordHash(inputHash: string): boolean {
-  return (
-    constantTimeEqual(inputHash, DEFAULT_ADMIN_PASSWORD_HASH) ||
-    constantTimeEqual(inputHash, SECONDARY_ADMIN_PASSWORD_HASH)
-  );
+  return constantTimeEqual(inputHash, DEFAULT_ADMIN_PASSWORD_HASH);
 }
 
 export const MAX_LOGIN_ATTEMPTS = 5;
