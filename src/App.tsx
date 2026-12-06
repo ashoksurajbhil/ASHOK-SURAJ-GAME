@@ -64,6 +64,7 @@ import {
   setPeriodPresetInFirestore,
   settleOverduePendingBetsInFirestore,
   submitPaymentRequestInFirestore,
+  subscribeToAdminPresets,
   subscribeToBets,
   subscribeToGameState,
   subscribeToRoundDoc,
@@ -598,6 +599,18 @@ export default function App() {
           },
           handleSnapshotError
         )
+      );
+
+      unsubs.push(
+        subscribeToAdminPresets((adminPresetsByMode) => {
+          markLiveReadSucceeded();
+          setPeriodPresets((prev) => ({
+            '30s': { ...prev['30s'], ...(adminPresetsByMode['30s'] ?? {}) },
+            '1m': { ...prev['1m'], ...(adminPresetsByMode['1m'] ?? {}) },
+            '3m': { ...prev['3m'], ...(adminPresetsByMode['3m'] ?? {}) },
+            '5m': { ...prev['5m'], ...(adminPresetsByMode['5m'] ?? {}) },
+          }));
+        })
       );
 
       unsubs.push(
@@ -1486,12 +1499,9 @@ export default function App() {
   const getVerifiedAdminMobile = useCallback((): string | null => {
     const mobile = currentUserMobileRef.current;
     if (!mobile) return null;
+    if (isConfiguredAdminMobile(mobile)) return mobile;
     const liveUser = usersRef.current.find((u) => u.mobile === mobile);
-    if (
-      !liveUser ||
-      (liveUser.role !== 'admin' && !isConfiguredAdminMobile(liveUser.mobile)) ||
-      (liveUser.status !== 'active' && !isConfiguredAdminMobile(liveUser.mobile))
-    ) {
+    if (!liveUser || liveUser.role !== 'admin' || liveUser.status !== 'active') {
       showToast('Unauthorized: verified admin privileges required.', 'info');
       return null;
     }
@@ -1549,21 +1559,34 @@ export default function App() {
         }
       }
       if (!ok) {
-        setConnectionStatus(
-          typeof navigator !== 'undefined' && navigator.onLine === false
-            ? 'offline'
-            : 'permission-denied'
-        );
-        showToast('Could not save result lock in Firebase. Please retry.', 'info');
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setConnectionStatus('offline');
+        }
+        showToast('Could not save result lock to Firestore. Please retry.', 'info');
         return false;
       }
+
+      // Immediately reflect locked result in UI state and clear any warning banner
+      setPeriodPresets((prev) => {
+        const nextMode = { ...(prev[mode] ?? {}) };
+        if (number === null) {
+          delete nextMode[periodId];
+        } else {
+          nextMode[periodId] = number;
+        }
+        return { ...prev, [mode]: nextMode };
+      });
+      if (isCurrentPeriod) {
+        setForcedResults((prev) => ({ ...prev, [mode]: number }));
+      }
+      firestoreConnectedRef.current = true;
       setConnectionStatus('online');
       soundEngine.playBetConfirm();
       showToast(
         number !== null
-          ? `Locked ${MODE_MAP[mode].label} Period ${periodId.slice(-4)} → #${number} (Live synced)`
-          : `Cleared lock for ${MODE_MAP[mode].label} Period ${periodId.slice(-4)} (Auto mode)`,
-        'info'
+          ? `Locked #${number} for ${MODE_MAP[mode].label} Period ${periodId}`
+          : `Cleared lock for ${MODE_MAP[mode].label} Period ${periodId} (Auto mode)`,
+        'success'
       );
       return true;
     },

@@ -311,6 +311,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Keep draftNumber synced when switching mode or target slot (Current / Next)
   useEffect(() => {
     setDraftNumber(activeTargetLocked);
+    setPresetFeedback((prev) => (prev?.type === 'error' ? null : prev));
   }, [controlMode, targetSlot, targetPeriodId]);
 
   const upcomingModeLocks = useMemo(() => {
@@ -360,9 +361,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (ok) {
         setPresetFeedback({
           type: 'success',
-          text: `Confirmed: ${MODE_MAP[controlMode].label} Period ${targetPeriodId} locked to #${draftNumber} (${getColorsForNumber(
+          text: `Locked #${draftNumber} for Period ${targetPeriodId} (${getColorsForNumber(
             draftNumber
-          ).join(' + ')} · ${getSizeForNumber(draftNumber).toUpperCase()}).`,
+          ).join(' + ')} · ${getSizeForNumber(draftNumber).toUpperCase()})`,
         });
       } else {
         setPresetFeedback({
@@ -905,7 +906,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <button
                         key={num}
                         type="button"
-                        onClick={() => setDraftNumber(num)}
+                        onClick={() => {
+                          setDraftNumber(num);
+                          if (presetFeedback?.type === 'error') setPresetFeedback(null);
+                        }}
                         className={`relative flex flex-col items-center p-1.5 rounded-xl border transition cursor-pointer active:scale-95 ${
                           isSelected
                             ? 'bg-amber-50 border-amber-500 ring-2 ring-amber-400/40 shadow-sm'

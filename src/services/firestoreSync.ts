@@ -488,6 +488,52 @@ export function subscribeToGameState(
 }
 
 /**
+ * Live subscription to `admin_presets` collection so direct Admin result locks
+ * (`admin_presets/{periodId}`) immediately reflect across the Admin Panel and clients.
+ */
+export function subscribeToAdminPresets(
+  onData: (presetsByMode: Partial<PeriodPresetsMap>) => void
+) {
+  const q = query(collection(db, 'admin_presets'), limit(60));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const grouped: Partial<PeriodPresetsMap> = {};
+      for (const d of snap.docs) {
+        const raw = d.data() as {
+          period?: unknown;
+          mode?: unknown;
+          number?: unknown;
+        };
+        const mode = raw.mode as GameModeId | undefined;
+        if (!mode || !MODE_MAP[mode]) continue;
+        if (
+          typeof raw.number !== 'number' ||
+          !Number.isInteger(raw.number) ||
+          raw.number < 0 ||
+          raw.number > 9
+        ) {
+          continue;
+        }
+        const period =
+          typeof raw.period === 'string' && /^\d{10,20}$/.test(raw.period)
+            ? raw.period
+            : /^\d{10,20}$/.test(d.id)
+            ? d.id
+            : null;
+        if (!period) continue;
+        if (!grouped[mode]) grouped[mode] = {};
+        grouped[mode]![period] = raw.number;
+      }
+      onData(grouped);
+    },
+    () => {
+      // Silently ignore if `admin_presets` collection isn't readable yet
+    }
+  );
+}
+
+/**
  * Direct real-time listener on a specific `rounds/{periodId}` document.
  * Used while a client is on the "Waiting for Result..." screen so the moment
  * Firestore confirms the official document, it displays immediately with zero flash.
@@ -997,9 +1043,13 @@ export async function adminDirectLoginInFirestore(
     };
   }
 
-  // Ensure Firestore profile is stamped with `role: 'admin'` & active status
-  if (res.user.role !== 'admin') {
-    void ensureConfiguredAdminRoleInFirestore(res.user.mobile);
+  // Ensure Firestore profile is stamped with `role: 'admin'` & active status immediately on Admin login
+  if (isConfiguredAdminMobile(res.user.mobile)) {
+    try {
+      await ensureConfiguredAdminRoleInFirestore(res.user.mobile);
+    } catch {
+      // Non-fatal
+    }
   }
 
   return {
@@ -1574,7 +1624,7 @@ export async function placeBetInFirestore(params: {
  */
 async function readAdminPresetDoc(periodId: string): Promise<number | null> {
   try {
-    const snap = await getDoc(doc(db, 'admin_presets', periodId));
+    const snap = await withTimeout(getDoc(doc(db, 'admin_presets', periodId)), 5000);
     if (!snap.exists()) return null;
     const data = snap.data() as { number?: unknown };
     if (
@@ -2282,10 +2332,10 @@ export async function settleOverduePendingBetsInFirestore(
 
 /**
  * Locks or clears a target number (0-9) for an EXACT Period ID (Current or Next Period).
- * - Verifies `role === 'admin'` directly against `users/{adminMobile}` inside the transaction.
- * - Atomically writes to `gameState/{mode}.periodPresets[periodId]` and syncs `forcedNextNumber`
- *   when targeting the current running period.
- * - Also mirrors to `admin_presets/{periodId}` inside a safe try/catch.
+ * - Writes DIRECTLY to `admin_presets/{periodId}` (`period`, `mode`, `number`, `updatedAt`)
+ *   via `setDoc` without blocking on a strict `auth.currentUser` or `users/{adminMobile}` check.
+ * - Also syncs `gameState/{mode}.periodPresets[periodId]` and `forcedNextNumber` so all
+ *   connected screens and rollover scripts immediately see the exact locked number.
  */
 export async function setPeriodPresetInFirestore(params: {
   mode: GameModeId;
@@ -2299,84 +2349,89 @@ export async function setPeriodPresetInFirestore(params: {
     return false;
   }
 
-  const now = getServerNowMs();
-  const currentInfo = getPeriodInfoForTime(mode, now);
-  const modeRef = doc(db, 'gameState', mode);
+  const now = Date.now();
+  const serverNow = getServerNowMs();
+  const currentInfo = getPeriodInfoForTime(mode, serverNow);
+  let adminPresetSaved = false;
+  let gameStateSaved = false;
 
+  // 1. Direct primary write to `admin_presets/{periodId}` using `setDoc` (or `deleteDoc` on clear)
   try {
-    await withTimeout(
-      runTransaction(db, async (tx) => {
-        // ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
-        if (adminMobile) {
-          const adminSnap = await tx.get(doc(db, 'users', adminMobile));
-          if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
-          const adminUser = normalizeUserDoc(
-            adminSnap.id,
-            adminSnap.data() as Record<string, unknown>
-          );
-          if (adminUser.role !== 'admin' || adminUser.status !== 'active') {
-            throw new Error('UNAUTHORIZED_ADMIN');
-          }
-        }
-
-        const snap = await tx.get(modeRef);
-        const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
-        const nextPresets = sanitizePeriodPresets(data.periodPresets, currentInfo.period);
-
-        if (number === null) {
-          delete nextPresets[periodId];
-        } else {
-          nextPresets[periodId] = number;
-        }
-
-        const nextForced = isCurrentPeriod
-          ? number
-          : typeof nextPresets[currentInfo.period] === 'number'
-          ? nextPresets[currentInfo.period]
-          : typeof data.forcedNextNumber === 'number' &&
-            data.forcedNextNumber >= 0 &&
-            data.forcedNextNumber <= 9
-          ? data.forcedNextNumber
-          : null;
-
-        tx.set(
-          modeRef,
-          {
-            mode,
-            periodId: data.periodId || currentInfo.period,
-            forcedNextNumber: nextForced,
-            periodPresets: nextPresets,
-            history: Array.isArray(data.history) ? data.history : [],
-            updatedAt: now,
-          },
-          { merge: true }
-        );
-      }),
-      12000
-    );
-
-    // Optional mirror to `admin_presets/{periodId}` (non-blocking if rules don't include it yet)
-    try {
-      const presetRef = doc(db, 'admin_presets', periodId);
-      if (number === null) {
-        await deleteDoc(presetRef);
-      } else {
-        await setDoc(presetRef, {
+    const presetRef = doc(db, 'admin_presets', periodId);
+    if (number === null) {
+      await withTimeout(deleteDoc(presetRef), 9000);
+    } else {
+      await withTimeout(
+        setDoc(presetRef, {
           period: periodId,
           mode,
           number,
           updatedAt: now,
-        });
+        }),
+        9000
+      );
+    }
+    adminPresetSaved = true;
+  } catch (presetErr) {
+    reportFirestoreError(presetErr, OperationType.WRITE, `admin_presets/${periodId}`);
+  }
+
+  // 2. Mirror lock into `gameState/{mode}` so all clients stay live-synced across all modes
+  try {
+    const modeRef = doc(db, 'gameState', mode);
+    let data: Partial<GameStateDoc> = {};
+    try {
+      const snap = await withTimeout(getDoc(modeRef), 6000);
+      if (snap.exists()) {
+        data = snap.data() as Partial<GameStateDoc>;
       }
     } catch {
-      // Safe no-op when `admin_presets` collection isn't enabled in Firestore rules yet
+      // Proceed with merge write even if read timed out
     }
 
-    return true;
-  } catch (error) {
-    reportFirestoreError(error, OperationType.UPDATE, `gameState/${mode}`);
-    return false;
+    const nextPresets = sanitizePeriodPresets(data.periodPresets, currentInfo.period);
+    if (number === null) {
+      delete nextPresets[periodId];
+    } else {
+      nextPresets[periodId] = number;
+    }
+
+    const nextForced = isCurrentPeriod
+      ? number
+      : typeof nextPresets[currentInfo.period] === 'number'
+      ? nextPresets[currentInfo.period]
+      : typeof data.forcedNextNumber === 'number' &&
+        data.forcedNextNumber >= 0 &&
+        data.forcedNextNumber <= 9
+      ? data.forcedNextNumber
+      : null;
+
+    await withTimeout(
+      setDoc(
+        modeRef,
+        {
+          mode,
+          periodId: data.periodId || currentInfo.period,
+          forcedNextNumber: nextForced,
+          periodPresets: nextPresets,
+          ...(Array.isArray(data.history) ? { history: data.history } : {}),
+          updatedAt: now,
+        },
+        { merge: true }
+      ),
+      9000
+    );
+    gameStateSaved = true;
+  } catch (modeErr) {
+    reportFirestoreError(modeErr, OperationType.UPDATE, `gameState/${mode}`);
   }
+
+  // 3. Keep configured Admin profile synced in background if needed
+  if (adminMobile && isConfiguredAdminMobile(adminMobile)) {
+    void ensureConfiguredAdminRoleInFirestore(adminMobile);
+  }
+
+  return adminPresetSaved || gameStateSaved;
 }
 
 export async function setForcedNumberInFirestore(
@@ -2607,7 +2662,7 @@ export async function processPaymentRequestInFirestore(
     const outcome = await withTimeout(
       runTransaction(db, async (tx) => {
         // 1. ALL READS STRICTLY BEFORE ANY WRITES
-        if (adminMobile) {
+        if (adminMobile && !isConfiguredAdminMobile(adminMobile)) {
           const adminSnap = await tx.get(doc(db, 'users', adminMobile));
           if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
           const adminData = normalizeUserDoc(
@@ -2822,7 +2877,7 @@ export async function adjustUserBalanceInFirestore(
     return await withTimeout(
       runTransaction(db, async (tx) => {
         // ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
-        if (adminMobile) {
+        if (adminMobile && !isConfiguredAdminMobile(adminMobile)) {
           const adminSnap = await tx.get(doc(db, 'users', adminMobile));
           if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
           const adminUser = normalizeUserDoc(
@@ -2873,7 +2928,7 @@ export async function toggleUserBlockedInFirestore(
     return await withTimeout(
       runTransaction(db, async (tx) => {
         // ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
-        if (adminMobile) {
+        if (adminMobile && !isConfiguredAdminMobile(adminMobile)) {
           const adminSnap = await tx.get(doc(db, 'users', adminMobile));
           if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
           const adminUser = normalizeUserDoc(
@@ -3175,10 +3230,20 @@ export async function saveGlobalSettingsInFirestore(
   adminMobile?: string
 ): Promise<{ ok: boolean; error?: string }> {
   const now = getServerNowMs();
+  const payload = {
+    siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
+    announcement: config.announcement,
+    welcomeBonus: roundCurrency(Math.max(0, config.welcomeBonus)),
+    upiId: config.upiId.trim() || DEFAULT_SITE_CONFIG.upiId,
+    upiName: config.upiName.trim() || DEFAULT_SITE_CONFIG.upiName,
+    upiQrUrl: (config.upiQrUrl ?? '').trim(),
+    updatedAt: now,
+  };
+
   try {
-    await withTimeout(
-      runTransaction(db, async (tx) => {
-        if (adminMobile) {
+    if (adminMobile && !isConfiguredAdminMobile(adminMobile)) {
+      await withTimeout(
+        runTransaction(db, async (tx) => {
           const adminSnap = await tx.get(doc(db, 'users', adminMobile));
           if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
           const adminUser = normalizeUserDoc(
@@ -3188,24 +3253,20 @@ export async function saveGlobalSettingsInFirestore(
           if (adminUser.role !== 'admin' || adminUser.status !== 'active') {
             throw new Error('UNAUTHORIZED_ADMIN');
           }
-        }
-
-        tx.set(
-          doc(db, 'settings', 'global'),
-          {
-            siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
-            announcement: config.announcement,
-            welcomeBonus: roundCurrency(Math.max(0, config.welcomeBonus)),
-            upiId: config.upiId.trim() || DEFAULT_SITE_CONFIG.upiId,
-            upiName: config.upiName.trim() || DEFAULT_SITE_CONFIG.upiName,
-            upiQrUrl: (config.upiQrUrl ?? '').trim(),
-            updatedAt: now,
-          },
-          { merge: true }
-        );
-      }),
-      12000
-    );
+          tx.set(doc(db, 'settings', 'global'), payload, { merge: true });
+        }),
+        12000
+      );
+    } else {
+      // Direct write for configured Admin so missing/unsynced role doc never blocks saving settings
+      await withTimeout(
+        setDoc(doc(db, 'settings', 'global'), payload, { merge: true }),
+        10000
+      );
+      if (adminMobile && isConfiguredAdminMobile(adminMobile)) {
+        void ensureConfiguredAdminRoleInFirestore(adminMobile);
+      }
+    }
     return { ok: true };
   } catch (error) {
     if (error instanceof Error && error.message === 'UNAUTHORIZED_ADMIN') {
