@@ -269,33 +269,40 @@ export function subscribeToGameState(
   ) => void,
   onError?: (err: unknown) => void
 ) {
-  const q = collection(db, 'gameState');
-  return onSnapshot(
-    q,
-    (snap) => {
-      const historyByMode: Partial<Record<GameModeId, RoundResult[]>> = {};
-      const forcedResults: Partial<ForcedResultsMap> = {};
-      for (const d of snap.docs) {
-        const mode = d.id as GameModeId;
-        if (!MODE_MAP[mode]) continue;
-        const data = d.data() as Partial<GameStateDoc>;
+  const unsubs = GAME_MODES.map((cfg) => {
+    const mode = cfg.id;
+    const ref = doc(db, 'gameState', mode);
+    return onSnapshot(
+      ref,
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as Partial<GameStateDoc>;
+        const historyUpdate: Partial<Record<GameModeId, RoundResult[]>> = {};
         if (Array.isArray(data.history) && data.history.length > 0) {
-          historyByMode[mode] = data.history;
+          historyUpdate[mode] = data.history;
         }
-        forcedResults[mode] =
-          typeof data.forcedNextNumber === 'number' &&
-          data.forcedNextNumber >= 0 &&
-          data.forcedNextNumber <= 9
-            ? data.forcedNextNumber
-            : null;
+        const forcedUpdate: Partial<ForcedResultsMap> = {
+          [mode]:
+            typeof data.forcedNextNumber === 'number' &&
+            data.forcedNextNumber >= 0 &&
+            data.forcedNextNumber <= 9
+              ? data.forcedNextNumber
+              : null,
+        };
+        onData(historyUpdate, forcedUpdate);
+      },
+      (err) => {
+        reportFirestoreError(err, OperationType.GET, `gameState/${mode}`);
+        onError?.(err);
       }
-      onData(historyByMode, forcedResults);
-    },
-    (err) => {
-      reportFirestoreError(err, OperationType.LIST, 'gameState');
-      onError?.(err);
+    );
+  });
+
+  return () => {
+    for (const unsub of unsubs) {
+      unsub();
     }
-  );
+  };
 }
 
 export function subscribeToBets(

@@ -18,6 +18,7 @@ import {
 import {
   formatINR,
   GAME_MODES,
+  generateRoundResult,
   getPeriodInfoForTime,
   INITIAL_BALANCE,
   INITIAL_MARQUEE_WINNERS,
@@ -162,7 +163,9 @@ export default function App() {
   const [resultPopup, setResultPopup] = useState<ResultPopupData | null>(null);
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [firestoreRetryKey, setFirestoreRetryKey] = useState<number>(0);
 
+  const firestoreConnectedRef = useRef<boolean>(false);
   const betTxLockRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
@@ -225,61 +228,85 @@ export default function App() {
   // ============================================================================
   useEffect(() => {
     let active = true;
+    const unsubs: Array<() => void> = [];
 
     (async () => {
       const conn = await testFirestoreConnection();
       if (!active) return;
+
       if (!conn.ok && conn.reason === 'permission-denied') {
+        firestoreConnectedRef.current = false;
+        setUsersLoaded(true);
         showToast(
-          'Firestore permission denied — check Firestore Security Rules in Firebase Console.',
+          'Firestore permission denied — publish the updated Security Rules in Firebase Console (wingo-pro-119c1).',
           'info'
         );
+        return;
       }
+
+      firestoreConnectedRef.current = true;
+
+      unsubs.push(
+        subscribeToUsers((list) => {
+          setUsers(list);
+          setUsersLoaded(true);
+        })
+      );
+
+      unsubs.push(
+        subscribeToGameState((histUpdate, forcedUpdate) => {
+          setHistoryByMode((prev) => ({
+            '30s': histUpdate['30s'] ?? prev['30s'],
+            '1m': histUpdate['1m'] ?? prev['1m'],
+            '3m': histUpdate['3m'] ?? prev['3m'],
+            '5m': histUpdate['5m'] ?? prev['5m'],
+          }));
+          setForcedResults((prev) => ({
+            '30s': forcedUpdate['30s'] !== undefined ? forcedUpdate['30s'] : prev['30s'],
+            '1m': forcedUpdate['1m'] !== undefined ? forcedUpdate['1m'] : prev['1m'],
+            '3m': forcedUpdate['3m'] !== undefined ? forcedUpdate['3m'] : prev['3m'],
+            '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
+          }));
+        })
+      );
+
+      unsubs.push(
+        subscribeToBets((list) => {
+          setAllBets(list);
+        })
+      );
+
+      unsubs.push(
+        subscribeToTransactions((ledger, reqs) => {
+          setTransactions(ledger);
+          setPaymentRequests(reqs);
+        })
+      );
+
+      unsubs.push(
+        subscribeToSettings((cfg) => {
+          setSiteConfig(cfg);
+        })
+      );
+
       await bootstrapFirestoreDefaults();
     })();
 
-    const unsubUsers = subscribeToUsers((list) => {
-      setUsers(list);
-      setUsersLoaded(true);
-    });
-
-    const unsubGameState = subscribeToGameState((histUpdate, forcedUpdate) => {
-      setHistoryByMode((prev) => ({
-        '30s': histUpdate['30s'] ?? prev['30s'],
-        '1m': histUpdate['1m'] ?? prev['1m'],
-        '3m': histUpdate['3m'] ?? prev['3m'],
-        '5m': histUpdate['5m'] ?? prev['5m'],
-      }));
-      setForcedResults((prev) => ({
-        '30s': forcedUpdate['30s'] !== undefined ? forcedUpdate['30s'] : prev['30s'],
-        '1m': forcedUpdate['1m'] !== undefined ? forcedUpdate['1m'] : prev['1m'],
-        '3m': forcedUpdate['3m'] !== undefined ? forcedUpdate['3m'] : prev['3m'],
-        '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
-      }));
-    });
-
-    const unsubBets = subscribeToBets((list) => {
-      setAllBets(list);
-    });
-
-    const unsubTxs = subscribeToTransactions((ledger, reqs) => {
-      setTransactions(ledger);
-      setPaymentRequests(reqs);
-    });
-
-    const unsubSettings = subscribeToSettings((cfg) => {
-      setSiteConfig(cfg);
-    });
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !firestoreConnectedRef.current) {
+        setFirestoreRetryKey((k) => k + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       active = false;
-      unsubUsers();
-      unsubGameState();
-      unsubBets();
-      unsubTxs();
-      unsubSettings();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      for (const unsub of unsubs) {
+        unsub();
+      }
     };
-  }, [showToast]);
+  }, [showToast, firestoreRetryKey]);
 
   // Live current user derived from Firestore `users` snapshot
   const currentUser = useMemo(
@@ -404,6 +431,15 @@ export default function App() {
           if (rollingPeriodsRef.current.has(rollKey)) continue;
           rollingPeriodsRef.current.add(rollKey);
 
+          if (!firestoreConnectedRef.current) {
+            const localResult = generateRoundResult(cfg.id, prevPeriod, currentNow, null);
+            setHistoryByMode((prev) => ({
+              ...prev,
+              [cfg.id]: [localResult, ...(prev[cfg.id] ?? [])].slice(0, 60),
+            }));
+            continue;
+          }
+
           rollRoundAndSettleInFirestore({
             mode: cfg.id,
             finishedPeriod: prevPeriod,
@@ -464,6 +500,18 @@ export default function App() {
       password: string;
       remember: boolean;
     }): Promise<{ error?: string; countAsFailure?: boolean } | null> => {
+      if (!firestoreConnectedRef.current) {
+        const conn = await testFirestoreConnection();
+        if (!conn.ok && conn.reason === 'permission-denied') {
+          return {
+            error:
+              'Firestore permission denied. Please publish the updated Firestore Security Rules in Firebase Console (wingo-pro-119c1) and try again.',
+            countAsFailure: false,
+          };
+        }
+        setFirestoreRetryKey((k) => k + 1);
+      }
+
       const res = await loginUserFromFirestore(mobile, password);
       if (res.error || !res.user) {
         return {
@@ -504,6 +552,14 @@ export default function App() {
       password: string;
       inviteCode: string;
     }): Promise<string | null> => {
+      if (!firestoreConnectedRef.current) {
+        const conn = await testFirestoreConnection();
+        if (!conn.ok && conn.reason === 'permission-denied') {
+          return 'Firestore permission denied. Please publish the updated Firestore Security Rules in Firebase Console (wingo-pro-119c1) and try again.';
+        }
+        setFirestoreRetryKey((k) => k + 1);
+      }
+
       const res = await registerUserInFirestore({
         mobile,
         password,

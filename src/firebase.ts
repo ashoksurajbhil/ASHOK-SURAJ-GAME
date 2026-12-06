@@ -1,4 +1,5 @@
 import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 
 // User-provided Firebase configuration (wingo-pro-119c1)
@@ -12,7 +13,25 @@ const firebaseConfig = {
 };
 
 export const app = initializeApp(firebaseConfig);
+export const auth = getAuth(app);
 export const db = getFirestore(app);
+
+let authInitPromise: Promise<boolean> | null = null;
+
+/**
+ * Attempts to establish a Firebase Anonymous Auth session if enabled on the
+ * Firebase project. Silently no-ops if Anonymous sign-in is disabled so custom
+ * mobile+password login still works when rules allow schema-validated access.
+ */
+export function ensureFirebaseAuthSession(): Promise<boolean> {
+  if (auth.currentUser) return Promise.resolve(true);
+  if (!authInitPromise) {
+    authInitPromise = signInAnonymously(auth)
+      .then(() => true)
+      .catch(() => false);
+  }
+  return authInitPromise;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -29,6 +48,15 @@ export interface FirestoreErrorInfo {
   path: string | null;
 }
 
+export function isPermissionDeniedError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.toLowerCase().includes('permission') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('permission-denied')
+  );
+}
+
 export function reportFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -39,7 +67,11 @@ export function reportFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error:', JSON.stringify(errInfo));
+  if (isPermissionDeniedError(error)) {
+    console.warn('Firestore Permission Notice:', JSON.stringify(errInfo));
+  } else {
+    console.error('Firestore Error:', JSON.stringify(errInfo));
+  }
   return errInfo;
 }
 
@@ -56,17 +88,19 @@ export async function testFirestoreConnection(): Promise<{
   ok: boolean;
   reason?: string;
 }> {
+  await ensureFirebaseAuthSession();
   try {
     await getDocFromServer(doc(db, 'settings', 'global'));
     return { ok: true };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes('the client is offline')) {
-      console.error('Firestore offline: Please check your Firebase configuration or internet connection.');
+      console.warn(
+        'Firestore offline: Please check your Firebase configuration or internet connection.'
+      );
       return { ok: false, reason: 'offline' };
     }
-    if (msg.toLowerCase().includes('permission') || msg.includes('PERMISSION_DENIED')) {
-      reportFirestoreError(error, OperationType.GET, 'settings/global');
+    if (isPermissionDeniedError(error)) {
       return { ok: false, reason: 'permission-denied' };
     }
     return { ok: true };
