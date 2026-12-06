@@ -105,7 +105,7 @@ export function formatFriendlyFirebaseError(
     return 'Service is busy right now. Please wait a moment and try again.';
   }
   if (code === 'permission-denied' || isPermissionDeniedError(error)) {
-    return 'Access is currently restricted. Please sign in again or contact support.';
+    return 'Unable to complete the request right now. Please try again.';
   }
   if (code === 'deadline-exceeded' || msg.includes('timed out') || msg.includes('timeout')) {
     return 'The request took too long. Please check your connection and retry.';
@@ -147,7 +147,7 @@ let authInitPromise: Promise<boolean> | null = null;
 export function ensureFirebaseAuthSession(): Promise<boolean> {
   if (auth.currentUser) return Promise.resolve(true);
   if (!authInitPromise) {
-    authInitPromise = signInAnonymously(auth)
+    authInitPromise = withTimeout(signInAnonymously(auth), 5000)
       .then(() => true)
       .catch(() => false)
       .finally(() => {
@@ -159,7 +159,8 @@ export function ensureFirebaseAuthSession(): Promise<boolean> {
 
 /**
  * Attempts Firebase Email/Password sign-in (`${mobile}@ashoksuraj.app`).
- * Never throws unhandled errors for legacy users or disabled providers.
+ * Never throws unhandled errors for legacy users, network hiccups, or disabled providers,
+ * allowing callers to seamlessly fall back to Firestore verification.
  */
 export async function attemptFirebaseEmailSignIn(
   mobile: string,
@@ -173,17 +174,13 @@ export async function attemptFirebaseEmailSignIn(
 }> {
   const email = mobileToAuthEmail(mobile);
   try {
-    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const cred = await withTimeout(
+      signInWithEmailAndPassword(auth, email, password),
+      7000
+    );
     return { signedIn: true, uid: cred.user.uid };
   } catch (error) {
     const code = getFirebaseErrorCode(error);
-    if (code === 'auth/network-request-failed') {
-      return {
-        signedIn: false,
-        errorCode: code,
-        networkError: formatFriendlyFirebaseError(error),
-      };
-    }
     if (code === 'auth/too-many-requests') {
       return {
         signedIn: false,
@@ -191,16 +188,16 @@ export async function attemptFirebaseEmailSignIn(
         rateLimitedError: formatFriendlyFirebaseError(error),
       };
     }
-    // Legacy user (not yet in Firebase Auth), wrong password,
-    // or Email/Password provider not enabled yet -> allow Firestore verification flow
+    // Legacy user (not yet in Firebase Auth), wrong password, network issue,
+    // or Email/Password provider not enabled -> allow Firestore verification fallback
     return { signedIn: false, errorCode: code };
   }
 }
 
 /**
  * Creates or seamlessly links a Firebase Email/Password account (`${mobile}@ashoksuraj.app`).
- * Used during registration AND silent legacy-user migration right after Firestore
- * password verification succeeds.
+ * Used during registration, Admin login, AND silent legacy-user migration right after Firestore
+ * password verification succeeds. Never throws unhandled errors.
  */
 export async function ensureFirebaseEmailAccount(
   mobile: string,
@@ -217,27 +214,30 @@ export async function ensureFirebaseEmailAccount(
   }
 
   try {
-    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    const cred = await withTimeout(
+      createUserWithEmailAndPassword(auth, email, password),
+      7000
+    );
     return { ok: true, uid: cred.user.uid };
   } catch (error) {
     const code = getFirebaseErrorCode(error);
     if (code === 'auth/email-already-in-use') {
       // Account already exists in Firebase Auth -> try signing in seamlessly
       try {
-        const cred = await signInWithEmailAndPassword(auth, email, password);
+        const cred = await withTimeout(
+          signInWithEmailAndPassword(auth, email, password),
+          7000
+        );
         return { ok: true, uid: cred.user.uid };
       } catch {
         // Non-fatal for legacy users whose Firebase Auth password drifted from Firestore
         return { ok: false };
       }
     }
-    if (code === 'auth/network-request-failed') {
-      return { ok: false, networkError: formatFriendlyFirebaseError(error) };
-    }
     if (code === 'auth/weak-password') {
       return { ok: false, weakPasswordError: formatFriendlyFirebaseError(error) };
     }
-    // auth/operation-not-allowed or admin-restricted -> graceful fallback
+    // auth/operation-not-allowed, network-request-failed, or admin-restricted -> graceful fallback
     return { ok: false };
   }
 }

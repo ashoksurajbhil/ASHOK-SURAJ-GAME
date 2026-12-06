@@ -31,6 +31,7 @@ import {
   syncServerTimeFromHttpHeader,
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
+import { isConfiguredAdminMobile } from './utils/security';
 import {
   auth,
   authEmailToMobile,
@@ -41,6 +42,7 @@ import {
 } from './firebase';
 import {
   adjustUserBalanceInFirestore,
+  adminDirectLoginInFirestore,
   bootstrapFirestoreDefaults,
   changeAdminPasswordInFirestore,
   changeUserPasswordInFirestore,
@@ -48,6 +50,7 @@ import {
   claimMissionInFirestore,
   claimPromotionCommissionInFirestore,
   DEFAULT_SITE_CONFIG,
+  ensureConfiguredAdminRoleInFirestore,
   getAuthoritativeServerNowMs,
   loginUserFromFirestore,
   placeBetInFirestore,
@@ -408,18 +411,6 @@ export default function App() {
       const conn = await testFirestoreConnection();
       if (!active) return;
 
-      if (!conn.ok && conn.reason === 'permission-denied') {
-        if (!auth.currentUser) {
-          setUsersLoaded(true);
-          setConnectionStatus('online');
-          return;
-        }
-        firestoreConnectedRef.current = false;
-        setConnectionStatus('permission-denied');
-        setUsersLoaded(true);
-        return;
-      }
-
       if (!conn.ok && conn.reason === 'offline') {
         firestoreConnectedRef.current = false;
         setConnectionStatus('offline');
@@ -431,13 +422,26 @@ export default function App() {
         return;
       }
 
+      // Even if `settings/global` had a permission hiccup, still attach live listeners cleanly
       firestoreConnectedRef.current = true;
       setConnectionStatus('online');
 
       unsubs.push(
         subscribeToUsers(
           (list) => {
-            setUsers(list);
+            setUsers((prev) => {
+              if (list.length === 0) return prev;
+              const activeMobile = currentUserMobileRef.current;
+              if (
+                activeMobile &&
+                isConfiguredAdminMobile(activeMobile) &&
+                !list.some((u) => u.mobile === activeMobile)
+              ) {
+                const existingLocal = prev.find((u) => u.mobile === activeMobile);
+                return existingLocal ? [existingLocal, ...list] : list;
+              }
+              return list;
+            });
             setUsersLoaded(true);
             setConnectionStatus('online');
           },
@@ -615,9 +619,23 @@ export default function App() {
     [users, session.currentUserMobile]
   );
 
+  const isCurrentUserAdmin = Boolean(
+    currentUser &&
+      (currentUser.role === 'admin' || isConfiguredAdminMobile(currentUser.mobile))
+  );
+
+  // Auto-Admin Role Safeguard: if the configured Admin mobile logs in / restores session
+  // and its Firestore doc doesn't yet have `role: 'admin'`, automatically sync it.
+  useEffect(() => {
+    if (!currentUser || connectionStatus !== 'online') return;
+    if (isConfiguredAdminMobile(currentUser.mobile) && currentUser.role !== 'admin') {
+      void ensureConfiguredAdminRoleInFirestore(currentUser.mobile);
+    }
+  }, [currentUser, connectionStatus]);
+
   // Strict Session Integrity: verify blocked status, account existence, and admin role strictly from live Firestore snapshot
   useEffect(() => {
-    if (currentUser && currentUser.status === 'blocked') {
+    if (currentUser && currentUser.status === 'blocked' && !isConfiguredAdminMobile(currentUser.mobile)) {
       setSession((prev) => ({ ...prev, currentUserMobile: null }));
       setAdminViewOpen(false);
       setBetSelection(null);
@@ -627,8 +645,12 @@ export default function App() {
     }
 
     if (usersLoaded && session.currentUserMobile && !currentUser) {
-      if (connectionStatus === 'offline') {
-        // Stay calm while offline instead of erroneously wiping a valid session
+      if (
+        connectionStatus !== 'online' ||
+        users.length === 0 ||
+        isConfiguredAdminMobile(session.currentUserMobile)
+      ) {
+        // Never erroneously wipe a valid session when offline, permission-restricted, or still hydrating
         return;
       }
       setSession((prev) => ({ ...prev, currentUserMobile: null }));
@@ -639,11 +661,13 @@ export default function App() {
       return;
     }
 
-    if (adminViewOpen && (!currentUser || currentUser.role !== 'admin')) {
+    if (adminViewOpen && !isCurrentUserAdmin) {
       setAdminViewOpen(false);
     }
   }, [
     currentUser,
+    isCurrentUserAdmin,
+    users.length,
     usersLoaded,
     session.currentUserMobile,
     adminViewOpen,
@@ -970,6 +994,44 @@ export default function App() {
     [showToast]
   );
 
+  const handleAdminLogin = useCallback(
+    async ({
+      mobile,
+      password,
+    }: {
+      mobile: string;
+      password: string;
+    }): Promise<{ error?: string; countAsFailure?: boolean } | null> => {
+      const res = await adminDirectLoginInFirestore(mobile, password);
+      if (res.error || !res.user) {
+        return {
+          error: res.error || 'Admin verification failed. Please check your credentials.',
+          countAsFailure: res.countAsFailure,
+        };
+      }
+
+      firestoreConnectedRef.current = true;
+      setConnectionStatus('online');
+      setUsersLoaded(true);
+      setUsers((prev) =>
+        prev.some((u) => u.mobile === res.user!.mobile)
+          ? prev.map((u) => (u.mobile === res.user!.mobile ? res.user! : u))
+          : [res.user!, ...prev]
+      );
+      setSession((prev) => ({
+        ...prev,
+        currentUserMobile: res.user!.mobile,
+      }));
+      setFirestoreRetryKey((k) => k + 1);
+      setNavTab('home');
+      setAdminViewOpen(true);
+      soundEngine.playBetConfirm();
+      showToast('Admin Panel unlocked!');
+      return null;
+    },
+    [showToast]
+  );
+
   const handleRegister = useCallback(
     async ({
       mobile,
@@ -1249,11 +1311,32 @@ export default function App() {
     const mobile = currentUserMobileRef.current;
     if (!mobile) return null;
     const liveUser = usersRef.current.find((u) => u.mobile === mobile);
-    if (!liveUser || liveUser.role !== 'admin' || liveUser.status !== 'active') {
+    if (
+      !liveUser ||
+      (liveUser.role !== 'admin' && !isConfiguredAdminMobile(liveUser.mobile)) ||
+      (liveUser.status !== 'active' && !isConfiguredAdminMobile(liveUser.mobile))
+    ) {
       showToast('Unauthorized: verified admin privileges required.', 'info');
       return null;
     }
     return mobile;
+  }, [showToast]);
+
+  const handleOpenAdminPanel = useCallback(async () => {
+    const mobile = currentUserMobileRef.current;
+    if (!mobile || adminOpenLockRef.current) return;
+    adminOpenLockRef.current = true;
+    try {
+      const isVerifiedAdmin = await verifyAdminRoleInFirestore(mobile);
+      if (!isVerifiedAdmin) {
+        showToast('Unauthorized: verified admin privileges required.', 'info');
+        return;
+      }
+      soundEngine.playClick();
+      setAdminViewOpen(true);
+    } finally {
+      adminOpenLockRef.current = false;
+    }
   }, [showToast]);
 
   const handleSetPeriodPreset = useCallback(
@@ -1604,13 +1687,14 @@ export default function App() {
           }}
           onLogin={handleLogin}
           onRegister={handleRegister}
+          onAdminLogin={handleAdminLogin}
         />
       </>
     );
   }
 
   // ROUTE 2: ADMIN PANEL DASHBOARD
-  if (adminViewOpen && currentUser.role === 'admin') {
+  if (adminViewOpen && isCurrentUserAdmin) {
     return (
       <>
         {toastOverlay}
@@ -1649,6 +1733,10 @@ export default function App() {
     inviteCode: currentUser.inviteCode,
   };
 
+  const pendingPaymentRequestsCount = paymentRequests.filter(
+    (r) => r.status === 'pending'
+  ).length;
+
   // ROUTE 3: MAIN PLAYER APPLICATION
   return (
     <div className="min-h-screen bg-[#11131A] flex justify-center">
@@ -1665,6 +1753,9 @@ export default function App() {
               language={session.preferences.language}
               soundEnabled={session.preferences.soundEnabled}
               marqueeItems={combinedMarquee}
+              isAdmin={isCurrentUserAdmin}
+              pendingRequestsCount={pendingPaymentRequestsCount}
+              onOpenAdminPanel={handleOpenAdminPanel}
               onToggleSound={() => {
                 const next = !session.preferences.soundEnabled;
                 handleUpdatePreferences({ soundEnabled: next });
@@ -1820,23 +1911,7 @@ export default function App() {
             onChangePassword={handleChangeUserPassword}
             onCopy={handleCopy}
             onOpenRules={() => setHowToPlayOpen(true)}
-            onOpenAdminPanel={async () => {
-              if (adminOpenLockRef.current) return;
-              adminOpenLockRef.current = true;
-              try {
-                const isVerifiedAdmin = await verifyAdminRoleInFirestore(
-                  currentUser.mobile
-                );
-                if (!isVerifiedAdmin) {
-                  showToast('Unauthorized: verified admin privileges required.', 'info');
-                  return;
-                }
-                soundEngine.playClick();
-                setAdminViewOpen(true);
-              } finally {
-                adminOpenLockRef.current = false;
-              }
-            }}
+            onOpenAdminPanel={handleOpenAdminPanel}
             onLogout={handleLogout}
             onClearAllData={handleClearAllData}
           />

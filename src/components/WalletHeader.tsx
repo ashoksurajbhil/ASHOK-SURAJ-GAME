@@ -6,6 +6,8 @@ import {
   Megaphone,
   Wallet as WalletIcon,
   Globe,
+  Crown,
+  ChevronRight,
 } from 'lucide-react';
 import { Language } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
@@ -18,6 +20,9 @@ interface WalletHeaderProps {
   language: Language;
   soundEnabled: boolean;
   marqueeItems: string[];
+  isAdmin?: boolean;
+  pendingRequestsCount?: number;
+  onOpenAdminPanel?: () => void;
   onToggleSound: () => void;
   onToggleLanguage: () => void;
   onRefreshBalance: () => void;
@@ -31,6 +36,9 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
   language,
   soundEnabled,
   marqueeItems,
+  isAdmin = false,
+  pendingRequestsCount = 0,
+  onOpenAdminPanel,
   onToggleSound,
   onToggleLanguage,
   onRefreshBalance,
@@ -60,7 +68,18 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
           </div>
 
           {/* Right Functional Controls */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isAdmin && onOpenAdminPanel && (
+              <button
+                type="button"
+                onClick={onOpenAdminPanel}
+                className="h-9 px-2.5 rounded-full bg-[#181B24] hover:bg-[#232836] active:scale-95 border border-amber-400/70 text-amber-300 text-xs font-extrabold flex items-center gap-1 shadow-md transition cursor-pointer whitespace-nowrap"
+                aria-label="Open Admin Panel"
+              >
+                <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Admin</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onToggleLanguage}
@@ -131,6 +150,37 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
               {t(language, 'deposit')}
             </button>
           </div>
+
+          {/* Direct One-Tap Admin Panel Shortcut Banner (Admin Only) */}
+          {isAdmin && onOpenAdminPanel && (
+            <button
+              type="button"
+              onClick={onOpenAdminPanel}
+              className="mt-3 w-full h-12 px-3.5 rounded-xl bg-gradient-to-r from-[#181B24] via-[#262C3D] to-[#181B24] hover:brightness-110 active:scale-[0.98] border border-amber-400/60 text-white shadow-[0_6px_16px_rgba(24,27,36,0.22)] flex items-center justify-between gap-2 transition cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                  <Crown className="w-4 h-4 text-amber-300" />
+                </span>
+                <div className="text-left min-w-0">
+                  <div className="text-xs font-extrabold tracking-tight text-amber-300 truncate">
+                    {t(language, 'openAdminPanel')}
+                  </div>
+                  <div className="text-[10px] font-medium text-slate-300 truncate">
+                    Result Lock · Payment Requests · Users
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pendingRequestsCount > 0 && (
+                  <span className="font-mono-num px-2 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-extrabold">
+                    {pendingRequestsCount}
+                  </span>
+                )}
+                <ChevronRight className="w-4 h-4 text-amber-300" />
+              </div>
+            </button>
+          )}
         </div>
 
         {/* Scrolling Winner Announcement Marquee */}

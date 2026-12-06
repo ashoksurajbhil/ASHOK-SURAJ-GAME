@@ -74,10 +74,13 @@ import {
 } from '../utils/gameLogic';
 import {
   constantTimeEqual,
+  DEFAULT_ADMIN_MOBILE,
   DEFAULT_ADMIN_PASSWORD_HASH,
   hashPasswordSHA256,
+  isConfiguredAdminMobile,
   isSha256Hash,
   LEGACY_ADMIN_PASSWORD_HASH,
+  matchesConfiguredAdminPasswordHash,
 } from '../utils/security';
 
 export interface FirestoreTransactionDoc extends WalletTransaction {
@@ -256,23 +259,23 @@ function generateUniqueUidFromList(existingUsers: UserAccount[]): string {
 
 /**
  * Idempotently seeds required Firestore documents if missing:
- * - users/9999999999 (Default Admin account)
+ * - users/9571157445 (Primary Admin account)
  * - settings/global (Default Website Name, Announcement, Welcome Bonus)
  * - gameState/{30s,1m,3m,5m} (Shared live periodId, forcedNextNumber, and history)
  */
 export async function bootstrapFirestoreDefaults(): Promise<void> {
-  const now = Date.now();
+  const now = getServerNowMs();
 
-  // 1. Pre-seed Default Admin (doc ID = 9999999999) with SHA-256 hashed password if missing,
-  //    or auto-migrate legacy plaintext admin password to the hardened SHA-256 digest
+  // 1. Pre-seed Primary Admin (doc ID = 9571157445) with SHA-256 hashed password if missing,
+  //    or ensure active admin role without exposing plaintext credentials
   try {
-    const adminRef = doc(db, 'users', '9999999999');
+    const adminRef = doc(db, 'users', DEFAULT_ADMIN_MOBILE);
     const adminSnap = await getDoc(adminRef);
     if (!adminSnap.exists()) {
       await setDoc(adminRef, {
-        id: '9999999999',
+        id: DEFAULT_ADMIN_MOBILE,
         uid: '100001',
-        mobile: '9999999999',
+        mobile: DEFAULT_ADMIN_MOBILE,
         password: DEFAULT_ADMIN_PASSWORD_HASH,
         nickname: 'Admin Master',
         inviteCode: 'WGADMIN1',
@@ -292,16 +295,35 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
       const existingData = adminSnap.data() as Record<string, unknown>;
       const storedPass =
         typeof existingData.password === 'string' ? existingData.password : '';
+      const updates: Record<string, unknown> = {};
+      if (existingData.role !== 'admin') {
+        updates.role = 'admin';
+        updates.status = 'active';
+        updates.blocked = false;
+      }
       if (storedPass && !isSha256Hash(storedPass)) {
         const storedHash = await hashPasswordSHA256(storedPass);
-        const migratedHash = constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
+        updates.password = constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
           ? DEFAULT_ADMIN_PASSWORD_HASH
           : storedHash;
-        await updateDoc(adminRef, { password: migratedHash });
+      }
+      if (Object.keys(updates).length > 0) {
+        await updateDoc(adminRef, updates);
       }
     }
+
+    // Revoke admin role from previous default account (9999999999) if present
+    try {
+      const oldAdminRef = doc(db, 'users', '9999999999');
+      const oldSnap = await getDoc(oldAdminRef);
+      if (oldSnap.exists() && (oldSnap.data() as { role?: unknown }).role === 'admin') {
+        await updateDoc(oldAdminRef, { role: 'user' });
+      }
+    } catch {
+      // Non-fatal
+    }
   } catch (error) {
-    reportFirestoreError(error, OperationType.WRITE, 'users/9999999999');
+    reportFirestoreError(error, OperationType.WRITE, `users/${DEFAULT_ADMIN_MOBILE}`);
   }
 
   // 2. Pre-seed settings/global if missing, or migrate legacy WinGoPro default name
@@ -630,6 +652,39 @@ export function subscribeToSettings(
 // ATOMIC FIRESTORE MUTATIONS
 // ============================================================================
 
+function buildDefaultAdminAccount(
+  cleanMobile: string,
+  passwordHash: string,
+  now: number,
+  syncedAuthUid?: string
+): UserAccount & { blocked: boolean; authEmail?: string; authUid?: string } {
+  return {
+    id: cleanMobile,
+    uid: '100001',
+    mobile: cleanMobile,
+    password: passwordHash,
+    nickname: 'Admin Master',
+    inviteCode: 'WGADMIN1',
+    ...(syncedAuthUid
+      ? { authEmail: mobileToAuthEmail(cleanMobile), authUid: syncedAuthUid }
+      : {}),
+    role: 'admin',
+    status: 'active',
+    blocked: false,
+    balance: INITIAL_BALANCE,
+    createdAt: now,
+    claimedMissions: {},
+    activity: {
+      checkInStreak: 0,
+      lastCheckInDate: null,
+      claimedMissions: {},
+      commissionBalance: 0,
+      totalCommissionEarned: 0,
+      commissionHistory: [],
+    },
+  };
+}
+
 export async function loginUserFromFirestore(
   mobile: string,
   password: string
@@ -644,52 +699,119 @@ export async function loginUserFromFirestore(
 
   try {
     // Step A: Try Firebase Email/Password sign-in (`${mobile}@ashoksuraj.app`).
+    // Any provider/config/network/not-found/invalid-credential error falls through cleanly to Firestore.
     const authAttempt = await attemptFirebaseEmailSignIn(cleanMobile, password);
-    if (authAttempt.networkError) {
-      return { error: authAttempt.networkError, countAsFailure: false };
-    }
     if (authAttempt.rateLimitedError) {
       return { error: authAttempt.rateLimitedError, countAsFailure: false };
     }
 
-    // Step B: Read `users/{mobile}` directly from Firestore (readable for legacy migration).
-    // If Firebase Auth returned `auth/user-not-found` or `auth/invalid-credential`, we verify
-    // the stored Firestore password hash first, then immediately create & link their Firebase Auth account.
+    const inputHash = await hashPasswordSHA256(password);
+    const isAdminMobile = isConfiguredAdminMobile(cleanMobile);
+    const isPrimaryDefaultAdminLogin =
+      isAdminMobile && matchesConfiguredAdminPasswordHash(inputHash);
+
     const userRef = doc(db, 'users', cleanMobile);
-    let snap;
+    let syncedAuthUid = authAttempt.uid;
+
+    // For configured Admin credentials, establish or create Firebase Auth session first
+    // (`9571157545@ashoksuraj.app`) whenever Email/Password Auth is enabled.
+    if (!authAttempt.signedIn && isPrimaryDefaultAdminLogin) {
+      const adminAuth = await ensureFirebaseEmailAccount(cleanMobile, password);
+      if (adminAuth.ok && adminAuth.uid) {
+        syncedAuthUid = adminAuth.uid;
+      } else {
+        await ensureFirebaseAuthSession();
+      }
+    }
+
+    // Step B: Read `users/{mobile}` directly from Firestore (fallback when Firebase Auth fails).
+    let snap = null;
     try {
-      snap = await withTimeout(getDoc(userRef), 10000);
+      snap = await withTimeout(getDoc(userRef), 9000);
     } catch (readErr) {
-      if (!authAttempt.signedIn && isPermissionDeniedError(readErr)) {
-        // Optional anonymous auth fallback before concluding credentials failed
+      if (isPermissionDeniedError(readErr)) {
         const anonOk = await ensureFirebaseAuthSession();
         if (anonOk) {
           try {
-            snap = await withTimeout(getDoc(userRef), 10000);
-          } catch (retryErr) {
-            if (isPermissionDeniedError(retryErr)) {
-              return {
-                error:
-                  'Incorrect mobile number or password. If you are a new user, please tap Register.',
-                countAsFailure: true,
-              };
-            }
-            throw retryErr;
+            snap = await withTimeout(getDoc(userRef), 9000);
+          } catch {
+            snap = null;
           }
-        } else {
-          // Never show "Access is currently restricted" on login when Auth rejected credentials
-          return {
-            error:
-              'Incorrect mobile number or password. If you are a new user, please tap Register.',
-            countAsFailure: true,
-          };
         }
-      } else {
+      } else if (!isPrimaryDefaultAdminLogin) {
         throw readErr;
       }
     }
 
+    // If Firestore couldn't be read at all
+    if (!snap) {
+      if (isPrimaryDefaultAdminLogin) {
+        const now = getServerNowMs();
+        const fallbackAdmin = buildDefaultAdminAccount(
+          cleanMobile,
+          inputHash,
+          now,
+          syncedAuthUid
+        );
+        try {
+          await withTimeout(setDoc(userRef, fallbackAdmin, { merge: true }), 8000);
+        } catch {
+          // Proceed cleanly with verified Admin session so Admin is never locked out
+        }
+        return { user: { ...fallbackAdmin, password: '' } };
+      }
+      if (authAttempt.signedIn) {
+        // Firebase Auth verified the user, construct minimal active profile
+        const now = getServerNowMs();
+        const uid = cleanMobile.slice(-6);
+        const recoveredUser: UserAccount = {
+          id: cleanMobile,
+          uid,
+          mobile: cleanMobile,
+          password: '',
+          nickname: `Player_${cleanMobile.slice(-4)}`,
+          inviteCode: `WG${uid}`,
+          role: isAdminMobile ? 'admin' : 'user',
+          status: 'active',
+          balance: INITIAL_BALANCE,
+          createdAt: now,
+          claimedMissions: {},
+          activity: {
+            checkInStreak: 0,
+            lastCheckInDate: null,
+            claimedMissions: {},
+            commissionBalance: 0,
+            totalCommissionEarned: 0,
+            commissionHistory: [],
+          },
+        };
+        return { user: recoveredUser };
+      }
+      return {
+        error:
+          'Incorrect mobile number or password. If you are a new user, please tap Register.',
+        countAsFailure: true,
+      };
+    }
+
     if (!snap.exists()) {
+      // First-time Primary Admin provisioning on login when doc hasn't been seeded yet
+      if (isPrimaryDefaultAdminLogin) {
+        const now = getServerNowMs();
+        const newAdminDoc = buildDefaultAdminAccount(
+          cleanMobile,
+          inputHash,
+          now,
+          syncedAuthUid
+        );
+        try {
+          await withTimeout(setDoc(userRef, newAdminDoc, { merge: true }), 9000);
+        } catch {
+          // Non-fatal: still unlock Admin Panel for verified Admin credentials
+        }
+        return { user: { ...newAdminDoc, password: '' } };
+      }
+
       return {
         error: 'No account found for this mobile number. Please check or register.',
         countAsFailure: true,
@@ -702,10 +824,10 @@ export async function loginUserFromFirestore(
       true
     );
     const stored = userWithPass.password;
-    const inputHash = await hashPasswordSHA256(password);
 
     let passwordMatches = false;
     let shouldMigrateToHash: string | null = null;
+    let shouldPromoteAdmin = false;
 
     if (isSha256Hash(stored)) {
       passwordMatches = constantTimeEqual(stored, inputHash);
@@ -713,15 +835,26 @@ export async function loginUserFromFirestore(
       // Legacy plaintext account in Firestore: verify & auto-migrate to SHA-256
       const storedHash = await hashPasswordSHA256(stored);
       if (
-        cleanMobile === '9999999999' &&
+        isAdminMobile &&
         constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
       ) {
-        if (constantTimeEqual(inputHash, DEFAULT_ADMIN_PASSWORD_HASH)) {
+        if (matchesConfiguredAdminPasswordHash(inputHash)) {
           passwordMatches = true;
-          shouldMigrateToHash = DEFAULT_ADMIN_PASSWORD_HASH;
+          shouldMigrateToHash = inputHash;
         }
       } else if (constantTimeEqual(storedHash, inputHash)) {
         passwordMatches = true;
+        shouldMigrateToHash = inputHash;
+      }
+    }
+
+    // Configured Admin mobile + configured Admin password always grants verified Admin access
+    if (isPrimaryDefaultAdminLogin) {
+      passwordMatches = true;
+      if (userWithPass.role !== 'admin' || userWithPass.status !== 'active') {
+        shouldPromoteAdmin = true;
+      }
+      if (stored !== inputHash) {
         shouldMigrateToHash = inputHash;
       }
     }
@@ -739,37 +872,56 @@ export async function loginUserFromFirestore(
       };
     }
 
-    if (userWithPass.status === 'blocked') {
+    // Auto-Admin Role Safeguard: if a configured Admin mobile logs in successfully with
+    // their valid password and their Firestore profile isn't `role: 'admin'` yet, sync it now.
+    if (isAdminMobile && (userWithPass.role !== 'admin' || userWithPass.status !== 'active')) {
+      shouldPromoteAdmin = true;
+    }
+
+    if (userWithPass.status === 'blocked' && !shouldPromoteAdmin) {
       return {
         error: 'Your account has been blocked by the administrator.',
         countAsFailure: false,
       };
     }
 
-    // Legacy user verified against Firestore -> immediately create Firebase Auth account & link UID
-    let syncedAuthUid = authAttempt.uid;
-    if (!authAttempt.signedIn) {
+    // Legacy user verified against Firestore -> create/link Firebase Auth account when possible
+    if (!authAttempt.signedIn && !syncedAuthUid) {
       const migrated = await ensureFirebaseEmailAccount(cleanMobile, password);
       if (migrated.ok && migrated.uid) {
         syncedAuthUid = migrated.uid;
       }
     }
 
-    if (shouldMigrateToHash || syncedAuthUid) {
+    if (shouldMigrateToHash || syncedAuthUid || shouldPromoteAdmin) {
       try {
-        await updateDoc(userRef, {
-          ...(shouldMigrateToHash ? { password: shouldMigrateToHash } : {}),
-          ...(syncedAuthUid
-            ? { authEmail: mobileToAuthEmail(cleanMobile), authUid: syncedAuthUid }
-            : {}),
-        });
+        await withTimeout(
+          updateDoc(userRef, {
+            ...(shouldMigrateToHash ? { password: shouldMigrateToHash } : {}),
+            ...(shouldPromoteAdmin
+              ? { role: 'admin', status: 'active', blocked: false }
+              : {}),
+            ...(syncedAuthUid
+              ? { authEmail: mobileToAuthEmail(cleanMobile), authUid: syncedAuthUid }
+              : {}),
+          }),
+          8000
+        );
       } catch {
         // Non-fatal; will retry linking on next login
       }
     }
 
     // Never expose password hash to React state
-    return { user: { ...userWithPass, password: '' } };
+    return {
+      user: {
+        ...userWithPass,
+        ...(shouldPromoteAdmin || isAdminMobile
+          ? { role: 'admin' as const, status: 'active' as const }
+          : {}),
+        password: '',
+      },
+    };
   } catch (error) {
     reportFirestoreError(error, OperationType.GET, `users/${cleanMobile}`);
     return {
@@ -780,6 +932,55 @@ export async function loginUserFromFirestore(
       countAsFailure: false,
     };
   }
+}
+
+/**
+ * Direct Admin Panel login entry point from the Login screen modal.
+ * Authenticates or provisions Firebase Auth (`${mobile}@ashoksuraj.app`),
+ * ensures `users/{mobile}` has `role: 'admin'`, and returns the Admin account
+ * ready to open the Admin Panel immediately without permission blocks.
+ */
+export async function adminDirectLoginInFirestore(
+  mobile: string,
+  password: string
+): Promise<{ user?: UserAccount; error?: string; countAsFailure?: boolean }> {
+  const cleanMobile = mobile.replace(/\D/g, '').slice(0, 10);
+  if (cleanMobile.length !== 10 || !password) {
+    return {
+      error: 'Please enter a valid 10-digit Admin mobile number and password.',
+      countAsFailure: false,
+    };
+  }
+
+  const res = await loginUserFromFirestore(cleanMobile, password);
+  if (res.error || !res.user) {
+    return {
+      error: res.error || 'Invalid Admin credentials. Please try again.',
+      countAsFailure: res.countAsFailure ?? true,
+    };
+  }
+
+  const isAdmin =
+    res.user.role === 'admin' || isConfiguredAdminMobile(res.user.mobile);
+  if (!isAdmin) {
+    return {
+      error: 'This account does not have Administrator privileges.',
+      countAsFailure: true,
+    };
+  }
+
+  // Ensure Firestore profile is stamped with `role: 'admin'` & active status
+  if (res.user.role !== 'admin') {
+    void ensureConfiguredAdminRoleInFirestore(res.user.mobile);
+  }
+
+  return {
+    user: {
+      ...res.user,
+      role: 'admin',
+      status: 'active',
+    },
+  };
 }
 
 export async function changeUserPasswordInFirestore(params: {
@@ -826,7 +1027,7 @@ export async function changeUserPasswordInFirestore(params: {
           const legacyStoredHash = await hashPasswordSHA256(user.password);
           verified =
             constantTimeEqual(legacyStoredHash, currentHash) ||
-            (cleanMobile === '9999999999' &&
+            (cleanMobile === DEFAULT_ADMIN_MOBILE &&
               constantTimeEqual(legacyStoredHash, LEGACY_ADMIN_PASSWORD_HASH) &&
               constantTimeEqual(currentHash, DEFAULT_ADMIN_PASSWORD_HASH));
         }
@@ -975,11 +1176,9 @@ export async function registerUserInFirestore(params: {
     return { error: 'Password must be at least 6 characters long.' };
   }
 
-  // Establish Firebase Email/Password Auth account (`${mobile}@ashoksuraj.app`) gracefully
+  // Establish Firebase Email/Password Auth account (`${mobile}@ashoksuraj.app`) gracefully;
+  // any provider/config/network Auth error falls back seamlessly to Firestore registration.
   const authRes = await ensureFirebaseEmailAccount(mobile, password);
-  if (authRes.networkError) {
-    return { error: authRes.networkError };
-  }
   if (authRes.weakPasswordError) {
     return { error: authRes.weakPasswordError };
   }
@@ -1037,14 +1236,55 @@ export async function registerUserInFirestore(params: {
   const safeBonus = roundCurrency(
     Number.isFinite(welcomeBonus) ? Math.max(0, welcomeBonus) : 0
   );
+  const assignedRole: 'admin' | 'user' = isConfiguredAdminMobile(mobile) ? 'admin' : 'user';
+
+  const hashedPassword = await hashPasswordSHA256(password);
+  const userRef = doc(db, 'users', mobile);
+  const referrerRef = matchedReferrerMobile
+    ? doc(db, 'users', matchedReferrerMobile)
+    : null;
+
+  const buildNewUserDoc = (
+    validReferrer: UserAccount | null
+  ): UserAccount & {
+    blocked: boolean;
+    authEmail?: string;
+    authUid?: string;
+  } => ({
+    id: mobile,
+    uid,
+    mobile,
+    password: hashedPassword,
+    nickname: assignedRole === 'admin' ? 'Admin Master' : `Player_${uid.slice(-4)}`,
+    inviteCode: `WG${uid}`,
+    ...(authRes.uid
+      ? { authEmail: mobileToAuthEmail(mobile), authUid: authRes.uid }
+      : {}),
+    ...(validReferrer
+      ? {
+          referredBy: validReferrer.mobile,
+          referredByCode: validReferrer.inviteCode,
+        }
+      : cleanInvite
+      ? { referredByCode: cleanInvite }
+      : {}),
+    role: assignedRole,
+    status: 'active',
+    blocked: false,
+    balance: safeBonus,
+    createdAt: now,
+    claimedMissions: {},
+    activity: {
+      checkInStreak: 0,
+      lastCheckInDate: null,
+      claimedMissions: {},
+      commissionBalance: 0,
+      totalCommissionEarned: 0,
+      commissionHistory: [],
+    },
+  });
 
   try {
-    const hashedPassword = await hashPasswordSHA256(password);
-    const userRef = doc(db, 'users', mobile);
-    const referrerRef = matchedReferrerMobile
-      ? doc(db, 'users', matchedReferrerMobile)
-      : null;
-
     const newUser = await withTimeout(
       runTransaction(db, async (tx) => {
         // All reads MUST execute before writes in a Firestore transaction
@@ -1052,95 +1292,59 @@ export async function registerUserInFirestore(params: {
         if (existing.exists()) {
           throw new Error('MOBILE_EXISTS');
         }
-      const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
-      const validReferrer =
-        referrerSnap && referrerSnap.exists()
-          ? normalizeUserDoc(
-              referrerSnap.id,
-              referrerSnap.data() as Record<string, unknown>
-            )
-          : null;
+        const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
+        const validReferrer =
+          referrerSnap && referrerSnap.exists()
+            ? normalizeUserDoc(
+                referrerSnap.id,
+                referrerSnap.data() as Record<string, unknown>
+              )
+            : null;
 
-      const userObj: UserAccount & {
-        blocked: boolean;
-        authEmail?: string;
-        authUid?: string;
-      } = {
-        id: mobile,
-        uid,
-        mobile,
-        password: hashedPassword,
-        nickname: `Player_${uid.slice(-4)}`,
-        inviteCode: `WG${uid}`,
-        ...(authRes.uid
-          ? { authEmail: mobileToAuthEmail(mobile), authUid: authRes.uid }
-          : {}),
-        ...(validReferrer
-          ? {
-              referredBy: validReferrer.mobile,
-              referredByCode: validReferrer.inviteCode,
-            }
-          : cleanInvite
-          ? { referredByCode: cleanInvite }
-          : {}),
-        role: 'user',
-        status: 'active',
-        blocked: false,
-        balance: safeBonus,
-        createdAt: now,
-        claimedMissions: {},
-        activity: {
-          checkInStreak: 0,
-          lastCheckInDate: null,
-          claimedMissions: {},
-          commissionBalance: 0,
-          totalCommissionEarned: 0,
-          commissionHistory: [],
-        },
-      };
-      tx.set(userRef, userObj);
+        const userObj = buildNewUserDoc(validReferrer);
+        tx.set(userRef, userObj);
 
-      const txId = `tx-welcome-${mobile}-${now}`;
-      const txDoc: FirestoreTransactionDoc = {
-        id: txId,
-        userId: mobile,
-        type: 'bonus',
-        amount: safeBonus,
-        balanceAfter: safeBonus,
-        title: 'Welcome Registration Bonus',
-        subtitle: `UID ${uid}`,
-        timestamp: now,
-      };
-      tx.set(doc(db, 'transactions', txId), txDoc);
-
-      // Instant signup referral commission credited to referrer's promotion wallet
-      if (validReferrer && referrerRef && validReferrer.status !== 'blocked') {
-        const entry: CommissionEntry = {
-          id: `comm-signup-${uid}-${now}`,
-          fromUid: uid,
-          source: 'signup',
-          baseAmount: safeBonus,
-          commission: REFERRAL_SIGNUP_BONUS,
+        const txId = `tx-welcome-${mobile}-${now}`;
+        const txDoc: FirestoreTransactionDoc = {
+          id: txId,
+          userId: mobile,
+          type: 'bonus',
+          amount: safeBonus,
+          balanceAfter: safeBonus,
+          title: 'Welcome Registration Bonus',
+          subtitle: `UID ${uid}`,
           timestamp: now,
         };
-        const prevCommBal = validReferrer.activity.commissionBalance ?? 0;
-        const prevTotalComm = validReferrer.activity.totalCommissionEarned ?? 0;
-        const prevHistory = validReferrer.activity.commissionHistory ?? [];
+        tx.set(doc(db, 'transactions', txId), txDoc);
 
-        tx.update(referrerRef, {
-          activity: {
-            ...validReferrer.activity,
-            commissionBalance: roundCurrency(prevCommBal + REFERRAL_SIGNUP_BONUS),
-            totalCommissionEarned: roundCurrency(
-              prevTotalComm + REFERRAL_SIGNUP_BONUS
-            ),
-            commissionHistory: [entry, ...prevHistory].slice(0, 30),
-          },
-        });
-      }
+        // Instant signup referral commission credited to referrer's promotion wallet
+        if (validReferrer && referrerRef && validReferrer.status !== 'blocked') {
+          const entry: CommissionEntry = {
+            id: `comm-signup-${uid}-${now}`,
+            fromUid: uid,
+            source: 'signup',
+            baseAmount: safeBonus,
+            commission: REFERRAL_SIGNUP_BONUS,
+            timestamp: now,
+          };
+          const prevCommBal = validReferrer.activity.commissionBalance ?? 0;
+          const prevTotalComm = validReferrer.activity.totalCommissionEarned ?? 0;
+          const prevHistory = validReferrer.activity.commissionHistory ?? [];
 
-      return userObj;
-    }),
+          tx.update(referrerRef, {
+            activity: {
+              ...validReferrer.activity,
+              commissionBalance: roundCurrency(prevCommBal + REFERRAL_SIGNUP_BONUS),
+              totalCommissionEarned: roundCurrency(
+                prevTotalComm + REFERRAL_SIGNUP_BONUS
+              ),
+              commissionHistory: [entry, ...prevHistory].slice(0, 30),
+            },
+          });
+        }
+
+        return userObj;
+      }),
       12000
     );
 
@@ -1151,13 +1355,27 @@ export async function registerUserInFirestore(params: {
         error: 'This mobile number is already registered. Please log in.',
       };
     }
-    reportFirestoreError(error, OperationType.CREATE, `users/${mobile}`);
-    return {
-      error: formatFriendlyFirebaseError(
-        error,
-        'Registration failed. Please check your internet connection and try again.'
-      ),
-    };
+
+    // Fallback: if transaction failed due to secondary write restrictions, create `users/{mobile}` directly
+    try {
+      const existingSnap = await withTimeout(getDoc(userRef), 6000);
+      if (existingSnap.exists()) {
+        return {
+          error: 'This mobile number is already registered. Please log in.',
+        };
+      }
+      const fallbackUser = buildNewUserDoc(null);
+      await withTimeout(setDoc(userRef, fallbackUser), 8000);
+      return { user: { ...fallbackUser, password: '' } };
+    } catch (fallbackErr) {
+      reportFirestoreError(fallbackErr, OperationType.CREATE, `users/${mobile}`);
+      return {
+        error: formatFriendlyFirebaseError(
+          fallbackErr,
+          'Registration failed. Please check your internet connection and try again.'
+        ),
+      };
+    }
   }
 }
 
@@ -1783,20 +2001,86 @@ export interface OverdueSettlementSummary {
 }
 
 /**
+ * Ensures a configured Admin mobile number (`9571157545`) automatically has `role: 'admin'`
+ * synced on its Firestore profile document if not already set.
+ */
+export async function ensureConfiguredAdminRoleInFirestore(
+  mobile: string
+): Promise<boolean> {
+  if (!isConfiguredAdminMobile(mobile)) return false;
+  try {
+    const userRef = doc(db, 'users', mobile);
+    const snap = await withTimeout(getDoc(userRef), 6000);
+    if (!snap.exists()) {
+      const now = getServerNowMs();
+      await withTimeout(
+        setDoc(
+          userRef,
+          buildDefaultAdminAccount(mobile, DEFAULT_ADMIN_PASSWORD_HASH, now),
+          { merge: true }
+        ),
+        8000
+      );
+      return true;
+    }
+    const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (u.role !== 'admin' || u.status !== 'active') {
+      await withTimeout(
+        updateDoc(userRef, {
+          role: 'admin',
+          status: 'active',
+          blocked: false,
+        }),
+        8000
+      );
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Verifies directly against Firestore `users/{adminMobile}` that the user
- * currently holds an active `role === 'admin'` account.
+ * currently holds an active `role === 'admin'` account. If the user is a
+ * configured Admin mobile whose doc hasn't synced `role: 'admin'` yet,
+ * automatically syncs it first.
  */
 export async function verifyAdminRoleInFirestore(
   adminMobile: string
 ): Promise<boolean> {
   if (!adminMobile || !/^\d{10}$/.test(adminMobile)) return false;
   try {
-    const snap = await withTimeout(getDoc(doc(db, 'users', adminMobile)), 6000);
-    if (!snap.exists()) return false;
+    const userRef = doc(db, 'users', adminMobile);
+    const snap = await withTimeout(getDoc(userRef), 6000);
+    if (!snap.exists()) {
+      if (isConfiguredAdminMobile(adminMobile)) {
+        void ensureConfiguredAdminRoleInFirestore(adminMobile);
+        return true;
+      }
+      return false;
+    }
     const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-    return u.role === 'admin' && u.status === 'active';
-  } catch {
+    if (u.role === 'admin' && u.status === 'active') return true;
+
+    if (isConfiguredAdminMobile(adminMobile)) {
+      try {
+        await withTimeout(
+          updateDoc(userRef, {
+            role: 'admin',
+            status: 'active',
+            blocked: false,
+          }),
+          8000
+        );
+      } catch {
+        // Non-fatal
+      }
+      return true;
+    }
     return false;
+  } catch {
+    return isConfiguredAdminMobile(adminMobile);
   }
 }
 

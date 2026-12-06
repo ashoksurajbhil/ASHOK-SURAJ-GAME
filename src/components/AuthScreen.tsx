@@ -9,6 +9,9 @@ import {
   Gift,
   AlertCircle,
   ShieldAlert,
+  ShieldCheck,
+  Crown,
+  X,
   UserPlus,
   LogIn,
 } from 'lucide-react';
@@ -39,6 +42,10 @@ interface AuthScreenProps {
     password: string;
     inviteCode: string;
   }) => Promise<string | null> | string | null;
+  onAdminLogin: (params: {
+    mobile: string;
+    password: string;
+  }) => Promise<{ error?: string; countAsFailure?: boolean } | null>;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
@@ -49,6 +56,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onToggleLanguage,
   onLogin,
   onRegister,
+  onAdminLogin,
 }) => {
   const initialInviteCode =
     typeof window !== 'undefined'
@@ -87,6 +95,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Direct Admin Panel Access modal state
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminMobile, setAdminMobile] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [showAdminPass, setShowAdminPass] = useState(false);
+  const [adminError, setAdminError] = useState<string | null>(null);
+  const [adminSubmitting, setAdminSubmitting] = useState(false);
 
   // Live 1-second countdown during login lockout
   useEffect(() => {
@@ -197,6 +213,70 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
+  const openAdminModal = () => {
+    setAdminError(null);
+    setAdminPassword('');
+    setShowAdminPass(false);
+    setAdminModalOpen(true);
+  };
+
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (adminSubmitting) return;
+
+    const currentLimit = getLoginRateLimitState();
+    if (currentLimit.remainingSeconds > 0) {
+      setLockSeconds(currentLimit.remainingSeconds);
+      setAdminError(
+        `Too many wrong attempts. Try again in ${currentLimit.remainingSeconds}s.`
+      );
+      return;
+    }
+
+    setAdminError(null);
+    if (adminMobile.length !== 10) {
+      setAdminError('Please enter a valid 10-digit Admin mobile number.');
+      return;
+    }
+    if (!adminPassword) {
+      setAdminError('Please enter the Admin password.');
+      return;
+    }
+
+    setAdminSubmitting(true);
+    try {
+      const res = await onAdminLogin({
+        mobile: adminMobile,
+        password: adminPassword,
+      });
+
+      if (!res || !res.error) {
+        resetLoginRateLimit();
+        setFailedAttempts(0);
+        setLockSeconds(0);
+        setAdminModalOpen(false);
+        return;
+      }
+
+      if (res.countAsFailure) {
+        const updated = recordFailedLoginAttempt();
+        setFailedAttempts(updated.attempts);
+        setLockSeconds(updated.remainingSeconds);
+        if (updated.remainingSeconds > 0) {
+          setAdminError(
+            `Too many failed attempts (${MAX_LOGIN_ATTEMPTS}/${MAX_LOGIN_ATTEMPTS}). Locked for ${updated.remainingSeconds}s.`
+          );
+        } else {
+          setAdminError(res.error);
+        }
+      } else {
+        setAdminError(res.error);
+      }
+    } finally {
+      setAdminSubmitting(false);
+    }
+  };
+
   const isLockedOut = lockSeconds > 0;
 
   return (
@@ -209,7 +289,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             aria-hidden="true"
           />
 
-          {/* Top Bar: Brand Logo + Language Switch */}
+          {/* Top Bar: Brand Logo + Direct Admin Button + Language Switch */}
           <div className="relative z-10 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <BrandLogo alt={siteConfig.siteName} sizeClass="w-10 h-10" />
@@ -218,14 +298,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={onToggleLanguage}
-              className="h-9 px-3 rounded-full bg-white/15 hover:bg-white/25 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shrink-0"
-            >
-              <Globe className="w-3.5 h-3.5" />
-              <span>{language === 'en' ? 'EN' : 'हिन्दी'}</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={openAdminModal}
+                aria-label="Admin Panel Access"
+                title="Admin Panel Access"
+                className="h-9 px-2.5 rounded-full bg-[#181A20]/90 hover:bg-[#181A20] border border-amber-400/50 active:scale-95 text-amber-300 text-xs font-extrabold flex items-center gap-1.5 shadow-sm transition cursor-pointer"
+              >
+                <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Admin</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleLanguage}
+                className="h-9 px-2.5 rounded-full bg-white/15 hover:bg-white/25 active:scale-95 text-white text-xs font-bold flex items-center gap-1 transition cursor-pointer"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span>{language === 'en' ? 'EN' : 'हिन्दी'}</span>
+              </button>
+            </div>
           </div>
 
           <div className="relative z-10 mt-5">
@@ -409,6 +502,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   >
                     {t(language, 'register')}
                   </button>
+
+                  <div className="pt-1 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={openAdminModal}
+                      className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-slate-900 transition py-1 px-2 rounded-lg cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-amber-600" />
+                      <span>Admin Panel Access</span>
+                    </button>
+                  </div>
                 </div>
               </form>
             ) : (
@@ -586,6 +690,139 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Direct Admin Panel Access Modal */}
+      {adminModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin Panel Access"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white shadow-2xl overflow-hidden border border-slate-200">
+            {/* Dark Obsidian + Gold Modal Header */}
+            <div className="bg-gradient-to-r from-[#181A20] via-[#222632] to-[#181A20] px-5 py-4 text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5 text-amber-400" />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-black tracking-tight text-amber-300">
+                    Admin Panel Access
+                  </h2>
+                  <p className="text-[11px] text-slate-300 truncate">
+                    Direct administrator verification
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (!adminSubmitting) setAdminModalOpen(false);
+                }}
+                aria-label="Close Admin modal"
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAdminSubmit} className="p-5 space-y-4">
+              {isLockedOut && (
+                <div className="flex items-center gap-2 text-xs font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-3 py-2.5">
+                  <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Locked for{' '}
+                    <span className="font-mono-num font-black text-red-600">
+                      {lockSeconds}s
+                    </span>
+                    .
+                  </span>
+                </div>
+              )}
+
+              {adminError && !isLockedOut && (
+                <div className="flex items-start gap-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{adminError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                  <Phone className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Admin Mobile Number</span>
+                </label>
+                <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-100 overflow-hidden transition">
+                  <span className="px-3 h-11 flex items-center font-mono-num text-sm font-extrabold text-slate-700 border-r border-slate-200 bg-slate-100/70">
+                    +91
+                  </span>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    autoComplete="username"
+                    placeholder="Enter 10-digit Admin mobile"
+                    value={adminMobile}
+                    onChange={(e) => setAdminMobile(sanitizeMobile(e.target.value))}
+                    className="flex-1 h-11 px-3 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                  <Lock className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Admin Password</span>
+                </label>
+                <div className="flex items-center rounded-xl bg-[#F5F6FA] border border-slate-200 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-100 overflow-hidden transition">
+                  <input
+                    type={showAdminPass ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    placeholder="Enter Admin password"
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    className="flex-1 h-11 px-3 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPass((v) => !v)}
+                    aria-label={showAdminPass ? 'Hide password' : 'Show password'}
+                    className="w-10 h-11 flex items-center justify-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showAdminPass ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={adminSubmitting}
+                  onClick={() => setAdminModalOpen(false)}
+                  className="h-11 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-xs font-bold transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={adminSubmitting || isLockedOut}
+                  className="flex-1 h-11 rounded-xl bg-gradient-to-r from-[#181A20] to-[#2C3140] hover:brightness-110 active:scale-[0.98] disabled:opacity-55 disabled:cursor-not-allowed text-amber-300 font-extrabold text-xs shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer"
+                >
+                  <Crown className="w-4 h-4 text-amber-400" />
+                  <span>
+                    {adminSubmitting ? 'Verifying...' : 'Open Admin Panel'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
