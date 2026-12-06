@@ -61,6 +61,7 @@ import {
   getStartOfIstDayMs,
   getYesterdayIstDateKey,
   INITIAL_BALANCE,
+  isBetWin,
   MIN_DEPOSIT_AMOUNT,
   MIN_WITHDRAW_AMOUNT,
   MODE_MAP,
@@ -487,6 +488,69 @@ export function subscribeToUserReferrals(
   );
 }
 
+/**
+ * Scoped real-time listener for Level-2 referrals (users invited by a player's direct referrals).
+ * Chunks queries into batches of 30 (`in` operator limit) so Team Subordinates stay live.
+ */
+export function subscribeToLevel2Referrals(
+  directMobiles: string[],
+  onData: (referrals: UserAccount[]) => void
+) {
+  const unique = Array.from(
+    new Set(
+      directMobiles
+        .map((m) => m.replace(/\D/g, '').slice(0, 10))
+        .filter((m) => m.length === 10)
+    )
+  ).slice(0, 90);
+
+  if (unique.length === 0) {
+    onData([]);
+    return () => {};
+  }
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += 30) {
+    chunks.push(unique.slice(i, i + 30));
+  }
+
+  const chunkResults = new Map<number, UserAccount[]>();
+  const emitMerged = () => {
+    const merged = new Map<string, UserAccount>();
+    for (const list of chunkResults.values()) {
+      for (const u of list) {
+        merged.set(u.mobile, u);
+      }
+    }
+    onData(Array.from(merged.values()).sort((a, b) => b.createdAt - a.createdAt));
+  };
+
+  const unsubs = chunks.map((chunk, idx) => {
+    const q = query(
+      collection(db, 'users'),
+      where('referredBy', 'in', chunk),
+      limit(100)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) =>
+          normalizeUserDoc(d.id, d.data() as Record<string, unknown>)
+        );
+        chunkResults.set(idx, list);
+        emitMerged();
+      },
+      () => {
+        // Silently ignore if restricted by Firestore rules
+      }
+    );
+  });
+
+  return () => {
+    for (const unsub of unsubs) unsub();
+  };
+}
+
 export function subscribeToGameState(
   onData: (
     historyByMode: Partial<Record<GameModeId, RoundResult[]>>,
@@ -696,6 +760,69 @@ export function subscribeToUserBets(
       onError?.(err);
     }
   );
+}
+
+/**
+ * Scoped real-time listener for bets placed by a player's direct/team subordinates
+ * so Promotion tab bet volumes and per-subordinate wagered totals reflect live Firestore data.
+ */
+export function subscribeToSubordinateBets(
+  subordinateMobiles: string[],
+  onData: (bets: UserBet[]) => void
+) {
+  const unique = Array.from(
+    new Set(
+      subordinateMobiles
+        .map((m) => m.replace(/\D/g, '').slice(0, 10))
+        .filter((m) => m.length === 10)
+    )
+  ).slice(0, 90);
+
+  if (unique.length === 0) {
+    onData([]);
+    return () => {};
+  }
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += 30) {
+    chunks.push(unique.slice(i, i + 30));
+  }
+
+  const chunkResults = new Map<number, UserBet[]>();
+  const emitMerged = () => {
+    const merged = new Map<string, UserBet>();
+    for (const list of chunkResults.values()) {
+      for (const bet of list) {
+        if (bet && bet.id) merged.set(bet.id, bet);
+      }
+    }
+    onData(
+      Array.from(merged.values()).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+    );
+  };
+
+  const unsubs = chunks.map((chunk, idx) => {
+    const q = query(
+      collection(db, 'bets'),
+      where('userId', 'in', chunk),
+      limit(300)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as UserBet);
+        chunkResults.set(idx, list);
+        emitMerged();
+      },
+      () => {
+        // Silently ignore if restricted by Firestore rules
+      }
+    );
+  });
+
+  return () => {
+    for (const unsub of unsubs) unsub();
+  };
 }
 
 function splitTransactionDocs(
@@ -2793,13 +2920,15 @@ export async function setPeriodPresetInFirestore(params: {
   try {
     const modeRef = doc(db, 'gameState', mode);
     let data: Partial<GameStateDoc> = {};
+    let modeDocExists = false;
     try {
       const snap = await withTimeout(getDoc(modeRef), 6000);
       if (snap.exists()) {
+        modeDocExists = true;
         data = snap.data() as Partial<GameStateDoc>;
       }
     } catch {
-      // Proceed with merge write even if read timed out
+      // Proceed with write even if read timed out
     }
 
     const nextPresets = sanitizePeriodPresets(data.periodPresets, currentInfo.period);
@@ -2819,69 +2948,106 @@ export async function setPeriodPresetInFirestore(params: {
       ? data.forcedNextNumber
       : null;
 
-    await withTimeout(
-      setDoc(
-        modeRef,
-        {
+    if (modeDocExists) {
+      // Use updateDoc so `periodPresets` replaces the entire map and genuinely removes cleared keys
+      await withTimeout(
+        updateDoc(modeRef, {
+          mode,
+          periodId: data.periodId || currentInfo.period,
+          forcedNextNumber: nextForced,
+          periodPresets: nextPresets,
+          updatedAt: now,
+        }),
+        9000
+      );
+    } else {
+      await withTimeout(
+        setDoc(modeRef, {
           mode,
           periodId: data.periodId || currentInfo.period,
           forcedNextNumber: nextForced,
           periodPresets: nextPresets,
           ...(Array.isArray(data.history) ? { history: data.history } : {}),
           updatedAt: now,
-        },
-        { merge: true }
-      ),
-      9000
-    );
+        }),
+        9000
+      );
+    }
     gameStateSaved = true;
   } catch (modeErr) {
     lastError = lastError ?? modeErr;
     reportFirestoreError(modeErr, OperationType.UPDATE, `gameState/${mode}`);
   }
 
-  // 3. Fallback mirror into `settings/global` if primary collections are restricted by project rules
-  if (!adminPresetSaved && !gameStateSaved) {
+  // 3. Fallback mirror into `settings/global` (also clean up any stale fallback entry on clear)
+  if ((!adminPresetSaved && !gameStateSaved) || number === null) {
     try {
       const settingsRef = doc(db, 'settings', 'global');
       let existingModePresets: Record<string, number> = {};
+      let settingsDocExists = false;
+      let hadTargetInSettings = false;
       try {
         const sSnap = await withTimeout(getDoc(settingsRef), 5000);
         if (sSnap.exists()) {
+          settingsDocExists = true;
           const rawMap = (
             sSnap.data() as {
               adminPeriodPresets?: Record<string, Record<string, unknown>>;
             }
           ).adminPeriodPresets?.[mode];
+          if (rawMap && Object.prototype.hasOwnProperty.call(rawMap, periodId)) {
+            hadTargetInSettings = true;
+          }
           existingModePresets = sanitizePeriodPresets(rawMap, currentInfo.period);
         }
       } catch {
-        // Proceed with direct merge
+        // Proceed with write if needed
       }
 
       if (number === null) {
         delete existingModePresets[periodId];
+        if (settingsDocExists && (hadTargetInSettings || (!adminPresetSaved && !gameStateSaved))) {
+          await withTimeout(
+            updateDoc(settingsRef, {
+              [`adminPeriodPresets.${mode}`]: existingModePresets,
+              updatedAt: now,
+            }),
+            9000
+          );
+          settingsFallbackSaved = true;
+        }
       } else {
         existingModePresets[periodId] = number;
+        if (settingsDocExists) {
+          await withTimeout(
+            updateDoc(settingsRef, {
+              [`adminPeriodPresets.${mode}`]: existingModePresets,
+              updatedAt: now,
+            }),
+            9000
+          );
+        } else {
+          await withTimeout(
+            setDoc(
+              settingsRef,
+              {
+                adminPeriodPresets: {
+                  [mode]: existingModePresets,
+                },
+                updatedAt: now,
+              },
+              { merge: true }
+            ),
+            9000
+          );
+        }
+        settingsFallbackSaved = true;
       }
-
-      await withTimeout(
-        setDoc(
-          settingsRef,
-          {
-            adminPeriodPresets: {
-              [mode]: existingModePresets,
-            },
-            updatedAt: now,
-          },
-          { merge: true }
-        ),
-        9000
-      );
-      settingsFallbackSaved = true;
     } catch (settingsErr) {
-      lastError = lastError ?? settingsErr;
-      reportFirestoreError(settingsErr, OperationType.UPDATE, 'settings/global');
+      if (!adminPresetSaved && !gameStateSaved) {
+        lastError = lastError ?? settingsErr;
+        reportFirestoreError(settingsErr, OperationType.UPDATE, 'settings/global');
+      }
     }
   }
 
@@ -3608,7 +3774,7 @@ export async function claimMissionInFirestore(
       const b = d.data() as Partial<UserBet>;
       if (typeof b.createdAt === 'number' && b.createdAt >= startOfTodayMs) {
         todayBetsCount += 1;
-        if (b.status === 'win') todayWinsCount += 1;
+        if (b.status && isBetWin(b.status)) todayWinsCount += 1;
         if (typeof b.totalAmount === 'number' && Number.isFinite(b.totalAmount)) {
           todayWagerVolume = roundCurrency(todayWagerVolume + Math.max(0, b.totalAmount));
         }

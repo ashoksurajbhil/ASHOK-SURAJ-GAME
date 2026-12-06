@@ -64,11 +64,13 @@ import {
   subscribeToAdminPresets,
   subscribeToBets,
   subscribeToGameState,
+  subscribeToLevel2Referrals,
   subscribeToPendingPaymentRequests,
   subscribeToRoundDoc,
   subscribeToRounds,
   subscribeToSettings,
   subscribeToSingleUser,
+  subscribeToSubordinateBets,
   subscribeToTransactions,
   subscribeToUserBets,
   subscribeToUserReferrals,
@@ -188,6 +190,8 @@ export default function App() {
     '5m': null,
   });
   const [allBets, setAllBets] = useState<UserBet[]>([]);
+  const [level2Referrals, setLevel2Referrals] = useState<UserAccount[]>([]);
+  const [subordinateBets, setSubordinateBets] = useState<UserBet[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequest[]>([]);
   const [pendingPaymentRequests, setPendingPaymentRequests] = useState<PaymentRequest[]>([]);
@@ -252,6 +256,55 @@ export default function App() {
     '3m': {},
     '5m': {},
   });
+
+  // Track each Firestore preset source separately so clearing a lock removes it cleanly from UI state
+  const gameStatePresetsRef = useRef<PeriodPresetsMap>({
+    '30s': {},
+    '1m': {},
+    '3m': {},
+    '5m': {},
+  });
+  const adminPresetsRef = useRef<PeriodPresetsMap>({
+    '30s': {},
+    '1m': {},
+    '3m': {},
+    '5m': {},
+  });
+  const settingsPresetsRef = useRef<PeriodPresetsMap>({
+    '30s': {},
+    '1m': {},
+    '3m': {},
+    '5m': {},
+  });
+
+  const syncMergedPeriodPresets = useCallback(() => {
+    setPeriodPresets({
+      '30s': {
+        ...settingsPresetsRef.current['30s'],
+        ...gameStatePresetsRef.current['30s'],
+        ...adminPresetsRef.current['30s'],
+      },
+      '1m': {
+        ...settingsPresetsRef.current['1m'],
+        ...gameStatePresetsRef.current['1m'],
+        ...adminPresetsRef.current['1m'],
+      },
+      '3m': {
+        ...settingsPresetsRef.current['3m'],
+        ...gameStatePresetsRef.current['3m'],
+        ...adminPresetsRef.current['3m'],
+      },
+      '5m': {
+        ...settingsPresetsRef.current['5m'],
+        ...gameStatePresetsRef.current['5m'],
+        ...adminPresetsRef.current['5m'],
+      },
+    });
+  }, []);
+
+  const handleCloseResultPopup = useCallback(() => {
+    setResultPopup(null);
+  }, []);
 
   const waitingPeriodRef = useRef<Record<GameModeId, string | null>>({
     '30s': null,
@@ -620,12 +673,19 @@ export default function App() {
               '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
             }));
 
-            setPeriodPresets((prev) => ({
-              '30s': presetsUpdate['30s'] !== undefined ? presetsUpdate['30s'] : prev['30s'],
-              '1m': presetsUpdate['1m'] !== undefined ? presetsUpdate['1m'] : prev['1m'],
-              '3m': presetsUpdate['3m'] !== undefined ? presetsUpdate['3m'] : prev['3m'],
-              '5m': presetsUpdate['5m'] !== undefined ? presetsUpdate['5m'] : prev['5m'],
-            }));
+            if (presetsUpdate['30s'] !== undefined) {
+              gameStatePresetsRef.current['30s'] = presetsUpdate['30s'];
+            }
+            if (presetsUpdate['1m'] !== undefined) {
+              gameStatePresetsRef.current['1m'] = presetsUpdate['1m'];
+            }
+            if (presetsUpdate['3m'] !== undefined) {
+              gameStatePresetsRef.current['3m'] = presetsUpdate['3m'];
+            }
+            if (presetsUpdate['5m'] !== undefined) {
+              gameStatePresetsRef.current['5m'] = presetsUpdate['5m'];
+            }
+            syncMergedPeriodPresets();
           },
           handleSnapshotError
         )
@@ -634,19 +694,20 @@ export default function App() {
       unsubs.push(
         subscribeToAdminPresets((adminPresetsByMode) => {
           markLiveReadSucceeded();
-          setPeriodPresets((prev) => ({
-            '30s': { ...prev['30s'], ...(adminPresetsByMode['30s'] ?? {}) },
-            '1m': { ...prev['1m'], ...(adminPresetsByMode['1m'] ?? {}) },
-            '3m': { ...prev['3m'], ...(adminPresetsByMode['3m'] ?? {}) },
-            '5m': { ...prev['5m'], ...(adminPresetsByMode['5m'] ?? {}) },
-          }));
+          adminPresetsRef.current = {
+            '30s': adminPresetsByMode['30s'] ?? {},
+            '1m': adminPresetsByMode['1m'] ?? {},
+            '3m': adminPresetsByMode['3m'] ?? {},
+            '5m': adminPresetsByMode['5m'] ?? {},
+          };
+          syncMergedPeriodPresets();
         })
       );
 
       unsubs.push(
         subscribeToRounds((roundsByMode) => {
           markLiveReadSucceeded();
-          const now = Date.now();
+          const now = getServerNowMs();
           for (const cfg of GAME_MODES) {
             const m = cfg.id;
             const rows = roundsByMode[m];
@@ -746,14 +807,13 @@ export default function App() {
           (cfg, settingsPresets) => {
             markLiveReadSucceeded();
             setSiteConfig(cfg);
-            if (settingsPresets && Object.keys(settingsPresets).length > 0) {
-              setPeriodPresets((prev) => ({
-                '30s': { ...prev['30s'], ...(settingsPresets['30s'] ?? {}) },
-                '1m': { ...prev['1m'], ...(settingsPresets['1m'] ?? {}) },
-                '3m': { ...prev['3m'], ...(settingsPresets['3m'] ?? {}) },
-                '5m': { ...prev['5m'], ...(settingsPresets['5m'] ?? {}) },
-              }));
-            }
+            settingsPresetsRef.current = {
+              '30s': settingsPresets?.['30s'] ?? {},
+              '1m': settingsPresets?.['1m'] ?? {},
+              '3m': settingsPresets?.['3m'] ?? {},
+              '5m': settingsPresets?.['5m'] ?? {},
+            };
+            syncMergedPeriodPresets();
           },
           undefined,
           true
@@ -817,6 +877,7 @@ export default function App() {
     authReady,
     session.currentUserMobile,
     reauthenticateActiveSession,
+    syncMergedPeriodPresets,
   ]);
 
   // Direct real-time listener on `rounds/{waitingPeriod}` for the active mode so
@@ -828,6 +889,72 @@ export default function App() {
       confirmOfficialRound(activeMode, confirmed);
     });
   }, [activeMode, activeWaitingPeriod, confirmOfficialRound]);
+
+  // Live Promotion subordinate network & bet volume subscriptions for regular players
+  const directReferralMobilesKey = useMemo(() => {
+    if (shouldLoadAdminFeeds || !session.currentUserMobile) return '';
+    return users
+      .filter((u) => u.mobile !== session.currentUserMobile)
+      .map((u) => u.mobile)
+      .sort()
+      .join(',');
+  }, [shouldLoadAdminFeeds, session.currentUserMobile, users]);
+
+  useEffect(() => {
+    if (!authReady || shouldLoadAdminFeeds || !directReferralMobilesKey) {
+      setLevel2Referrals([]);
+      return;
+    }
+    const directMobiles = directReferralMobilesKey.split(',').filter(Boolean);
+    return subscribeToLevel2Referrals(directMobiles, (l2Users) => {
+      setLevel2Referrals(l2Users);
+    });
+  }, [authReady, shouldLoadAdminFeeds, directReferralMobilesKey]);
+
+  const allSubordinateMobilesKey = useMemo(() => {
+    if (shouldLoadAdminFeeds || !session.currentUserMobile) return '';
+    const mobiles = new Set<string>();
+    if (directReferralMobilesKey) {
+      for (const m of directReferralMobilesKey.split(',')) {
+        if (m) mobiles.add(m);
+      }
+    }
+    for (const u of level2Referrals) {
+      if (u.mobile && u.mobile !== session.currentUserMobile) {
+        mobiles.add(u.mobile);
+      }
+    }
+    return Array.from(mobiles).sort().join(',');
+  }, [shouldLoadAdminFeeds, session.currentUserMobile, directReferralMobilesKey, level2Referrals]);
+
+  useEffect(() => {
+    if (!authReady || shouldLoadAdminFeeds || !allSubordinateMobilesKey) {
+      setSubordinateBets([]);
+      return;
+    }
+    const mobiles = allSubordinateMobilesKey.split(',').filter(Boolean);
+    return subscribeToSubordinateBets(mobiles, (bets) => {
+      setSubordinateBets(bets);
+    });
+  }, [authReady, shouldLoadAdminFeeds, allSubordinateMobilesKey]);
+
+  const promotionUsers = useMemo(() => {
+    if (shouldLoadAdminFeeds || level2Referrals.length === 0) return users;
+    const merged = new Map<string, UserAccount>();
+    for (const u of users) merged.set(u.mobile, u);
+    for (const u of level2Referrals) {
+      if (!merged.has(u.mobile)) merged.set(u.mobile, u);
+    }
+    return Array.from(merged.values());
+  }, [shouldLoadAdminFeeds, users, level2Referrals]);
+
+  const promotionBets = useMemo(() => {
+    if (shouldLoadAdminFeeds || subordinateBets.length === 0) return allBets;
+    const merged = new Map<string, UserBet>();
+    for (const b of allBets) merged.set(b.id, b);
+    for (const b of subordinateBets) merged.set(b.id, b);
+    return Array.from(merged.values());
+  }, [shouldLoadAdminFeeds, allBets, subordinateBets]);
 
   // Live current user derived from Firestore `users` snapshot
   const currentUser = useMemo(
@@ -1657,16 +1784,29 @@ export default function App() {
         return { ok: false, error: errMsg };
       }
 
-      // Immediately reflect locked result in UI state and clear any warning banner
-      setPeriodPresets((prev) => {
-        const nextMode = { ...(prev[mode] ?? {}) };
-        if (number === null) {
-          delete nextMode[periodId];
-        } else {
-          nextMode[periodId] = number;
-        }
-        return { ...prev, [mode]: nextMode };
-      });
+      // Immediately reflect locked/cleared result across all preset source refs & UI state
+      if (number === null) {
+        const nextAdmin = { ...(adminPresetsRef.current[mode] ?? {}) };
+        delete nextAdmin[periodId];
+        adminPresetsRef.current = { ...adminPresetsRef.current, [mode]: nextAdmin };
+
+        const nextGame = { ...(gameStatePresetsRef.current[mode] ?? {}) };
+        delete nextGame[periodId];
+        gameStatePresetsRef.current = { ...gameStatePresetsRef.current, [mode]: nextGame };
+
+        const nextSettings = { ...(settingsPresetsRef.current[mode] ?? {}) };
+        delete nextSettings[periodId];
+        settingsPresetsRef.current = { ...settingsPresetsRef.current, [mode]: nextSettings };
+      } else {
+        adminPresetsRef.current = {
+          ...adminPresetsRef.current,
+          [mode]: {
+            ...(adminPresetsRef.current[mode] ?? {}),
+            [periodId]: number,
+          },
+        };
+      }
+      syncMergedPeriodPresets();
       if (isCurrentPeriod) {
         setForcedResults((prev) => ({ ...prev, [mode]: number }));
       }
@@ -2226,8 +2366,8 @@ export default function App() {
         {navTab === 'promotion' && (
           <PromotionView
             currentUser={currentUser}
-            allUsers={users}
-            allBets={allBets}
+            allUsers={promotionUsers}
+            allBets={promotionBets}
             onClaimCommission={handleClaimCommission}
             onCopy={handleCopy}
           />
@@ -2309,7 +2449,7 @@ export default function App() {
               autoCloseResult: !session.preferences.autoCloseResult,
             })
           }
-          onClose={() => setResultPopup(null)}
+          onClose={handleCloseResultPopup}
           language={session.preferences.language}
         />
 

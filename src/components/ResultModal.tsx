@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Trophy, X, Check, Frown } from 'lucide-react';
 import { Language, ResultPopupData } from '../types/game';
@@ -22,25 +22,28 @@ export const ResultModal: React.FC<ResultModalProps> = ({
   language,
 }) => {
   const [countdown, setCountdown] = useState(3);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!data) return;
-    setCountdown(3);
+    let remaining = 3;
+    setCountdown(remaining);
     if (!autoCloseEnabled) return;
 
     const interval = window.setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          onClose();
-          return 0;
-        }
-        return prev - 1;
-      });
+      remaining -= 1;
+      if (remaining <= 0) {
+        window.clearInterval(interval);
+        setCountdown(0);
+        onCloseRef.current();
+      } else {
+        setCountdown(remaining);
+      }
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [data, autoCloseEnabled, onClose]);
+  }, [data, autoCloseEnabled]);
 
   return (
     <AnimatePresence>
