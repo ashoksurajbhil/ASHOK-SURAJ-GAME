@@ -9,10 +9,10 @@ import {
 } from '../types/game';
 
 export const GAME_MODES: GameModeConfig[] = [
-  { id: '30s', label: 'WinGo 30s', shortLabel: '30Sec', durationSec: 30, modeCode: '10005' },
-  { id: '1m', label: 'WinGo 1Min', shortLabel: '1Min', durationSec: 60, modeCode: '10001' },
-  { id: '3m', label: 'WinGo 3Min', shortLabel: '3Min', durationSec: 180, modeCode: '10002' },
-  { id: '5m', label: 'WinGo 5Min', shortLabel: '5Min', durationSec: 300, modeCode: '10003' },
+  { id: '30s', label: 'WinGo 30s', shortLabel: '30Sec', durationSec: 30, modeCode: '01' },
+  { id: '1m', label: 'WinGo 1Min', shortLabel: '1Min', durationSec: 60, modeCode: '02' },
+  { id: '3m', label: 'WinGo 3Min', shortLabel: '3Min', durationSec: 180, modeCode: '03' },
+  { id: '5m', label: 'WinGo 5Min', shortLabel: '5Min', durationSec: 300, modeCode: '04' },
 ];
 
 export const MODE_MAP: Record<GameModeId, GameModeConfig> = {
@@ -24,6 +24,7 @@ export const MODE_MAP: Record<GameModeId, GameModeConfig> = {
 
 export const PLATFORM_FEE_RATE = 0.02; // Standard 2% WinGo platform fee
 export const INITIAL_BALANCE = 10000;
+export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // UTC+05:30 (IST)
 
 export function getColorsForNumber(num: number): BetColor[] {
   if (num === 0) return ['red', 'violet'];
@@ -37,27 +38,56 @@ export function getSizeForNumber(num: number): BetSize {
 }
 
 /**
- * Generates an authentic WinGo period ID synced to the current UTC/local day and round index.
- * Format: YYYYMMDD + modeCode(5) + 4-digit round index, e.g., 20261205100010421
+ * Deterministic seeded hash of a Period ID -> digit 0..9.
+ * Guarantees every user sees the exact same fallback result for any past period
+ * that has not yet been written to Firestore.
+ */
+export function getDeterministicNumberForPeriod(period: string): number {
+  let h = 0x811c9dc5;
+  const input = `ASG-WINGO-V2:${period}`;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return (h >>> 0) % 10;
+}
+
+/**
+ * Generates an authentic, timezone-independent WinGo Period ID synced strictly to IST (UTC+05:30).
+ * Format: YYYYMMDD + ModeCode (01=30Sec, 02=1Min, 03=3Min, 04=5Min) + 4-digit daily round index
+ * Example: 20261206020418
  */
 export function getPeriodInfoForTime(modeId: GameModeId, nowMs: number) {
   const cfg = MODE_MAP[modeId];
-  const date = new Date(nowMs);
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
+  const durationMs = cfg.durationSec * 1000;
+  const istMs = nowMs + IST_OFFSET_MS;
+  const istDate = new Date(istMs);
 
-  const startOfDay = new Date(year, date.getMonth(), date.getDate()).getTime();
-  const elapsedSec = Math.max(0, Math.floor((nowMs - startOfDay) / 1000));
+  const year = istDate.getUTCFullYear();
+  const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(istDate.getUTCDate()).padStart(2, '0');
+
+  const startOfIstDayMs = Date.UTC(year, istDate.getUTCMonth(), istDate.getUTCDate());
+  const elapsedSec = Math.max(0, Math.floor((istMs - startOfIstDayMs) / 1000));
   const roundIndex = Math.floor(elapsedSec / cfg.durationSec) + 1;
   const secondsIntoRound = elapsedSec % cfg.durationSec;
   const timeLeft = cfg.durationSec - secondsIntoRound;
+
+  const periodStartMs = startOfIstDayMs + (roundIndex - 1) * durationMs - IST_OFFSET_MS;
+  const periodEndMs = periodStartMs + durationMs;
 
   const period = `${year}${month}${day}${cfg.modeCode}${String(roundIndex).padStart(4, '0')}`;
   return {
     period,
     roundIndex,
     timeLeft,
+    periodStartMs,
+    periodEndMs,
   };
 }
 
@@ -70,7 +100,7 @@ export function generateRoundResult(
   const number =
     typeof forcedNumber === 'number' && forcedNumber >= 0 && forcedNumber <= 9
       ? forcedNumber
-      : Math.floor(Math.random() * 10);
+      : getDeterministicNumberForPeriod(period);
   return {
     period,
     mode: modeId,
@@ -79,6 +109,60 @@ export function generateRoundResult(
     size: getSizeForNumber(number),
     timestamp,
   };
+}
+
+/**
+ * Builds a strict, unbroken descending sequence of completed periods for a mode
+ * with ZERO skipped or duplicate periods. Uses canonical Firestore results when
+ * present and deterministic seeded-hash fallbacks for any unwritten past periods.
+ */
+export function buildContinuousHistory(
+  modeId: GameModeId,
+  nowMs: number,
+  storedHistory: RoundResult[] = [],
+  count = 60
+): RoundResult[] {
+  const cfg = MODE_MAP[modeId];
+  const durationMs = cfg.durationSec * 1000;
+  const byPeriod = new Map<string, RoundResult>();
+
+  for (const row of storedHistory) {
+    if (
+      row &&
+      typeof row.period === 'string' &&
+      typeof row.number === 'number' &&
+      row.number >= 0 &&
+      row.number <= 9 &&
+      !byPeriod.has(row.period)
+    ) {
+      byPeriod.set(row.period, {
+        period: row.period,
+        mode: modeId,
+        number: row.number,
+        colors: getColorsForNumber(row.number),
+        size: getSizeForNumber(row.number),
+        timestamp: typeof row.timestamp === 'number' ? row.timestamp : nowMs,
+      });
+    }
+  }
+
+  const currentInfo = getPeriodInfoForTime(modeId, nowMs);
+  const continuous: RoundResult[] = [];
+
+  for (let i = 1; i <= count; i++) {
+    const pastStartMs = currentInfo.periodStartMs - i * durationMs;
+    const pastInfo = getPeriodInfoForTime(modeId, pastStartMs);
+    const canonical = byPeriod.get(pastInfo.period);
+    if (canonical) {
+      continuous.push(canonical);
+    } else {
+      continuous.push(
+        generateRoundResult(modeId, pastInfo.period, pastInfo.periodEndMs)
+      );
+    }
+  }
+
+  return continuous;
 }
 
 /**
@@ -150,14 +234,7 @@ export function getEstimatedMultiplier(selection: BetSelection): number {
 export function seedInitialHistory(nowMs: number): Record<GameModeId, RoundResult[]> {
   const result = {} as Record<GameModeId, RoundResult[]>;
   for (const cfg of GAME_MODES) {
-    const list: RoundResult[] = [];
-    // Seed 50 recent historical rounds stepping backwards
-    for (let i = 1; i <= 50; i++) {
-      const pastMs = nowMs - i * cfg.durationSec * 1000;
-      const info = getPeriodInfoForTime(cfg.id, pastMs);
-      list.push(generateRoundResult(cfg.id, info.period, pastMs));
-    }
-    result[cfg.id] = list;
+    result[cfg.id] = buildContinuousHistory(cfg.id, nowMs, [], 60);
   }
   return result;
 }

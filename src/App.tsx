@@ -16,6 +16,7 @@ import {
   WalletTransaction,
 } from './types/game';
 import {
+  buildContinuousHistory,
   formatINR,
   GAME_MODES,
   generateRoundResult,
@@ -47,6 +48,7 @@ import {
   submitPaymentRequestInFirestore,
   subscribeToBets,
   subscribeToGameState,
+  subscribeToRounds,
   subscribeToSettings,
   subscribeToTransactions,
   subscribeToUsers,
@@ -255,17 +257,46 @@ export default function App() {
 
       unsubs.push(
         subscribeToGameState((histUpdate, forcedUpdate) => {
+          const now = Date.now();
           setHistoryByMode((prev) => ({
-            '30s': histUpdate['30s'] ?? prev['30s'],
-            '1m': histUpdate['1m'] ?? prev['1m'],
-            '3m': histUpdate['3m'] ?? prev['3m'],
-            '5m': histUpdate['5m'] ?? prev['5m'],
+            '30s': histUpdate['30s']
+              ? buildContinuousHistory('30s', now, [...histUpdate['30s'], ...prev['30s']], 60)
+              : prev['30s'],
+            '1m': histUpdate['1m']
+              ? buildContinuousHistory('1m', now, [...histUpdate['1m'], ...prev['1m']], 60)
+              : prev['1m'],
+            '3m': histUpdate['3m']
+              ? buildContinuousHistory('3m', now, [...histUpdate['3m'], ...prev['3m']], 60)
+              : prev['3m'],
+            '5m': histUpdate['5m']
+              ? buildContinuousHistory('5m', now, [...histUpdate['5m'], ...prev['5m']], 60)
+              : prev['5m'],
           }));
           setForcedResults((prev) => ({
             '30s': forcedUpdate['30s'] !== undefined ? forcedUpdate['30s'] : prev['30s'],
             '1m': forcedUpdate['1m'] !== undefined ? forcedUpdate['1m'] : prev['1m'],
             '3m': forcedUpdate['3m'] !== undefined ? forcedUpdate['3m'] : prev['3m'],
             '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
+          }));
+        })
+      );
+
+      unsubs.push(
+        subscribeToRounds((roundsByMode) => {
+          const now = Date.now();
+          setHistoryByMode((prev) => ({
+            '30s': roundsByMode['30s']
+              ? buildContinuousHistory('30s', now, [...roundsByMode['30s'], ...prev['30s']], 60)
+              : prev['30s'],
+            '1m': roundsByMode['1m']
+              ? buildContinuousHistory('1m', now, [...roundsByMode['1m'], ...prev['1m']], 60)
+              : prev['1m'],
+            '3m': roundsByMode['3m']
+              ? buildContinuousHistory('3m', now, [...roundsByMode['3m'], ...prev['3m']], 60)
+              : prev['3m'],
+            '5m': roundsByMode['5m']
+              ? buildContinuousHistory('5m', now, [...roundsByMode['5m'], ...prev['5m']], 60)
+              : prev['5m'],
           }));
         })
       );
@@ -435,7 +466,12 @@ export default function App() {
             const localResult = generateRoundResult(cfg.id, prevPeriod, currentNow, null);
             setHistoryByMode((prev) => ({
               ...prev,
-              [cfg.id]: [localResult, ...(prev[cfg.id] ?? [])].slice(0, 60),
+              [cfg.id]: buildContinuousHistory(
+                cfg.id,
+                currentNow,
+                [localResult, ...(prev[cfg.id] ?? [])],
+                60
+              ),
             }));
             continue;
           }
@@ -942,7 +978,16 @@ export default function App() {
     [currentUserBets, activeMode, activePeriodInfo.period]
   );
 
-  const activeModeHistory = historyByMode[activeMode] ?? [];
+  const activeModeHistory = useMemo(
+    () =>
+      buildContinuousHistory(
+        activeMode,
+        activePeriodInfo.periodStartMs,
+        historyByMode[activeMode] ?? [],
+        60
+      ),
+    [activeMode, activePeriodInfo.periodStartMs, historyByMode]
+  );
 
   const combinedMarquee = useMemo(() => {
     const ann = siteConfig.announcement.trim();

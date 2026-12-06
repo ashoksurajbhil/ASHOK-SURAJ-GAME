@@ -28,10 +28,13 @@ import {
   WalletTransaction,
 } from '../types/game';
 import {
+  buildContinuousHistory,
   evaluateBet,
   GAME_MODES,
   generateRoundResult,
+  getColorsForNumber,
   getPeriodInfoForTime,
+  getSizeForNumber,
   INITIAL_BALANCE,
   MODE_MAP,
   PLATFORM_FEE_RATE,
@@ -303,6 +306,44 @@ export function subscribeToGameState(
       unsub();
     }
   };
+}
+
+/**
+ * Optional live subscription to per-period canonical round documents (`rounds/{periodId}`).
+ * Silently no-ops if Firestore rules have not enabled the `rounds` collection yet so
+ * backward compatibility with existing security rules is preserved 100%.
+ */
+export function subscribeToRounds(
+  onData: (roundsByMode: Partial<Record<GameModeId, RoundResult[]>>) => void
+) {
+  const q = query(collection(db, 'rounds'), orderBy('timestamp', 'desc'), limit(120));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const grouped: Partial<Record<GameModeId, RoundResult[]>> = {};
+      for (const d of snap.docs) {
+        const raw = d.data() as Partial<RoundResult>;
+        const mode = raw.mode;
+        if (!mode || !MODE_MAP[mode]) continue;
+        if (typeof raw.number !== 'number' || raw.number < 0 || raw.number > 9) continue;
+        const period = typeof raw.period === 'string' && raw.period ? raw.period : d.id;
+        const normalized: RoundResult = {
+          period,
+          mode,
+          number: raw.number,
+          colors: getColorsForNumber(raw.number),
+          size: getSizeForNumber(raw.number),
+          timestamp: typeof raw.timestamp === 'number' ? raw.timestamp : Date.now(),
+        };
+        if (!grouped[mode]) grouped[mode] = [];
+        grouped[mode]!.push(normalized);
+      }
+      onData(grouped);
+    },
+    () => {
+      // Silently ignore if `rounds` collection is not yet permitted by Firestore rules
+    }
+  );
 }
 
 export function subscribeToBets(
@@ -752,11 +793,47 @@ export async function placeBetInFirestore(params: {
 }
 
 /**
+ * Persists a completed round using its exact Period ID as the Firestore document ID
+ * (`rounds/{periodId}`) ONLY if the document does not already exist, preventing
+ * race conditions or duplicate entries across multiple concurrent users.
+ */
+async function persistCompletedRoundIfAbsent(
+  candidate: RoundResult
+): Promise<RoundResult> {
+  try {
+    const roundRef = doc(db, 'rounds', candidate.period);
+    const snap = await getDoc(roundRef);
+    if (snap.exists()) {
+      const data = snap.data() as Partial<RoundResult>;
+      if (typeof data.number === 'number' && data.number >= 0 && data.number <= 9) {
+        return {
+          period: candidate.period,
+          mode: candidate.mode,
+          number: data.number,
+          colors: getColorsForNumber(data.number),
+          size: getSizeForNumber(data.number),
+          timestamp:
+            typeof data.timestamp === 'number' ? data.timestamp : candidate.timestamp,
+        };
+      }
+    }
+    await setDoc(roundRef, candidate, { merge: true });
+    return candidate;
+  } catch {
+    // Graceful fallback if `rounds` collection is not yet enabled in Firestore Security Rules
+    return candidate;
+  }
+}
+
+/**
  * Multi-device atomic round rollover:
- * 1. Transactionally resolves `gameState/{mode}` so ALL phones get the EXACT same winning number
- *    (honoring Admin's `forcedNextNumber` and clearing it to null for the next round).
- * 2. Transactionally settles each pending bet for that `mode` and `period <= finishedPeriod`
- *    so no bet is ever double-settled or double-credited across multiple open phones!
+ * 1. Checks `rounds/{finishedPeriod}` (doc ID = Period ID) and transactionally resolves
+ *    `gameState/{mode}` so ALL phones get the EXACT same winning number (honoring Admin's
+ *    `forcedNextNumber` and clearing it to null for the next round) with continuous,
+ *    deduplicated history and zero skipped periods.
+ * 2. Writes `rounds/{finishedPeriod}` with `setDoc(..., { merge: true })` ONLY if absent.
+ * 3. Transactionally settles each pending bet for that `mode` and `period <= finishedPeriod`
+ *    against its exact Period ID result so no bet is ever double-settled or double-credited.
  */
 export async function rollRoundAndSettleInFirestore(params: {
   mode: GameModeId;
@@ -776,21 +853,63 @@ export async function rollRoundAndSettleInFirestore(params: {
   const { mode, finishedPeriod, nextPeriod, nowMs, currentUserMobile } = params;
   const modeRef = doc(db, 'gameState', mode);
 
-  // Step 1: Atomically lock/fetch the canonical RoundResult in Firestore
-  let roundResult: RoundResult;
+  // Step 1a: Check if another online user already wrote the canonical `rounds/{finishedPeriod}` doc
+  let preExistingRound: RoundResult | null = null;
   try {
-    roundResult = await runTransaction(db, async (tx) => {
+    const roundSnap = await getDoc(doc(db, 'rounds', finishedPeriod));
+    if (roundSnap.exists()) {
+      const d = roundSnap.data() as Partial<RoundResult>;
+      if (typeof d.number === 'number' && d.number >= 0 && d.number <= 9) {
+        preExistingRound = {
+          period: finishedPeriod,
+          mode,
+          number: d.number,
+          colors: getColorsForNumber(d.number),
+          size: getSizeForNumber(d.number),
+          timestamp: typeof d.timestamp === 'number' ? d.timestamp : nowMs,
+        };
+      }
+    }
+  } catch {
+    // Ignore if `rounds` collection is not enabled in Firestore rules yet
+  }
+
+  // Step 1b: Atomically lock/fetch the canonical RoundResult in `gameState/{mode}`
+  let roundResult: RoundResult;
+  let canonicalHistorySnapshot: RoundResult[] = [];
+  try {
+    const txOutcome = await runTransaction(db, async (tx) => {
       const snap = await tx.get(modeRef);
       const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
       const existingHistory = Array.isArray(data.history) ? data.history : [];
 
-      const existing = existingHistory.find((r) => r.period === finishedPeriod);
+      const existing =
+        preExistingRound ?? existingHistory.find((r) => r.period === finishedPeriod);
       if (existing) {
-        // Another phone already rolled this exact period — reuse canonical result!
-        if (data.periodId !== nextPeriod) {
-          tx.update(modeRef, { periodId: nextPeriod, updatedAt: nowMs });
+        const normalizedExisting: RoundResult = {
+          period: existing.period,
+          mode,
+          number: existing.number,
+          colors: getColorsForNumber(existing.number),
+          size: getSizeForNumber(existing.number),
+          timestamp: typeof existing.timestamp === 'number' ? existing.timestamp : nowMs,
+        };
+        const continuousHistory = buildContinuousHistory(
+          mode,
+          nowMs,
+          [normalizedExisting, ...existingHistory],
+          60
+        );
+        if (data.periodId !== nextPeriod || !existingHistory.some((r) => r.period === finishedPeriod)) {
+          tx.set(modeRef, {
+            mode,
+            periodId: nextPeriod,
+            forcedNextNumber: data.forcedNextNumber ?? null,
+            history: continuousHistory,
+            updatedAt: nowMs,
+          });
         }
-        return existing;
+        return { resolved: normalizedExisting, history: continuousHistory };
       }
 
       const forcedNum =
@@ -801,28 +920,43 @@ export async function rollRoundAndSettleInFirestore(params: {
           : null;
 
       const generated = generateRoundResult(mode, finishedPeriod, nowMs, forcedNum);
-      const updatedHistory = [generated, ...existingHistory].slice(0, 60);
+      const continuousHistory = buildContinuousHistory(
+        mode,
+        nowMs,
+        [generated, ...existingHistory],
+        60
+      );
 
       tx.set(modeRef, {
         mode,
         periodId: nextPeriod,
         forcedNextNumber: null,
-        history: updatedHistory,
+        history: continuousHistory,
         updatedAt: nowMs,
       });
 
-      return generated;
+      return { resolved: generated, history: continuousHistory };
     });
+
+    roundResult = txOutcome.resolved;
+    canonicalHistorySnapshot = txOutcome.history;
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, `gameState/${mode}`);
     throw error;
   }
+
+  // Step 1c: Persist write-once document keyed by Period ID (`rounds/{finishedPeriod}`)
+  roundResult = await persistCompletedRoundIfAbsent(roundResult);
 
   // Step 2: Query pending bets for this mode and settle each atomically
   let myTotalBet = 0;
   let myTotalPayout = 0;
   let myCount = 0;
   const winnerAnnouncements: string[] = [];
+  const historyLookup = new Map<string, RoundResult>(
+    canonicalHistorySnapshot.map((r) => [r.period, r])
+  );
+  historyLookup.set(roundResult.period, roundResult);
 
   try {
     const pendingQ = query(
@@ -849,7 +983,10 @@ export async function rollRoundAndSettleInFirestore(params: {
             return { settled: liveBet, freshlySettled: false, nickname: '' };
           }
 
-          const settled = evaluateBet(liveBet, roundResult);
+          const betRoundResult =
+            historyLookup.get(liveBet.period) ??
+            generateRoundResult(mode, liveBet.period, nowMs);
+          const settled = evaluateBet(liveBet, betRoundResult);
           tx.update(betRef, {
             status: settled.status,
             payout: settled.payout,
