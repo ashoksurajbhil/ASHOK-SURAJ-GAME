@@ -677,9 +677,17 @@ export default function App() {
 
       unsubs.push(
         subscribeToSettings(
-          (cfg) => {
+          (cfg, settingsPresets) => {
             markLiveReadSucceeded();
             setSiteConfig(cfg);
+            if (settingsPresets && Object.keys(settingsPresets).length > 0) {
+              setPeriodPresets((prev) => ({
+                '30s': { ...prev['30s'], ...(settingsPresets['30s'] ?? {}) },
+                '1m': { ...prev['1m'], ...(settingsPresets['1m'] ?? {}) },
+                '3m': { ...prev['3m'], ...(settingsPresets['3m'] ?? {}) },
+                '5m': { ...prev['5m'], ...(settingsPresets['5m'] ?? {}) },
+              }));
+            }
           },
           undefined,
           true
@@ -1536,20 +1544,22 @@ export default function App() {
       periodId: string;
       number: number | null;
       isCurrentPeriod: boolean;
-    }): Promise<boolean> => {
+    }): Promise<{ ok: boolean; error?: string }> => {
       const adminMobile = getVerifiedAdminMobile();
-      if (!adminMobile) return false;
-      let ok = await setPeriodPresetInFirestore({
+      if (!adminMobile) {
+        return { ok: false, error: 'Unauthorized: verified admin privileges required.' };
+      }
+      let res = await setPeriodPresetInFirestore({
         mode,
         periodId,
         number,
         isCurrentPeriod,
         adminMobile,
       });
-      if (!ok) {
+      if (!res.ok) {
         const reauthed = await reauthenticateActiveSession();
         if (reauthed) {
-          ok = await setPeriodPresetInFirestore({
+          res = await setPeriodPresetInFirestore({
             mode,
             periodId,
             number,
@@ -1558,12 +1568,14 @@ export default function App() {
           });
         }
       }
-      if (!ok) {
+      if (!res.ok) {
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           setConnectionStatus('offline');
         }
-        showToast('Could not save result lock to Firestore. Please retry.', 'info');
-        return false;
+        const errMsg =
+          res.error || 'Could not save result lock to Firestore. Please retry.';
+        showToast(errMsg, 'info');
+        return { ok: false, error: errMsg };
       }
 
       // Immediately reflect locked result in UI state and clear any warning banner
@@ -1588,7 +1600,7 @@ export default function App() {
           : `Cleared lock for ${MODE_MAP[mode].label} Period ${periodId} (Auto mode)`,
         'success'
       );
-      return true;
+      return { ok: true };
     },
     [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );
@@ -1597,11 +1609,18 @@ export default function App() {
     async (mobile: string, delta: number) => {
       const adminMobile = getVerifiedAdminMobile();
       if (!adminMobile) return;
-      const res = await adjustUserBalanceInFirestore(mobile, delta, adminMobile);
+      let res = await adjustUserBalanceInFirestore(mobile, delta, adminMobile);
+      if (!res) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          res = await adjustUserBalanceInFirestore(mobile, delta, adminMobile);
+        }
+      }
       if (!res) {
         showToast('Could not adjust user balance. Please retry.', 'info');
         return;
       }
+      setConnectionStatus('online');
       soundEngine.playBetConfirm();
       showToast(
         res.actualDelta >= 0
@@ -1609,18 +1628,25 @@ export default function App() {
           : `Deducted ${formatINR(Math.abs(res.actualDelta))} from ${res.nickname}'s wallet`
       );
     },
-    [getVerifiedAdminMobile, showToast]
+    [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );
 
   const handleToggleBlockUser = useCallback(
     async (mobile: string) => {
       const adminMobile = getVerifiedAdminMobile();
       if (!adminMobile || mobile === adminMobile) return;
-      const res = await toggleUserBlockedInFirestore(mobile, adminMobile);
+      let res = await toggleUserBlockedInFirestore(mobile, adminMobile);
+      if (!res) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          res = await toggleUserBlockedInFirestore(mobile, adminMobile);
+        }
+      }
       if (!res) {
         showToast('Could not update user status. Please retry.', 'info');
         return;
       }
+      setConnectionStatus('online');
       soundEngine.playClick();
       showToast(
         res.nextBlocked
@@ -1629,26 +1655,37 @@ export default function App() {
         'info'
       );
     },
-    [getVerifiedAdminMobile, showToast]
+    [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );
 
   const handleProcessRequest = useCallback(
     async (requestId: string, action: 'approve' | 'reject') => {
       const adminMobile = getVerifiedAdminMobile();
       if (!adminMobile) return;
-      const res = await processPaymentRequestInFirestore(
+      let res = await processPaymentRequestInFirestore(
         requestId,
         action,
         adminMobile
       );
+      if (!res.ok) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          res = await processPaymentRequestInFirestore(
+            requestId,
+            action,
+            adminMobile
+          );
+        }
+      }
       if (res.ok && res.toastText) {
+        setConnectionStatus('online');
         soundEngine.playBetConfirm();
         showToast(res.toastText);
       } else if (!res.ok) {
         showToast(res.error || 'Could not process payment request.', 'info');
       }
     },
-    [getVerifiedAdminMobile, showToast]
+    [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );
 
   const handleSaveSiteConfig = useCallback(
@@ -1657,8 +1694,15 @@ export default function App() {
       if (!adminMobile) {
         return { ok: false, error: 'Unauthorized: admin access required.' };
       }
-      const res = await saveGlobalSettingsInFirestore(config, adminMobile);
+      let res = await saveGlobalSettingsInFirestore(config, adminMobile);
+      if (!res.ok) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          res = await saveGlobalSettingsInFirestore(config, adminMobile);
+        }
+      }
       if (res.ok) {
+        setConnectionStatus('online');
         soundEngine.playBetConfirm();
         showToast('Global UPI/QR & platform settings synced to Firebase!');
       } else {
@@ -1666,7 +1710,7 @@ export default function App() {
       }
       return res;
     },
-    [getVerifiedAdminMobile, showToast]
+    [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );
 
   const handleChangeAdminPassword = useCallback(

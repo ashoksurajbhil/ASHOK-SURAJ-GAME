@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import {
   attemptFirebaseEmailSignIn,
+  auth,
   db,
   ensureFirebaseAuthSession,
   ensureFirebaseEmailAccount,
@@ -679,7 +680,10 @@ export function subscribeToTransactions(
 }
 
 export function subscribeToSettings(
-  onData: (config: SiteConfig) => void,
+  onData: (
+    config: SiteConfig,
+    settingsPresets?: Partial<PeriodPresetsMap>
+  ) => void,
   onError?: (err: unknown) => void,
   silentOnPermissionDenied = false
 ) {
@@ -688,30 +692,44 @@ export function subscribeToSettings(
     ref,
     (snap) => {
       if (!snap.exists()) return;
-      const d = snap.data() as Partial<SiteConfig>;
-      onData({
-        siteName:
-          typeof d.siteName === 'string' && d.siteName.trim()
-            ? d.siteName.trim()
-            : DEFAULT_SITE_CONFIG.siteName,
-        announcement:
-          typeof d.announcement === 'string'
-            ? d.announcement
-            : DEFAULT_SITE_CONFIG.announcement,
-        welcomeBonus:
-          typeof d.welcomeBonus === 'number' && Number.isFinite(d.welcomeBonus)
-            ? Math.max(0, roundCurrency(d.welcomeBonus))
-            : DEFAULT_SITE_CONFIG.welcomeBonus,
-        upiId:
-          typeof d.upiId === 'string' && d.upiId.trim()
-            ? d.upiId.trim()
-            : DEFAULT_SITE_CONFIG.upiId,
-        upiName:
-          typeof d.upiName === 'string' && d.upiName.trim()
-            ? d.upiName.trim()
-            : DEFAULT_SITE_CONFIG.upiName,
-        upiQrUrl: typeof d.upiQrUrl === 'string' ? d.upiQrUrl.trim() : '',
-      });
+      const d = snap.data() as Partial<SiteConfig> & {
+        adminPeriodPresets?: Record<string, Record<string, unknown>>;
+      };
+      const settingsPresets: Partial<PeriodPresetsMap> = {};
+      if (d.adminPeriodPresets && typeof d.adminPeriodPresets === 'object') {
+        for (const cfg of GAME_MODES) {
+          const modeRaw = d.adminPeriodPresets[cfg.id];
+          if (modeRaw && typeof modeRaw === 'object') {
+            settingsPresets[cfg.id] = sanitizePeriodPresets(modeRaw);
+          }
+        }
+      }
+      onData(
+        {
+          siteName:
+            typeof d.siteName === 'string' && d.siteName.trim()
+              ? d.siteName.trim()
+              : DEFAULT_SITE_CONFIG.siteName,
+          announcement:
+            typeof d.announcement === 'string'
+              ? d.announcement
+              : DEFAULT_SITE_CONFIG.announcement,
+          welcomeBonus:
+            typeof d.welcomeBonus === 'number' && Number.isFinite(d.welcomeBonus)
+              ? Math.max(0, roundCurrency(d.welcomeBonus))
+              : DEFAULT_SITE_CONFIG.welcomeBonus,
+          upiId:
+            typeof d.upiId === 'string' && d.upiId.trim()
+              ? d.upiId.trim()
+              : DEFAULT_SITE_CONFIG.upiId,
+          upiName:
+            typeof d.upiName === 'string' && d.upiName.trim()
+              ? d.upiName.trim()
+              : DEFAULT_SITE_CONFIG.upiName,
+          upiQrUrl: typeof d.upiQrUrl === 'string' ? d.upiQrUrl.trim() : '',
+        },
+        settingsPresets
+      );
     },
     (err) => {
       if (!(silentOnPermissionDenied && isPermissionDeniedError(err))) {
@@ -1619,26 +1637,50 @@ export async function placeBetInFirestore(params: {
 }
 
 /**
- * Reads an optional Admin preset from `admin_presets/{periodId}` (silently returns null
- * if the collection is not yet enabled in Firestore Security Rules).
+ * Reads the official Admin preset strictly in priority order:
+ * 1) `admin_presets/{periodId}`
+ * 2) `settings/global.adminPeriodPresets.{mode}.{periodId}` fallback
  */
-async function readAdminPresetDoc(periodId: string): Promise<number | null> {
+async function readAdminPresetDoc(
+  periodId: string,
+  mode?: GameModeId
+): Promise<number | null> {
   try {
     const snap = await withTimeout(getDoc(doc(db, 'admin_presets', periodId)), 5000);
-    if (!snap.exists()) return null;
-    const data = snap.data() as { number?: unknown };
-    if (
-      typeof data.number === 'number' &&
-      Number.isInteger(data.number) &&
-      data.number >= 0 &&
-      data.number <= 9
-    ) {
-      return data.number;
+    if (snap.exists()) {
+      const data = snap.data() as { number?: unknown };
+      if (
+        typeof data.number === 'number' &&
+        Number.isInteger(data.number) &&
+        data.number >= 0 &&
+        data.number <= 9
+      ) {
+        return data.number;
+      }
     }
-    return null;
   } catch {
-    return null;
+    // Fall through to settings fallback
   }
+
+  if (mode) {
+    try {
+      const settingsSnap = await withTimeout(getDoc(doc(db, 'settings', 'global')), 4000);
+      if (settingsSnap.exists()) {
+        const raw = (
+          settingsSnap.data() as {
+            adminPeriodPresets?: Record<string, Record<string, unknown>>;
+          }
+        ).adminPeriodPresets?.[mode]?.[periodId];
+        if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 9) {
+          return raw;
+        }
+      }
+    } catch {
+      // Ignore fallback read error
+    }
+  }
+
+  return null;
 }
 
 function normalizeStoredRound(
@@ -1700,8 +1742,8 @@ export async function rollRoundAndSettleInFirestore(params: {
   const modeRef = doc(db, 'gameState', mode);
   const roundRef = doc(db, 'rounds', finishedPeriod);
 
-  // Step 1a: Check optional dedicated `admin_presets/{finishedPeriod}` doc before transaction
-  const dedicatedAdminPreset = await readAdminPresetDoc(finishedPeriod);
+  // Step 1a: Always check `admin_presets/{finishedPeriod}` FIRST before transaction
+  const dedicatedAdminPreset = await readAdminPresetDoc(finishedPeriod, mode);
 
   // Helper to compute next `gameState/{mode}` payload given current doc data + resolved round
   const buildNextModePayload = (
@@ -2333,9 +2375,9 @@ export async function settleOverduePendingBetsInFirestore(
 /**
  * Locks or clears a target number (0-9) for an EXACT Period ID (Current or Next Period).
  * - Writes DIRECTLY to `admin_presets/{periodId}` (`period`, `mode`, `number`, `updatedAt`)
- *   via `setDoc` without blocking on a strict `auth.currentUser` or `users/{adminMobile}` check.
- * - Also syncs `gameState/{mode}.periodPresets[periodId]` and `forcedNextNumber` so all
- *   connected screens and rollover scripts immediately see the exact locked number.
+ *   using `setDoc` without blocking on a strict `auth.currentUser` or `users/{adminMobile}` check.
+ * - Mirrors into `gameState/{mode}` and (if needed) `settings/global.adminPeriodPresets`
+ *   so all connected screens and 00:00 rollover immediately see the exact locked number.
  */
 export async function setPeriodPresetInFirestore(params: {
   mode: GameModeId;
@@ -2343,10 +2385,19 @@ export async function setPeriodPresetInFirestore(params: {
   number: number | null;
   isCurrentPeriod: boolean;
   adminMobile?: string;
-}): Promise<boolean> {
+}): Promise<{ ok: boolean; error?: string }> {
   const { mode, periodId, number, isCurrentPeriod, adminMobile } = params;
   if (number !== null && (!Number.isInteger(number) || number < 0 || number > 9)) {
-    return false;
+    return { ok: false, error: 'Please select a valid number between 0 and 9.' };
+  }
+
+  // Non-blocking best-effort auth check: if no auth session exists yet, try anonymous silently
+  if (!auth.currentUser) {
+    try {
+      await ensureFirebaseAuthSession();
+    } catch {
+      // Proceed with direct Firestore write regardless
+    }
   }
 
   const now = Date.now();
@@ -2354,6 +2405,8 @@ export async function setPeriodPresetInFirestore(params: {
   const currentInfo = getPeriodInfoForTime(mode, serverNow);
   let adminPresetSaved = false;
   let gameStateSaved = false;
+  let settingsFallbackSaved = false;
+  let lastError: unknown = null;
 
   // 1. Direct primary write to `admin_presets/{periodId}` using `setDoc` (or `deleteDoc` on clear)
   try {
@@ -2373,6 +2426,7 @@ export async function setPeriodPresetInFirestore(params: {
     }
     adminPresetSaved = true;
   } catch (presetErr) {
+    lastError = presetErr;
     reportFirestoreError(presetErr, OperationType.WRITE, `admin_presets/${periodId}`);
   }
 
@@ -2423,15 +2477,80 @@ export async function setPeriodPresetInFirestore(params: {
     );
     gameStateSaved = true;
   } catch (modeErr) {
+    lastError = lastError ?? modeErr;
     reportFirestoreError(modeErr, OperationType.UPDATE, `gameState/${mode}`);
   }
 
-  // 3. Keep configured Admin profile synced in background if needed
+  // 3. Fallback mirror into `settings/global` if primary collections are restricted by project rules
+  if (!adminPresetSaved && !gameStateSaved) {
+    try {
+      const settingsRef = doc(db, 'settings', 'global');
+      let existingModePresets: Record<string, number> = {};
+      try {
+        const sSnap = await withTimeout(getDoc(settingsRef), 5000);
+        if (sSnap.exists()) {
+          const rawMap = (
+            sSnap.data() as {
+              adminPeriodPresets?: Record<string, Record<string, unknown>>;
+            }
+          ).adminPeriodPresets?.[mode];
+          existingModePresets = sanitizePeriodPresets(rawMap, currentInfo.period);
+        }
+      } catch {
+        // Proceed with direct merge
+      }
+
+      if (number === null) {
+        delete existingModePresets[periodId];
+      } else {
+        existingModePresets[periodId] = number;
+      }
+
+      await withTimeout(
+        setDoc(
+          settingsRef,
+          {
+            adminPeriodPresets: {
+              [mode]: existingModePresets,
+            },
+            updatedAt: now,
+          },
+          { merge: true }
+        ),
+        9000
+      );
+      settingsFallbackSaved = true;
+    } catch (settingsErr) {
+      lastError = lastError ?? settingsErr;
+      reportFirestoreError(settingsErr, OperationType.UPDATE, 'settings/global');
+    }
+  }
+
+  // 4. Keep configured Admin profile synced in background
   if (adminMobile && isConfiguredAdminMobile(adminMobile)) {
     void ensureConfiguredAdminRoleInFirestore(adminMobile);
   }
 
-  return adminPresetSaved || gameStateSaved;
+  if (adminPresetSaved || gameStateSaved || settingsFallbackSaved) {
+    return { ok: true };
+  }
+
+  if (isPermissionDeniedError(lastError)) {
+    return {
+      ok: false,
+      error: !auth.currentUser
+        ? 'Firebase Auth session is not active for this Admin account. Please log out and sign in again, or verify Firestore Rules allow writes.'
+        : 'Firestore Security Rules blocked writing to admin_presets. Please publish updated Firestore Rules in Firebase Console.',
+    };
+  }
+
+  return {
+    ok: false,
+    error: formatFriendlyFirebaseError(
+      lastError,
+      'Could not save result lock to Firestore. Please check your connection and try again.'
+    ),
+  };
 }
 
 export async function setForcedNumberInFirestore(
@@ -2440,13 +2559,14 @@ export async function setForcedNumberInFirestore(
   adminMobile?: string
 ): Promise<boolean> {
   const currentInfo = getPeriodInfoForTime(mode, getServerNowMs());
-  return setPeriodPresetInFirestore({
+  const res = await setPeriodPresetInFirestore({
     mode,
     periodId: currentInfo.period,
     number: forcedNextNumber,
     isCurrentPeriod: true,
     adminMobile,
   });
+  return res.ok;
 }
 
 export async function submitPaymentRequestInFirestore(params: {

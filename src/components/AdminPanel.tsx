@@ -63,7 +63,7 @@ interface AdminPanelProps {
     periodId: string;
     number: number | null;
     isCurrentPeriod: boolean;
-  }) => Promise<boolean> | boolean;
+  }) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   onAdjustUserBalance: (userId: string, delta: number) => void;
   onToggleBlockUser: (userId: string) => void;
   onProcessRequest: (
@@ -352,13 +352,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setSavingPreset(true);
     setPresetFeedback(null);
     try {
-      const ok = await onSetPeriodPreset({
+      const res = await onSetPeriodPreset({
         mode: controlMode,
         periodId: targetPeriodId,
         number: draftNumber,
         isCurrentPeriod: targetSlot === 'current',
       });
-      if (ok) {
+      if (res.ok) {
         setPresetFeedback({
           type: 'success',
           text: `Locked #${draftNumber} for Period ${targetPeriodId} (${getColorsForNumber(
@@ -368,7 +368,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       } else {
         setPresetFeedback({
           type: 'error',
-          text: 'Could not save result lock to Firestore. Please check your connection and try again.',
+          text:
+            res.error ||
+            'Could not save result lock to Firestore. Please check your connection and try again.',
         });
       }
     } finally {
@@ -381,13 +383,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setSavingPreset(true);
     setPresetFeedback(null);
     try {
-      const ok = await onSetPeriodPreset({
+      const res = await onSetPeriodPreset({
         mode: controlMode,
         periodId,
         number: null,
         isCurrentPeriod: isCurrent,
       });
-      if (ok) {
+      if (res.ok) {
         if (periodId === targetPeriodId) {
           setDraftNumber(null);
         }
@@ -398,7 +400,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       } else {
         setPresetFeedback({
           type: 'error',
-          text: 'Could not clear lock in Firestore. Please retry.',
+          text: res.error || 'Could not clear lock in Firestore. Please retry.',
         });
       }
     } finally {
