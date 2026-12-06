@@ -29,7 +29,7 @@ import {
   seedInitialHistory,
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
-import { testFirestoreConnection } from './firebase';
+import { signOutFirebaseAuth, testFirestoreConnection } from './firebase';
 import {
   adjustUserBalanceInFirestore,
   bootstrapFirestoreDefaults,
@@ -189,6 +189,7 @@ export default function App() {
 
   const firestoreConnectedRef = useRef<boolean>(false);
   const betTxLockRef = useRef<boolean>(false);
+  const paymentTxLockRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
@@ -787,6 +788,7 @@ export default function App() {
   );
 
   const handleLogout = useCallback(() => {
+    void signOutFirebaseAuth();
     setSession((prev) => ({ ...prev, currentUserMobile: null }));
     setAdminViewOpen(false);
     setBetSelection(null);
@@ -894,30 +896,36 @@ export default function App() {
 
   const handleSubmitPaymentRequest = useCallback(
     async (payload: PaymentSubmitPayload): Promise<boolean> => {
+      if (paymentTxLockRef.current) return false;
       const mobile = currentUserMobileRef.current;
       if (!mobile) return false;
 
-      const res = await submitPaymentRequestInFirestore({
-        mobile,
-        type: payload.type,
-        amount: payload.amount,
-        reference: payload.reference,
-        method: payload.method,
-        bankAccount: payload.bankAccount,
-        upiId: payload.upiId,
-      });
-      if (!res.ok) {
-        showToast(res.error || 'Request failed.', 'info');
-        return false;
-      }
+      paymentTxLockRef.current = true;
+      try {
+        const res = await submitPaymentRequestInFirestore({
+          mobile,
+          type: payload.type,
+          amount: payload.amount,
+          reference: payload.reference,
+          method: payload.method,
+          bankAccount: payload.bankAccount,
+          upiId: payload.upiId,
+        });
+        if (!res.ok) {
+          showToast(res.error || 'Request failed.', 'info');
+          return false;
+        }
 
-      soundEngine.playBetConfirm();
-      showToast(
-        payload.type === 'deposit'
-          ? `Deposit request of ${formatINR(payload.amount)} submitted (Pending Admin verification)`
-          : `Withdraw request of ${formatINR(payload.amount)} submitted (Held pending Admin payout)`
-      );
-      return true;
+        soundEngine.playBetConfirm();
+        showToast(
+          payload.type === 'deposit'
+            ? `Deposit request of ${formatINR(payload.amount)} submitted (Pending Admin verification)`
+            : `Withdraw request of ${formatINR(payload.amount)} submitted (Held pending Admin payout)`
+        );
+        return true;
+      } finally {
+        paymentTxLockRef.current = false;
+      }
     },
     [showToast]
   );
@@ -978,6 +986,17 @@ export default function App() {
   // ============================================================================
   // ADMIN PANEL HANDLERS (REAL-TIME FIRESTORE SYNC ACROSS ALL PHONES)
   // ============================================================================
+  const getVerifiedAdminMobile = useCallback((): string | null => {
+    const mobile = currentUserMobileRef.current;
+    if (!mobile) return null;
+    const liveUser = usersRef.current.find((u) => u.mobile === mobile);
+    if (!liveUser || liveUser.role !== 'admin' || liveUser.status !== 'active') {
+      showToast('Unauthorized: verified admin privileges required.', 'info');
+      return null;
+    }
+    return mobile;
+  }, [showToast]);
+
   const handleSetPeriodPreset = useCallback(
     async ({
       mode,
@@ -990,6 +1009,7 @@ export default function App() {
       number: number | null;
       isCurrentPeriod: boolean;
     }): Promise<boolean> => {
+      if (!getVerifiedAdminMobile()) return false;
       const ok = await setPeriodPresetInFirestore({
         mode,
         periodId,
@@ -1009,13 +1029,17 @@ export default function App() {
       );
       return true;
     },
-    [showToast]
+    [getVerifiedAdminMobile, showToast]
   );
 
   const handleAdjustUserBalance = useCallback(
     async (mobile: string, delta: number) => {
+      if (!getVerifiedAdminMobile()) return;
       const res = await adjustUserBalanceInFirestore(mobile, delta);
-      if (!res) return;
+      if (!res) {
+        showToast('Could not adjust user balance. Please retry.', 'info');
+        return;
+      }
       soundEngine.playBetConfirm();
       showToast(
         res.actualDelta >= 0
@@ -1023,14 +1047,18 @@ export default function App() {
           : `Deducted ${formatINR(Math.abs(res.actualDelta))} from ${res.nickname}'s wallet`
       );
     },
-    [showToast]
+    [getVerifiedAdminMobile, showToast]
   );
 
   const handleToggleBlockUser = useCallback(
     async (mobile: string) => {
-      if (mobile === currentUserMobileRef.current) return;
+      const adminMobile = getVerifiedAdminMobile();
+      if (!adminMobile || mobile === adminMobile) return;
       const res = await toggleUserBlockedInFirestore(mobile);
-      if (!res) return;
+      if (!res) {
+        showToast('Could not update user status. Please retry.', 'info');
+        return;
+      }
       soundEngine.playClick();
       showToast(
         res.nextBlocked
@@ -1039,29 +1067,43 @@ export default function App() {
         'info'
       );
     },
-    [showToast]
+    [getVerifiedAdminMobile, showToast]
   );
 
   const handleProcessRequest = useCallback(
     async (requestId: string, action: 'approve' | 'reject') => {
-      const res = await processPaymentRequestInFirestore(requestId, action);
+      const adminMobile = getVerifiedAdminMobile();
+      if (!adminMobile) return;
+      const res = await processPaymentRequestInFirestore(
+        requestId,
+        action,
+        adminMobile
+      );
       if (res.ok && res.toastText) {
         soundEngine.playBetConfirm();
         showToast(res.toastText);
+      } else if (!res.ok) {
+        showToast(res.error || 'Could not process payment request.', 'info');
       }
     },
-    [showToast]
+    [getVerifiedAdminMobile, showToast]
   );
 
   const handleSaveSiteConfig = useCallback(
-    async (config: SiteConfig) => {
-      const ok = await saveGlobalSettingsInFirestore(config);
-      if (ok) {
-        soundEngine.playBetConfirm();
-        showToast('Global settings synced to Firebase!');
+    async (config: SiteConfig): Promise<{ ok: boolean; error?: string }> => {
+      if (!getVerifiedAdminMobile()) {
+        return { ok: false, error: 'Unauthorized: admin access required.' };
       }
+      const res = await saveGlobalSettingsInFirestore(config);
+      if (res.ok) {
+        soundEngine.playBetConfirm();
+        showToast('Global UPI/QR & platform settings synced to Firebase!');
+      } else {
+        showToast(res.error || 'Could not save settings to Firebase.', 'info');
+      }
+      return res;
     },
-    [showToast]
+    [getVerifiedAdminMobile, showToast]
   );
 
   const handleChangeAdminPassword = useCallback(

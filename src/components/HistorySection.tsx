@@ -8,7 +8,13 @@ import {
   RoundResult,
   UserBet,
 } from '../types/game';
-import { computeChartStats, formatINR, MODE_MAP } from '../utils/gameLogic';
+import {
+  computeChartStats,
+  formatINR,
+  isBetLoss,
+  isBetWin,
+  MODE_MAP,
+} from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 
 interface HistorySectionProps {
@@ -450,18 +456,18 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
               {filteredMyBets.map((bet) => {
                 const expanded = expandedBetId === bet.id;
                 const badge = getSelectionBadgeStyle(bet);
-                const statusColor =
-                  bet.status === 'win'
-                    ? 'text-[#17B15E]'
-                    : bet.status === 'loss'
-                    ? 'text-[#EE3E3E]'
-                    : 'text-amber-600';
-                const statusLabel =
-                  bet.status === 'win'
-                    ? t(language, 'succeed')
-                    : bet.status === 'loss'
-                    ? t(language, 'failed')
-                    : t(language, 'pending');
+                const won = isBetWin(bet.status);
+                const lost = isBetLoss(bet.status);
+                const statusColor = won
+                  ? 'text-[#17B15E]'
+                  : lost
+                  ? 'text-[#EE3E3E]'
+                  : 'text-amber-600';
+                const statusLabel = won
+                  ? t(language, 'succeed')
+                  : lost
+                  ? t(language, 'failed')
+                  : t(language, 'pending');
 
                 return (
                   <div key={bet.id}>
@@ -500,16 +506,16 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                           </div>
                           <div
                             className={`font-mono-num text-xs font-bold mt-0.5 ${
-                              bet.status === 'win'
+                              won
                                 ? 'text-[#17B15E]'
-                                : bet.status === 'loss'
+                                : lost
                                 ? 'text-[#EE3E3E]'
                                 : 'text-slate-700'
                             }`}
                           >
-                            {bet.status === 'win'
+                            {won
                               ? `+${formatINR(bet.payout)}`
-                              : bet.status === 'loss'
+                              : lost
                               ? formatINR(-bet.totalAmount)
                               : formatINR(bet.totalAmount)}
                           </div>
@@ -582,12 +588,11 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                                     bet.netProfit
                                   )}`,
                             mono: true,
-                            accent:
-                              bet.status === 'win'
-                                ? 'text-[#17B15E]'
-                                : bet.status === 'loss'
-                                ? 'text-[#EE3E3E]'
-                                : 'text-amber-600',
+                            accent: won
+                              ? 'text-[#17B15E]'
+                              : lost
+                              ? 'text-[#EE3E3E]'
+                              : 'text-amber-600',
                           },
                         ].map((item) => (
                           <div

@@ -6,6 +6,7 @@ import {
   formatINR,
   getIstDateKey,
   getYesterdayIstDateKey,
+  isBetWin,
   roundCurrency,
 } from '../utils/gameLogic';
 
@@ -57,7 +58,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
       if (getIstDateKey(b.createdAt) === todayStr) {
         betsCount += 1;
         wager += b.totalAmount;
-        if (b.status === 'win') {
+        if (isBetWin(b.status)) {
           winsCount += 1;
         }
       }

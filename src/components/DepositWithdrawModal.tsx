@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import QRCode from 'qrcode';
 import {
@@ -62,6 +62,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [customQrFailed, setCustomQrFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
 
   const isDeposit = mode === 'deposit';
   const adminUpi = siteConfig.upiId || 'ashoksurajgame.pay@okaxis';
@@ -79,6 +80,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
       setWithdrawMethod(savedBankAccount && !savedUpiId ? 'bank' : 'upi');
       setCustomQrFailed(false);
       setSubmitting(false);
+      submitLockRef.current = false;
     }
   }, [mode, savedBankAccount, savedUpiId]);
 
@@ -144,7 +146,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mode || invalid) return;
+    if (!mode || invalid || submitLockRef.current) return;
 
     const payload: PaymentSubmitPayload = isDeposit
       ? {
@@ -173,6 +175,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
           },
         };
 
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       const ok = await onSubmitRequest(payload);
@@ -180,6 +183,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
         onClose();
       }
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };

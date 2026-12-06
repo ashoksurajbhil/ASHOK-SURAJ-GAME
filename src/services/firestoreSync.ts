@@ -12,9 +12,18 @@ import {
   setDoc,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
-import { db, OperationType, reportFirestoreError } from '../firebase';
+import {
+  attemptFirebaseEmailSignIn,
+  db,
+  ensureFirebaseAuthSession,
+  ensureFirebaseEmailAccount,
+  formatFriendlyFirebaseError,
+  mobileToAuthEmail,
+  OperationType,
+  reportFirestoreError,
+  syncFirebaseAuthPassword,
+} from '../firebase';
 import {
   BankAccountDetails,
   BetSelection,
@@ -584,11 +593,25 @@ export async function loginUserFromFirestore(
   }
 
   try {
+    // Phase 1: Attempt Firebase Email/Password sign-in (`${mobile}@ashoksuraj.app`).
+    // Gracefully falls through for legacy Firestore-only accounts without throwing.
+    const authAttempt = await attemptFirebaseEmailSignIn(cleanMobile, password);
+    if (authAttempt.networkError) {
+      return { error: authAttempt.networkError, countAsFailure: false };
+    }
+    if (authAttempt.rateLimitedError) {
+      return { error: authAttempt.rateLimitedError, countAsFailure: false };
+    }
+    if (!authAttempt.signedIn) {
+      await ensureFirebaseAuthSession();
+    }
+
+    // Phase 2: Verify user document & SHA-256 credentials in Firestore
     const userRef = doc(db, 'users', cleanMobile);
     const snap = await getDoc(userRef);
     if (!snap.exists()) {
       return {
-        error: 'Invalid mobile number or password.',
+        error: 'No account found for this mobile number. Please check or register.',
         countAsFailure: true,
       };
     }
@@ -630,14 +653,6 @@ export async function loginUserFromFirestore(
       };
     }
 
-    if (shouldMigrateToHash) {
-      try {
-        await updateDoc(userRef, { password: shouldMigrateToHash });
-      } catch {
-        // Non-fatal; will retry migration on next login
-      }
-    }
-
     if (userWithPass.status === 'blocked') {
       return {
         error: 'Your account has been blocked by the administrator.',
@@ -645,12 +660,37 @@ export async function loginUserFromFirestore(
       };
     }
 
+    // Silently migrate verified legacy user into Firebase Email/Password Auth (`${mobile}@ashoksuraj.app`)
+    let syncedAuthUid = authAttempt.uid;
+    if (!authAttempt.signedIn) {
+      const migrated = await ensureFirebaseEmailAccount(cleanMobile, password);
+      if (migrated.ok && migrated.uid) {
+        syncedAuthUid = migrated.uid;
+      }
+    }
+
+    if (shouldMigrateToHash || syncedAuthUid) {
+      try {
+        await updateDoc(userRef, {
+          ...(shouldMigrateToHash ? { password: shouldMigrateToHash } : {}),
+          ...(syncedAuthUid
+            ? { authEmail: mobileToAuthEmail(cleanMobile), authUid: syncedAuthUid }
+            : {}),
+        });
+      } catch {
+        // Non-fatal; will retry migration on next login
+      }
+    }
+
     // Never expose password hash to React state
     return { user: { ...userWithPass, password: '' } };
   } catch (error) {
     reportFirestoreError(error, OperationType.GET, `users/${cleanMobile}`);
     return {
-      error: 'Unable to reach Firebase server. Please try again.',
+      error: formatFriendlyFirebaseError(
+        error,
+        'Unable to reach server. Please check your internet connection and try again.'
+      ),
       countAsFailure: false,
     };
   }
@@ -705,6 +745,9 @@ export async function changeAdminPasswordInFirestore(params: {
       tx.update(userRef, { password: nextHash });
     });
 
+    // Keep Firebase Auth password synced alongside Firestore
+    await syncFirebaseAuthPassword(newPassword);
+
     return { ok: true };
   } catch (error) {
     if (error instanceof Error) {
@@ -716,7 +759,13 @@ export async function changeAdminPasswordInFirestore(params: {
       }
     }
     reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return { ok: false, error: 'Failed to update password. Please try again.' };
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Failed to update password. Please try again.'
+      ),
+    };
   }
 }
 
@@ -735,6 +784,18 @@ export async function registerUserInFirestore(params: {
   }
   if (password.length < 6) {
     return { error: 'Password must be at least 6 characters long.' };
+  }
+
+  // Establish Firebase Email/Password Auth account (`${mobile}@ashoksuraj.app`) gracefully
+  const authRes = await ensureFirebaseEmailAccount(mobile, password);
+  if (authRes.networkError) {
+    return { error: authRes.networkError };
+  }
+  if (authRes.weakPasswordError) {
+    return { error: authRes.weakPasswordError };
+  }
+  if (!authRes.ok) {
+    await ensureFirebaseAuthSession();
   }
 
   // Resolve referrer by matching inviteCode (or UID / mobile)
@@ -776,13 +837,20 @@ export async function registerUserInFirestore(params: {
             )
           : null;
 
-      const userObj: UserAccount & { blocked: boolean } = {
+      const userObj: UserAccount & {
+        blocked: boolean;
+        authEmail?: string;
+        authUid?: string;
+      } = {
         id: mobile,
         uid,
         mobile,
         password: hashedPassword,
         nickname: `Player_${uid.slice(-4)}`,
         inviteCode: `WG${uid}`,
+        ...(authRes.uid
+          ? { authEmail: mobileToAuthEmail(mobile), authUid: authRes.uid }
+          : {}),
         ...(validReferrer
           ? {
               referredBy: validReferrer.mobile,
@@ -857,7 +925,12 @@ export async function registerUserInFirestore(params: {
       };
     }
     reportFirestoreError(error, OperationType.CREATE, `users/${mobile}`);
-    return { error: 'Registration failed. Please check Firestore rules or network.' };
+    return {
+      error: formatFriendlyFirebaseError(
+        error,
+        'Registration failed. Please check your internet connection and try again.'
+      ),
+    };
   }
 }
 
@@ -1009,7 +1082,12 @@ export async function placeBetInFirestore(params: {
       }
     }
     reportFirestoreError(error, OperationType.WRITE, `bets/${betId}`);
-    return { error: 'Failed to place bet. Please try again.' };
+    return {
+      error: formatFriendlyFirebaseError(
+        error,
+        'Failed to place bet. Please check your connection and try again.'
+      ),
+    };
   }
 }
 
@@ -1314,10 +1392,13 @@ export async function rollRoundAndSettleInFirestore(params: {
     for (const candidate of eligible) {
       try {
         const settledOutcome = await runTransaction(db, async (tx) => {
+          // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
           const betRef = doc(db, 'bets', candidate.id);
           const betSnap = await tx.get(betRef);
           if (!betSnap.exists()) return null;
           const liveBet = betSnap.data() as UserBet;
+
+          // Strict double-payout lock: abort immediately if already settled
           if (liveBet.status !== 'pending') {
             return { settled: liveBet, freshlySettled: false, nickname: '' };
           }
@@ -1326,6 +1407,15 @@ export async function rollRoundAndSettleInFirestore(params: {
             historyLookup.get(liveBet.period) ??
             generateRoundResult(mode, liveBet.period, nowMs);
           const settled = evaluateBet(liveBet, betRoundResult);
+
+          const userRef = doc(db, 'users', liveBet.userId);
+          const winTxId = `tx-win-${liveBet.id}`;
+          const winTxRef = doc(db, 'transactions', winTxId);
+
+          const userSnap = settled.payout > 0 ? await tx.get(userRef) : null;
+          const winTxSnap = settled.payout > 0 ? await tx.get(winTxRef) : null;
+
+          // 2. ALL ATOMIC WRITES TOGETHER (bet status + user balance + payout ledger)
           tx.update(betRef, {
             status: settled.status,
             payout: settled.payout,
@@ -1336,31 +1426,31 @@ export async function rollRoundAndSettleInFirestore(params: {
           });
 
           let nickname = `Player_${liveBet.userId.slice(-4)}`;
-          if (settled.payout > 0) {
-            const userRef = doc(db, 'users', liveBet.userId);
-            const userSnap = await tx.get(userRef);
-            if (userSnap.exists()) {
-              const u = normalizeUserDoc(
-                userSnap.id,
-                userSnap.data() as Record<string, unknown>
-              );
-              nickname = u.nickname;
-              const nextBal = roundCurrency(u.balance + settled.payout);
-              tx.update(userRef, { balance: nextBal });
+          if (
+            settled.payout > 0 &&
+            userSnap &&
+            userSnap.exists() &&
+            (!winTxSnap || !winTxSnap.exists())
+          ) {
+            const u = normalizeUserDoc(
+              userSnap.id,
+              userSnap.data() as Record<string, unknown>
+            );
+            nickname = u.nickname;
+            const nextBal = roundCurrency(u.balance + settled.payout);
+            tx.update(userRef, { balance: nextBal });
 
-              const winTxId = `tx-win-${liveBet.id}`;
-              const winTx: FirestoreTransactionDoc = {
-                id: winTxId,
-                userId: liveBet.userId,
-                type: 'win',
-                amount: settled.payout,
-                balanceAfter: nextBal,
-                title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
-                subtitle: `Period ${liveBet.period} · Result ${betRoundResult.number}`,
-                timestamp: nowMs,
-              };
-              tx.set(doc(db, 'transactions', winTxId), winTx);
-            }
+            const winTx: FirestoreTransactionDoc = {
+              id: winTxId,
+              userId: liveBet.userId,
+              type: 'win',
+              amount: settled.payout,
+              balanceAfter: nextBal,
+              title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
+              subtitle: `Period ${liveBet.period} · Result ${betRoundResult.number}`,
+              timestamp: nowMs,
+            };
+            tx.set(winTxRef, winTx);
           }
 
           return { settled, freshlySettled: true, nickname };
@@ -1624,35 +1714,61 @@ export async function submitPaymentRequestInFirestore(params: {
       return { ok: false, error: 'Insufficient wallet balance for withdrawal.' };
     }
     reportFirestoreError(error, OperationType.CREATE, `transactions/${reqId}`);
-    return { ok: false, error: 'Could not submit request. Please try again.' };
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not submit request. Please check your connection and try again.'
+      ),
+    };
   }
 }
 
 export async function processPaymentRequestInFirestore(
   requestId: string,
-  action: 'approve' | 'reject'
-): Promise<{ ok: boolean; toastText?: string }> {
+  action: 'approve' | 'reject',
+  adminMobile?: string
+): Promise<{ ok: boolean; toastText?: string; error?: string }> {
   const now = Date.now();
   try {
-    const toastText = await runTransaction(db, async (tx) => {
+    const outcome = await runTransaction(db, async (tx) => {
+      // 1. ALL READS STRICTLY BEFORE ANY WRITES
+      if (adminMobile) {
+        const adminSnap = await tx.get(doc(db, 'users', adminMobile));
+        if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
+        const adminData = normalizeUserDoc(
+          adminSnap.id,
+          adminSnap.data() as Record<string, unknown>
+        );
+        if (adminData.role !== 'admin') throw new Error('UNAUTHORIZED_ADMIN');
+      }
+
       const reqRef = doc(db, 'transactions', requestId);
       const reqSnap = await tx.get(reqRef);
-      if (!reqSnap.exists()) return '';
+      if (!reqSnap.exists()) {
+        return { ok: false, error: 'Payment request not found.' };
+      }
       const req = reqSnap.data() as FirestoreTransactionDoc;
-      if (!req.isPaymentRequest || req.requestStatus !== 'pending') return '';
+      if (!req.isPaymentRequest || req.requestStatus !== 'pending') {
+        return { ok: false, error: 'This request was already processed.' };
+      }
 
       const nextStatus: PaymentRequestStatus =
         action === 'approve' ? 'approved' : 'rejected';
       const amt = roundCurrency(Math.abs(req.amount));
       const userRef = doc(db, 'users', req.userId);
 
+      // Deterministic idempotency ledger IDs prevent double-credit or double-refund
       if (req.requestType === 'deposit' && action === 'approve') {
+        const creditTxId = `tx-dep-ok-${requestId}`;
+        const creditTxRef = doc(db, 'transactions', creditTxId);
         const userSnap = await tx.get(userRef);
+        const creditTxSnap = await tx.get(creditTxRef);
+
         const u = userSnap.exists()
           ? normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>)
           : null;
 
-        // Read referrer BEFORE writes to honor Firestore transaction ordering
         const referrerMobile =
           u && u.referredBy && /^\d{10}$/.test(u.referredBy) && u.referredBy !== req.userId
             ? u.referredBy
@@ -1660,11 +1776,11 @@ export async function processPaymentRequestInFirestore(
         const referrerRef = referrerMobile ? doc(db, 'users', referrerMobile) : null;
         const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
 
-        if (u) {
+        // 2. ALL ATOMIC WRITES TOGETHER
+        if (u && !creditTxSnap.exists()) {
           const nextBal = roundCurrency(u.balance + amt);
           tx.update(userRef, { balance: nextBal });
 
-          const creditTxId = `tx-dep-ok-${now}-${Math.random().toString(36).slice(2, 5)}`;
           const creditTx: FirestoreTransactionDoc = {
             id: creditTxId,
             userId: req.userId,
@@ -1675,7 +1791,7 @@ export async function processPaymentRequestInFirestore(
             subtitle: `UTR: ${req.reference || ''}`,
             timestamp: now,
           };
-          tx.set(doc(db, 'transactions', creditTxId), creditTx);
+          tx.set(creditTxRef, creditTx);
 
           // Credit 5% deposit referral commission to referrer's promotion wallet
           if (referrerRef && referrerSnap && referrerSnap.exists()) {
@@ -1684,9 +1800,13 @@ export async function processPaymentRequestInFirestore(
               referrerSnap.data() as Record<string, unknown>
             );
             const commAmt = roundCurrency(amt * REFERRAL_COMMISSION_RATE);
-            if (refUser.status !== 'blocked' && commAmt >= 0.01) {
+            const commId = `comm-dep-${requestId}`;
+            const alreadyCommissioned = (refUser.activity.commissionHistory ?? []).some(
+              (c) => c.id === commId
+            );
+            if (refUser.status !== 'blocked' && commAmt >= 0.01 && !alreadyCommissioned) {
               const entry: CommissionEntry = {
-                id: `comm-dep-${requestId}`,
+                id: commId,
                 fromUid: u.uid,
                 source: 'deposit',
                 baseAmount: amt,
@@ -1711,13 +1831,21 @@ export async function processPaymentRequestInFirestore(
             }
           }
         }
+
         tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
-        return `Approved deposit of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`;
+        return {
+          ok: true,
+          toastText: `Approved deposit of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`,
+        };
       }
 
       if (req.requestType === 'withdraw' && action === 'reject') {
+        const refundTxId = `tx-w-ref-${requestId}`;
+        const refundTxRef = doc(db, 'transactions', refundTxId);
         const userSnap = await tx.get(userRef);
-        if (userSnap.exists()) {
+        const refundTxSnap = await tx.get(refundTxRef);
+
+        if (userSnap.exists() && !refundTxSnap.exists()) {
           const u = normalizeUserDoc(
             userSnap.id,
             userSnap.data() as Record<string, unknown>
@@ -1725,7 +1853,6 @@ export async function processPaymentRequestInFirestore(
           const nextBal = roundCurrency(u.balance + amt);
           tx.update(userRef, { balance: nextBal });
 
-          const refundTxId = `tx-w-ref-${now}-${Math.random().toString(36).slice(2, 5)}`;
           const refundTx: FirestoreTransactionDoc = {
             id: refundTxId,
             userId: req.userId,
@@ -1736,22 +1863,39 @@ export async function processPaymentRequestInFirestore(
             subtitle: req.reference || '',
             timestamp: now,
           };
-          tx.set(doc(db, 'transactions', refundTxId), refundTx);
+          tx.set(refundTxRef, refundTx);
         }
+
         tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
-        return `Rejected withdrawal & refunded ₹${amt.toFixed(2)} to UID ${req.userUid || req.userId}`;
+        return {
+          ok: true,
+          toastText: `Rejected withdrawal & refunded ₹${amt.toFixed(2)} to UID ${req.userUid || req.userId}`,
+        };
       }
 
       tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
-      return req.requestType === 'deposit'
-        ? `Rejected deposit request (₹${amt.toFixed(2)})`
-        : `Approved withdrawal of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`;
+      return {
+        ok: true,
+        toastText:
+          req.requestType === 'deposit'
+            ? `Rejected deposit request (₹${amt.toFixed(2)})`
+            : `Approved withdrawal of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`,
+      };
     });
 
-    return { ok: true, toastText };
+    return outcome;
   } catch (error) {
+    if (error instanceof Error && error.message === 'UNAUTHORIZED_ADMIN') {
+      return { ok: false, error: 'Unauthorized: Administrator access required.' };
+    }
     reportFirestoreError(error, OperationType.UPDATE, `transactions/${requestId}`);
-    return { ok: false };
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not process payment request. Please retry.'
+      ),
+    };
   }
 }
 
@@ -2016,7 +2160,7 @@ export async function updateUserNicknameInFirestore(
 
 export async function saveGlobalSettingsInFirestore(
   config: SiteConfig
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   try {
     await setDoc(
       doc(db, 'settings', 'global'),
@@ -2031,30 +2175,42 @@ export async function saveGlobalSettingsInFirestore(
       },
       { merge: true }
     );
-    return true;
+    return { ok: true };
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, 'settings/global');
-    return false;
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Failed to save platform settings. Please try again.'
+      ),
+    };
   }
 }
 
 export async function resetGameAndWalletDefaultsInFirestore(
   mobile: string
-): Promise<void> {
+): Promise<boolean> {
   try {
-    const batch = writeBatch(db);
-    const now = Date.now();
-    batch.update(doc(db, 'users', mobile), {
-      balance: INITIAL_BALANCE,
-      activity: { checkInStreak: 0, lastCheckInDate: null, claimedMissions: [] },
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return;
+      tx.update(userRef, {
+        balance: INITIAL_BALANCE,
+        activity: {
+          checkInStreak: 0,
+          lastCheckInDate: null,
+          claimedMissions: [],
+          commissionBalance: 0,
+          totalCommissionEarned: 0,
+          commissionHistory: [],
+        },
+      });
     });
-    batch.set(
-      doc(db, 'settings', 'global'),
-      { ...DEFAULT_SITE_CONFIG, updatedAt: now },
-      { merge: true }
-    );
-    await batch.commit();
+    return true;
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, `users/${mobile}`);
+    return false;
   }
 }

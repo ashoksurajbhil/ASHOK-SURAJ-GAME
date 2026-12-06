@@ -27,7 +27,7 @@ export interface RoundResult {
   timestamp: number;
 }
 
-export type BetStatus = 'pending' | 'win' | 'loss';
+export type BetStatus = 'pending' | 'won' | 'lost' | 'win' | 'loss';
 
 export interface UserBet {
   id: string;

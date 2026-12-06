@@ -24,7 +24,8 @@ export const MODE_MAP: Record<GameModeId, GameModeConfig> = {
 
 export const PLATFORM_FEE_RATE = 0.02; // Standard 2% WinGo platform fee
 export const INITIAL_BALANCE = 10000;
-export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // UTC+05:30 (IST)
+export const IST_OFFSET_SEC = 5 * 3600 + 30 * 60; // Exact UTC+05:30 offset (19800s)
+export const IST_OFFSET_MS = IST_OFFSET_SEC * 1000;
 
 export const MIN_DEPOSIT_AMOUNT = 100;
 export const MIN_WITHDRAW_AMOUNT = 110;
@@ -32,17 +33,30 @@ export const DAILY_CHECKIN_REWARDS = [50, 100, 150, 250, 400, 600, 1200] as cons
 export const REFERRAL_SIGNUP_BONUS = 25;
 export const REFERRAL_COMMISSION_RATE = 0.05; // 5% subordinate bet & deposit commission
 
-/** Returns YYYY-MM-DD in IST (UTC+05:30) for consistent daily check-ins & missions */
+/**
+ * Returns YYYY-MM-DD strictly in IST (UTC+05:30) using pure UTC epoch seconds
+ * (`Math.floor(nowMs / 1000)`) so device timezone settings never cause drift.
+ */
 export function getIstDateKey(nowMs: number = Date.now()): string {
-  const ist = new Date(nowMs + IST_OFFSET_MS);
-  const y = ist.getUTCFullYear();
-  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(ist.getUTCDate()).padStart(2, '0');
+  const istEpochSec = Math.floor(nowMs / 1000) + IST_OFFSET_SEC;
+  const secondsIntoIstDay = ((istEpochSec % 86400) + 86400) % 86400;
+  const istMidnight = new Date((istEpochSec - secondsIntoIstDay) * 1000);
+  const y = istMidnight.getUTCFullYear();
+  const m = String(istMidnight.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(istMidnight.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }
 
 export function getYesterdayIstDateKey(nowMs: number = Date.now()): string {
-  return getIstDateKey(nowMs - 24 * 60 * 60 * 1000);
+  return getIstDateKey(nowMs - 86400 * 1000);
+}
+
+/** Returns exact UTC millisecond timestamp for 00:00:00 IST of the current IST day */
+export function getStartOfIstDayMs(nowMs: number = Date.now()): number {
+  const istEpochSec = Math.floor(nowMs / 1000) + IST_OFFSET_SEC;
+  const secondsIntoIstDay = ((istEpochSec % 86400) + 86400) % 86400;
+  const startOfIstDayUtcSec = istEpochSec - secondsIntoIstDay - IST_OFFSET_SEC;
+  return startOfIstDayUtcSec * 1000;
 }
 
 export function getColorsForNumber(num: number): BetColor[] {
@@ -77,28 +91,33 @@ export function getDeterministicNumberForPeriod(period: string): number {
 }
 
 /**
- * Generates an authentic, timezone-independent WinGo Period ID synced strictly to IST (UTC+05:30).
- * Format: YYYYMMDD + ModeCode (01=30Sec, 02=1Min, 03=3Min, 04=5Min) + 4-digit daily round index
+ * Generates an authentic, strictly timezone-independent 14-digit WinGo Period ID
+ * and synchronized countdown using pure UTC+05:30 (IST) integer epoch seconds
+ * (`Math.floor(nowMs / 1000)` + 19800s).
+ * Format: YYYYMMDD (8) + ModeCode (01=30s, 02=1m, 03=3m, 04=5m) + 4-digit daily round index
  * Example: 20261206020418
  */
 export function getPeriodInfoForTime(modeId: GameModeId, nowMs: number) {
   const cfg = MODE_MAP[modeId];
-  const durationMs = cfg.durationSec * 1000;
-  const istMs = nowMs + IST_OFFSET_MS;
-  const istDate = new Date(istMs);
+  const utcEpochSec = Math.floor(nowMs / 1000);
+  const istEpochSec = utcEpochSec + IST_OFFSET_SEC;
 
+  const secondsIntoIstDay = ((istEpochSec % 86400) + 86400) % 86400;
+  const startOfIstDayEpochSec = istEpochSec - secondsIntoIstDay;
+
+  const istDate = new Date(startOfIstDayEpochSec * 1000);
   const year = istDate.getUTCFullYear();
   const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
   const day = String(istDate.getUTCDate()).padStart(2, '0');
 
-  const startOfIstDayMs = Date.UTC(year, istDate.getUTCMonth(), istDate.getUTCDate());
-  const elapsedSec = Math.max(0, Math.floor((istMs - startOfIstDayMs) / 1000));
-  const roundIndex = Math.floor(elapsedSec / cfg.durationSec) + 1;
-  const secondsIntoRound = elapsedSec % cfg.durationSec;
+  const roundIndex = Math.floor(secondsIntoIstDay / cfg.durationSec) + 1;
+  const secondsIntoRound = secondsIntoIstDay % cfg.durationSec;
   const timeLeft = cfg.durationSec - secondsIntoRound;
 
-  const periodStartMs = startOfIstDayMs + (roundIndex - 1) * durationMs - IST_OFFSET_MS;
-  const periodEndMs = periodStartMs + durationMs;
+  const periodStartSec =
+    startOfIstDayEpochSec + (roundIndex - 1) * cfg.durationSec - IST_OFFSET_SEC;
+  const periodStartMs = periodStartSec * 1000;
+  const periodEndMs = (periodStartSec + cfg.durationSec) * 1000;
 
   const period = `${year}${month}${day}${cfg.modeCode}${String(roundIndex).padStart(4, '0')}`;
   return {
@@ -246,13 +265,21 @@ export function evaluateBet(bet: UserBet, result: RoundResult): UserBet {
 
   return {
     ...bet,
-    status: isWin ? 'win' : 'loss',
+    status: isWin ? 'won' : 'lost',
     payout,
     netProfit,
     resultNumber: result.number,
     resultColors: result.colors,
     resultSize: result.size,
   };
+}
+
+export function isBetWin(status: UserBet['status']): boolean {
+  return status === 'won' || status === 'win';
+}
+
+export function isBetLoss(status: UserBet['status']): boolean {
+  return status === 'lost' || status === 'loss';
 }
 
 export function getEstimatedMultiplier(selection: BetSelection): number {

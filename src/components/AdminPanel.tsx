@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Crown,
   LayoutDashboard,
@@ -40,6 +40,7 @@ import {
   getNextPeriodInfo,
   getPeriodInfoForTime,
   getSizeForNumber,
+  getStartOfIstDayMs,
   MODE_MAP,
 } from '../utils/gameLogic';
 import { NumberBall } from './NumberBall';
@@ -69,7 +70,9 @@ interface AdminPanelProps {
     requestId: string,
     action: 'approve' | 'reject'
   ) => Promise<void> | void;
-  onSaveSiteConfig: (config: SiteConfig) => void;
+  onSaveSiteConfig: (
+    config: SiteConfig
+  ) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   onChangeAdminPassword: (params: {
     currentPassword: string;
     newPassword: string;
@@ -102,6 +105,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [targetSlot, setTargetSlot] = useState<'current' | 'next'>('current');
   const [draftNumber, setDraftNumber] = useState<number | null>(null);
   const [savingPreset, setSavingPreset] = useState<boolean>(false);
+  const [presetFeedback, setPresetFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // Users tab state
   const [userQuery, setUserQuery] = useState('');
@@ -114,16 +121,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Requests tab state
   const [requestFilter, setRequestFilter] = useState<'pending' | 'processed'>('pending');
   const [processingReqId, setProcessingReqId] = useState<string | null>(null);
+  const processingReqLockRef = useRef<boolean>(false);
 
   const handleRequestAction = async (
     requestId: string,
     action: 'approve' | 'reject'
   ) => {
-    if (processingReqId) return;
+    if (processingReqLockRef.current || processingReqId) return;
+    processingReqLockRef.current = true;
     setProcessingReqId(requestId);
     try {
       await onProcessRequest(requestId, action);
     } finally {
+      processingReqLockRef.current = false;
       setProcessingReqId(null);
     }
   };
@@ -135,6 +145,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftUpiId, setDraftUpiId] = useState(siteConfig.upiId);
   const [draftUpiName, setDraftUpiName] = useState(siteConfig.upiName);
   const [draftUpiQrUrl, setDraftUpiQrUrl] = useState(siteConfig.upiQrUrl ?? '');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsFeedback, setSettingsFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // Change Admin Password form state
   const [currentAdminPass, setCurrentAdminPass] = useState('');
@@ -203,11 +218,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   );
   const { m1, m2, s1, s2 } = formatTimeMMSS(controlPeriodInfo.timeLeft);
 
-  // Overview stats
-  const startOfToday = useMemo(() => {
-    const d = new Date(nowMs);
-    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  }, [nowMs]);
+  // Overview stats strictly aligned to IST midnight (UTC+5:30)
+  const startOfToday = useMemo(() => getStartOfIstDayMs(nowMs), [nowMs]);
 
   const betsToday = useMemo(
     () => allBets.filter((b) => b.createdAt >= startOfToday),
@@ -337,13 +349,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleLockTargetPeriod = async () => {
     if (draftNumber === null || savingPreset) return;
     setSavingPreset(true);
+    setPresetFeedback(null);
     try {
-      await onSetPeriodPreset({
+      const ok = await onSetPeriodPreset({
         mode: controlMode,
         periodId: targetPeriodId,
         number: draftNumber,
         isCurrentPeriod: targetSlot === 'current',
       });
+      if (ok) {
+        setPresetFeedback({
+          type: 'success',
+          text: `Confirmed: ${MODE_MAP[controlMode].label} Period ${targetPeriodId} locked to #${draftNumber} (${getColorsForNumber(
+            draftNumber
+          ).join(' + ')} · ${getSizeForNumber(draftNumber).toUpperCase()}).`,
+        });
+      } else {
+        setPresetFeedback({
+          type: 'error',
+          text: 'Could not save result lock to Firestore. Please check your connection and try again.',
+        });
+      }
     } finally {
       setSavingPreset(false);
     }
@@ -352,15 +378,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleClearPeriodLock = async (periodId: string, isCurrent: boolean) => {
     if (savingPreset) return;
     setSavingPreset(true);
+    setPresetFeedback(null);
     try {
-      await onSetPeriodPreset({
+      const ok = await onSetPeriodPreset({
         mode: controlMode,
         periodId,
         number: null,
         isCurrentPeriod: isCurrent,
       });
-      if (periodId === targetPeriodId) {
-        setDraftNumber(null);
+      if (ok) {
+        if (periodId === targetPeriodId) {
+          setDraftNumber(null);
+        }
+        setPresetFeedback({
+          type: 'success',
+          text: `Cleared lock for Period ${periodId}. Mode returned to Auto.`,
+        });
+      } else {
+        setPresetFeedback({
+          type: 'error',
+          text: 'Could not clear lock in Firestore. Please retry.',
+        });
       }
     } finally {
       setSavingPreset(false);
@@ -375,23 +413,77 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setAdjustTarget(null);
   };
 
-  const handleSaveSettingsSubmit = (e: React.FormEvent) => {
+  const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingSettings) return;
+    setSettingsFeedback(null);
     const cleanedName = draftSiteName.trim() || 'ASHOK SURAJ GAME';
     const rawBonus = Number(draftWelcomeBonus);
     const cleanedBonus =
       Number.isFinite(rawBonus) && rawBonus >= 0
         ? Math.min(100000, Math.round((rawBonus + Number.EPSILON) * 100) / 100)
         : 0;
-    onSaveSiteConfig({
-      siteName: cleanedName,
-      announcement: draftAnnouncement.trim(),
-      welcomeBonus: cleanedBonus,
-      upiId: draftUpiId.trim() || 'ashoksurajgame.pay@okaxis',
-      upiName: draftUpiName.trim() || cleanedName,
-      upiQrUrl: draftUpiQrUrl.trim(),
-    });
+    const cleanedUpi = draftUpiId.trim() || 'ashoksurajgame.pay@okaxis';
+    if (!cleanedUpi.includes('@')) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Please enter a valid UPI ID (e.g. yourname@okaxis).',
+      });
+      return;
+    }
+
+    setSavingSettings(true);
+    try {
+      const res = await onSaveSiteConfig({
+        siteName: cleanedName,
+        announcement: draftAnnouncement.trim(),
+        welcomeBonus: cleanedBonus,
+        upiId: cleanedUpi,
+        upiName: draftUpiName.trim() || cleanedName,
+        upiQrUrl: draftUpiQrUrl.trim(),
+      });
+      if (res.ok) {
+        setSettingsFeedback({
+          type: 'success',
+          text: `Saved! UPI (${cleanedUpi}) & platform settings are now live across all devices.`,
+        });
+      } else {
+        setSettingsFeedback({
+          type: 'error',
+          text: res.error || 'Could not save settings to Firestore. Please retry.',
+        });
+      }
+    } finally {
+      setSavingSettings(false);
+    }
   };
+
+  // Explicit defense-in-depth Admin role verification
+  const verifiedAdmin = users.find(
+    (u) => u.mobile === currentAdminId && u.role === 'admin' && u.status === 'active'
+  );
+  if (!verifiedAdmin) {
+    return (
+      <div className="min-h-screen bg-[#11131A] flex items-center justify-center p-4">
+        <div className="w-full max-w-sm bg-white rounded-2xl p-6 text-center shadow-xl space-y-3">
+          <AlertCircle className="w-10 h-10 text-red-500 mx-auto" />
+          <div className="text-base font-extrabold text-slate-900">
+            Admin Access Restricted
+          </div>
+          <p className="text-xs text-slate-500">
+            Your account does not have verified administrator privileges.
+          </p>
+          <button
+            type="button"
+            onClick={onExitToPlayer}
+            className="w-full h-10 rounded-xl bg-[#E52B2B] text-white text-xs font-extrabold cursor-pointer"
+          >
+            Return to Player View
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#11131A] flex justify-center">
@@ -870,6 +962,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
               </div>
 
+              {presetFeedback && (
+                <div
+                  className={`flex items-start gap-2 text-xs font-semibold rounded-xl px-3 py-2 border ${
+                    presetFeedback.type === 'success'
+                      ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                      : 'text-red-700 bg-red-50 border-red-200'
+                  }`}
+                >
+                  {presetFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  )}
+                  <span>{presetFeedback.text}</span>
+                </div>
+              )}
+
               {/* Active Locked Presets Summary */}
               {upcomingModeLocks.length > 0 && (
                 <div className="pt-2.5 border-t border-slate-100 space-y-1.5">
@@ -1230,7 +1339,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <div className="grid grid-cols-2 gap-2 pt-0.5">
                           <button
                             type="button"
-                            disabled={processingReqId === req.id}
+                            disabled={processingReqId !== null}
                             onClick={() => handleRequestAction(req.id, 'approve')}
                             className="h-9 rounded-xl bg-[#17B15E] hover:bg-[#129A50] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
                           >
@@ -1241,12 +1350,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           </button>
                           <button
                             type="button"
-                            disabled={processingReqId === req.id}
+                            disabled={processingReqId !== null}
                             onClick={() => handleRequestAction(req.id, 'reject')}
                             className="h-9 rounded-xl bg-[#EE3E3E] hover:bg-[#D92626] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95"
                           >
                             <XCircle className="w-4 h-4" />
-                            <span>Reject</span>
+                            <span>
+                              {processingReqId === req.id ? 'Please wait...' : 'Reject'}
+                            </span>
                           </button>
                         </div>
                       ) : (
@@ -1377,12 +1488,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
+              {settingsFeedback && (
+                <div
+                  className={`flex items-start gap-2 text-xs font-semibold rounded-xl px-3 py-2 border ${
+                    settingsFeedback.type === 'success'
+                      ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                      : 'text-red-700 bg-red-50 border-red-200'
+                  }`}
+                >
+                  {settingsFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  )}
+                  <span>{settingsFeedback.text}</span>
+                </div>
+              )}
+
               <button
                 type="submit"
-                className="w-full h-11 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] text-white font-extrabold text-sm shadow-md inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                disabled={savingSettings}
+                className="w-full h-11 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 disabled:opacity-55 active:scale-[0.98] text-white font-extrabold text-sm shadow-md inline-flex items-center justify-center gap-2 transition cursor-pointer"
               >
                 <Save className="w-4 h-4" />
-                <span>Save Platform Settings</span>
+                <span>
+                  {savingSettings ? 'Saving to Firestore...' : 'Save Platform Settings'}
+                </span>
               </button>
             </form>
 
