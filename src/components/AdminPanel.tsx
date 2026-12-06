@@ -67,7 +67,10 @@ interface AdminPanelProps {
     number: number | null;
     isCurrentPeriod: boolean;
   }) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
-  onAdjustUserBalance: (userId: string, delta: number) => void;
+  onAdjustUserBalance: (
+    userId: string,
+    delta: number
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
   onToggleBlockUser: (userId: string) => void;
   onProcessRequest: (
     requestId: string,
@@ -186,6 +189,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     mode: 'add' | 'deduct';
   } | null>(null);
   const [adjustAmount, setAdjustAmount] = useState('500');
+  const [adjustingBalance, setAdjustingBalance] = useState(false);
+  const [adjustError, setAdjustError] = useState<string | null>(null);
 
   // Requests tab state
   const [requestFilter, setRequestFilter] = useState<'pending' | 'processed'>('pending');
@@ -481,12 +486,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleConfirmAdjust = (userId: string, mode: 'add' | 'deduct') => {
+  const handleConfirmAdjust = async (userId: string, mode: 'add' | 'deduct') => {
+    if (adjustingBalance) return;
     const raw = Number(adjustAmount);
-    if (!Number.isFinite(raw) || raw <= 0) return;
+    if (!Number.isFinite(raw) || raw <= 0) {
+      setAdjustError('Please enter a valid amount greater than ₹0.');
+      return;
+    }
     const amt = Math.round((raw + Number.EPSILON) * 100) / 100;
-    onAdjustUserBalance(userId, mode === 'add' ? amt : -amt);
-    setAdjustTarget(null);
+    setAdjustingBalance(true);
+    setAdjustError(null);
+    try {
+      const res = await onAdjustUserBalance(userId, mode === 'add' ? amt : -amt);
+      if (res && !res.ok) {
+        setAdjustError(res.error || 'Could not adjust user balance. Please retry.');
+      } else {
+        setAdjustTarget(null);
+        setAdjustError(null);
+      }
+    } finally {
+      setAdjustingBalance(false);
+    }
   };
 
   const buildNormalizedDraftConfig = (qrOverride?: string): SiteConfig => {
@@ -1303,6 +1323,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          setAdjustError(null);
                           setAdjustTarget(
                             isAdjusting && adjustTarget?.mode === 'add'
                               ? null
@@ -1319,6 +1340,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          setAdjustError(null);
                           setAdjustTarget(
                             isAdjusting && adjustTarget?.mode === 'deduct'
                               ? null
@@ -1379,24 +1401,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <input
                             type="number"
                             min={1}
+                            disabled={adjustingBalance}
                             value={adjustAmount}
-                            onChange={(e) => setAdjustAmount(e.target.value)}
-                            className="flex-1 h-9 px-3 rounded-lg bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-bold focus:outline-none focus:border-red-400"
+                            onChange={(e) => {
+                              setAdjustError(null);
+                              setAdjustAmount(e.target.value);
+                            }}
+                            className="flex-1 h-9 px-3 rounded-lg bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-bold focus:outline-none focus:border-red-400 disabled:opacity-60"
                           />
                           <button
                             type="button"
+                            disabled={adjustingBalance}
                             onClick={() =>
-                              handleConfirmAdjust(user.id, adjustTarget.mode)
+                              handleConfirmAdjust(
+                                user.mobile || user.id,
+                                adjustTarget.mode
+                              )
                             }
-                            className={`h-9 px-4 rounded-lg text-white text-xs font-extrabold cursor-pointer ${
+                            className={`h-9 px-4 rounded-lg text-white text-xs font-extrabold cursor-pointer disabled:opacity-55 ${
                               adjustTarget.mode === 'add'
                                 ? 'bg-[#17B15E]'
                                 : 'bg-[#EE3E3E]'
                             }`}
                           >
-                            {adjustTarget.mode === 'add' ? '+ Add' : '− Deduct'}
+                            {adjustingBalance
+                              ? 'Saving...'
+                              : adjustTarget.mode === 'add'
+                              ? '+ Add'
+                              : '− Deduct'}
                           </button>
                         </div>
+                        {adjustError && (
+                          <div className="flex items-start gap-1.5 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-600" />
+                            <span>{adjustError}</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

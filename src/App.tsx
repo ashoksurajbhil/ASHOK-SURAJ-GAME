@@ -1825,27 +1825,53 @@ export default function App() {
   );
 
   const handleAdjustUserBalance = useCallback(
-    async (mobile: string, delta: number) => {
+    async (
+      mobile: string,
+      delta: number
+    ): Promise<{ ok: boolean; error?: string }> => {
       const adminMobile = getVerifiedAdminMobile();
-      if (!adminMobile) return;
+      if (!adminMobile) {
+        const errMsg = 'Unauthorized: verified Admin privileges required.';
+        showToast(errMsg, 'info');
+        return { ok: false, error: errMsg };
+      }
       let res = await adjustUserBalanceInFirestore(mobile, delta, adminMobile);
-      if (!res) {
+      if (!res.ok) {
         const reauthed = await reauthenticateActiveSession();
         if (reauthed) {
           res = await adjustUserBalanceInFirestore(mobile, delta, adminMobile);
         }
       }
-      if (!res) {
-        showToast('Could not adjust user balance. Please retry.', 'info');
-        return;
+      if (!res.ok) {
+        const errMsg =
+          res.error || 'Could not adjust user balance. Please retry.';
+        showToast(errMsg, 'info');
+        return { ok: false, error: errMsg };
       }
+
+      const cleanTarget = mobile.replace(/\D/g, '').slice(-10) || mobile;
+      if (typeof res.nextBalance === 'number') {
+        const nextBal = res.nextBalance;
+        setUsers((prev) =>
+          prev.map((u) =>
+            u.mobile === cleanTarget || u.id === mobile
+              ? { ...u, balance: nextBal }
+              : u
+          )
+        );
+      }
+
+      firestoreConnectedRef.current = true;
       setConnectionStatus('online');
       soundEngine.playBetConfirm();
+      const actualDelta = res.actualDelta ?? delta;
+      const nick = res.nickname || cleanTarget;
       showToast(
-        res.actualDelta >= 0
-          ? `Added ${formatINR(res.actualDelta)} to ${res.nickname}'s wallet`
-          : `Deducted ${formatINR(Math.abs(res.actualDelta))} from ${res.nickname}'s wallet`
+        actualDelta >= 0
+          ? `Added ${formatINR(actualDelta)} to ${nick}'s wallet`
+          : `Deducted ${formatINR(Math.abs(actualDelta))} from ${nick}'s wallet`
       );
+      return { ok: true };
     },
     [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );

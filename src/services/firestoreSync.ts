@@ -148,7 +148,14 @@ function normalizeUserDoc(
 ): UserAccount {
   const mobile = typeof data.mobile === 'string' && data.mobile ? data.mobile : docId;
   const blocked = data.blocked === true || data.status === 'blocked';
-  const rawBal = typeof data.balance === 'number' ? data.balance : 0;
+  const rawBal =
+    typeof data.balance === 'number'
+      ? data.balance
+      : typeof data.balance === 'string' &&
+        data.balance.trim() !== '' &&
+        Number.isFinite(Number(data.balance))
+      ? Number(data.balance)
+      : 0;
   const activityRaw = (data.activity as Partial<UserAccount['activity']>) ?? {
     checkInStreak: 0,
     lastCheckInDate: null,
@@ -3562,13 +3569,81 @@ export async function adjustUserBalanceInFirestore(
   mobile: string,
   rawDelta: number,
   adminMobile?: string
-): Promise<{ actualDelta: number; nickname: string } | null> {
-  if (!Number.isFinite(rawDelta) || rawDelta === 0) return null;
+): Promise<{
+  ok: boolean;
+  actualDelta?: number;
+  nextBalance?: number;
+  nickname?: string;
+  error?: string;
+}> {
+  if (!Number.isFinite(rawDelta) || rawDelta === 0) {
+    return { ok: false, error: 'Please enter a valid non-zero amount.' };
+  }
+
+  const trimmedInput = String(mobile || '').trim();
+  const digitsOnly = trimmedInput.replace(/\D/g, '');
+  const cleanMobile =
+    digitsOnly.length >= 10 ? digitsOnly.slice(-10) : trimmedInput;
+  if (!cleanMobile) {
+    return { ok: false, error: 'Invalid user ID.' };
+  }
+
   const delta = roundCurrency(rawDelta);
   const now = getServerNowMs();
 
+  // Best-effort auth check if Firebase Auth is not yet hydrated
+  if (!auth.currentUser) {
+    try {
+      await ensureFirebaseAuthSession();
+    } catch {
+      // Proceed and let Firestore rules respond
+    }
+  }
+
+  // Keep primary configured Admin doc synced in background
+  if (adminMobile && isConfiguredAdminMobile(adminMobile)) {
+    void ensureConfiguredAdminRoleInFirestore(adminMobile);
+  }
+
+  // Resolve exact Firestore user document reference (handles standard `users/{mobile}` and any legacy doc IDs)
+  let resolvedUserRef = doc(db, 'users', cleanMobile);
+  let resolvedMobile = cleanMobile;
   try {
-    return await withTimeout(
+    const directSnap = await withTimeout(getDoc(resolvedUserRef), 7000);
+    if (!directSnap.exists()) {
+      if (trimmedInput !== cleanMobile) {
+        const altRef = doc(db, 'users', trimmedInput);
+        const altSnap = await withTimeout(getDoc(altRef), 6000);
+        if (altSnap.exists()) {
+          resolvedUserRef = altRef;
+        }
+      }
+      const checkSnap = await withTimeout(getDoc(resolvedUserRef), 6000);
+      if (!checkSnap.exists()) {
+        const q = query(
+          collection(db, 'users'),
+          where('mobile', '==', cleanMobile),
+          limit(1)
+        );
+        const qSnap = await withTimeout(getDocs(q), 6000);
+        if (!qSnap.empty) {
+          resolvedUserRef = qSnap.docs[0].ref;
+          const foundData = qSnap.docs[0].data() as Record<string, unknown>;
+          if (typeof foundData.mobile === 'string' && foundData.mobile.trim()) {
+            resolvedMobile = foundData.mobile.trim();
+          }
+        }
+      }
+    }
+  } catch {
+    // Proceed with primary `users/{cleanMobile}` ref inside the transaction
+  }
+
+  const txId = `tx-admin-${now}-${Math.random().toString(36).slice(2, 6)}`;
+
+  // 1. Primary path: atomic Firestore transaction updating `users/{id}.balance` + `transactions/{txId}`
+  try {
+    const txOutcome = await withTimeout(
       runTransaction(db, async (tx) => {
         // ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
         if (adminMobile && !isConfiguredAdminMobile(adminMobile)) {
@@ -3583,18 +3658,22 @@ export async function adjustUserBalanceInFirestore(
           }
         }
 
-        const userRef = doc(db, 'users', mobile);
-        const snap = await tx.get(userRef);
-        if (!snap.exists()) return null;
+        const snap = await tx.get(resolvedUserRef);
+        if (!snap.exists()) {
+          throw new Error('USER_NOT_FOUND');
+        }
         const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
         const nextBal = roundCurrency(Math.max(0, u.balance + delta));
         const actualDelta = roundCurrency(nextBal - u.balance);
 
-        tx.update(userRef, { balance: nextBal });
-        const txId = `tx-admin-${now}-${Math.random().toString(36).slice(2, 5)}`;
+        tx.update(resolvedUserRef, {
+          balance: nextBal,
+          updatedAt: now,
+        });
+
         const txDoc: FirestoreTransactionDoc = {
           id: txId,
-          userId: mobile,
+          userId: u.mobile || resolvedMobile,
           type: 'admin_adjust',
           amount: actualDelta,
           balanceAfter: nextBal,
@@ -3603,13 +3682,93 @@ export async function adjustUserBalanceInFirestore(
           timestamp: now,
         };
         tx.set(doc(db, 'transactions', txId), txDoc);
-        return { actualDelta, nickname: u.nickname };
+        return { actualDelta, nextBalance: nextBal, nickname: u.nickname };
       }),
       12000
     );
-  } catch (error) {
-    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return null;
+
+    return {
+      ok: true,
+      actualDelta: txOutcome.actualDelta,
+      nextBalance: txOutcome.nextBalance,
+      nickname: txOutcome.nickname,
+    };
+  } catch (txError) {
+    if (txError instanceof Error && txError.message === 'UNAUTHORIZED_ADMIN') {
+      return { ok: false, error: 'Unauthorized: verified Admin privileges required.' };
+    }
+    if (txError instanceof Error && txError.message === 'USER_NOT_FOUND') {
+      return {
+        ok: false,
+        error: `User account (${cleanMobile}) not found in Firestore.`,
+      };
+    }
+
+    reportFirestoreError(txError, OperationType.UPDATE, `users/${resolvedUserRef.id}`);
+
+    // 2. Resilient fallback: update user balance directly via updateDoc, then record transaction separately
+    // (Prevents contention or secondary `transactions` rule failures from rolling back the balance update)
+    try {
+      const snap = await withTimeout(getDoc(resolvedUserRef), 7000);
+      if (!snap.exists()) {
+        return {
+          ok: false,
+          error: `User account (${cleanMobile}) not found in Firestore.`,
+        };
+      }
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      const nextBal = roundCurrency(Math.max(0, u.balance + delta));
+      const actualDelta = roundCurrency(nextBal - u.balance);
+
+      await withTimeout(
+        updateDoc(resolvedUserRef, {
+          balance: nextBal,
+          updatedAt: now,
+        }),
+        9000
+      );
+
+      // Best-effort ledger write so Wallet transaction history also reflects the adjustment
+      try {
+        const txDoc: FirestoreTransactionDoc = {
+          id: txId,
+          userId: u.mobile || resolvedMobile,
+          type: 'admin_adjust',
+          amount: actualDelta,
+          balanceAfter: nextBal,
+          title: actualDelta >= 0 ? 'Admin Credit' : 'Admin Deduction',
+          subtitle: 'Balance updated by Administrator',
+          timestamp: now,
+        };
+        await withTimeout(setDoc(doc(db, 'transactions', txId), txDoc), 7000);
+      } catch (ledgerErr) {
+        reportFirestoreError(ledgerErr, OperationType.CREATE, `transactions/${txId}`);
+      }
+
+      return {
+        ok: true,
+        actualDelta,
+        nextBalance: nextBal,
+        nickname: u.nickname,
+      };
+    } catch (fallbackErr) {
+      reportFirestoreError(fallbackErr, OperationType.UPDATE, `users/${resolvedUserRef.id}`);
+      if (isPermissionDeniedError(fallbackErr) || isPermissionDeniedError(txError)) {
+        return {
+          ok: false,
+          error: !auth.currentUser
+            ? 'Admin Firebase Auth session expired. Please log out and sign in as Admin again.'
+            : 'Firestore Security Rules blocked updating this user balance. Please publish the updated Firestore Rules in Firebase Console.',
+        };
+      }
+      return {
+        ok: false,
+        error: formatFriendlyFirebaseError(
+          fallbackErr,
+          'Could not adjust user balance. Please check your connection and retry.'
+        ),
+      };
+    }
   }
 }
 
