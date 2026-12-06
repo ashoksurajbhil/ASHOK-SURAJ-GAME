@@ -90,7 +90,7 @@ export interface CommissionEntry {
 export interface ActivityState {
   checkInStreak: number; // 0 to 7
   lastCheckInDate: string | null; // YYYY-MM-DD (IST)
-  claimedMissions: string[]; // e.g., "2026-12-06:first-bet"
+  claimedMissions: Record<string, string[]>; // e.g., { "2026-12-06": ["first_bet", "bet_5"] }
   commissionBalance?: number; // Claimable referral commission wallet
   totalCommissionEarned?: number; // Lifetime referral commission earned
   commissionHistory?: CommissionEntry[]; // Recent referral commission entries
@@ -116,6 +116,7 @@ export interface UserAccount {
   status: UserStatus;
   balance: number;
   createdAt: number;
+  claimedMissions?: Record<string, string[]>;
   activity: ActivityState;
 }
 

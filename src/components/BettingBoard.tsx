@@ -11,6 +11,7 @@ interface BettingBoardProps {
   selectedMultiplier: number;
   onSelectMultiplier: (m: number) => void;
   onOpenBetSlip: (selection: BetSelection) => void;
+  onLockedAttempt?: (reason: 'countdown' | 'waiting') => void;
   activeRoundBets: UserBet[];
   language: Language;
 }
@@ -24,6 +25,7 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
   selectedMultiplier,
   onSelectMultiplier,
   onOpenBetSlip,
+  onLockedAttempt,
   activeRoundBets,
   language,
 }) => {
@@ -264,7 +266,10 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
 
         {/* Waiting for Official Firestore Result Lock Overlay (Zero Flashing) */}
         {isWaitingResult && (
-          <div className="absolute inset-0 z-20 bg-[#12141C]/80 backdrop-blur-[3px] flex flex-col items-center justify-center px-6 text-center">
+          <div
+            onClick={() => onLockedAttempt?.('waiting')}
+            className="absolute inset-0 z-20 bg-[#12141C]/80 backdrop-blur-[3px] flex flex-col items-center justify-center px-6 text-center cursor-not-allowed"
+          >
             <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#F95959] to-[#CC1F28] shadow-[0_12px_30px_rgba(229,43,43,0.45)] flex items-center justify-center">
               <Loader2 className="w-8 h-8 text-white animate-spin" />
             </div>
@@ -279,7 +284,10 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
 
         {/* Last 5 Seconds Lock Overlay */}
         {!isWaitingResult && isCountdownLocked && (
-          <div className="absolute inset-0 z-20 bg-[#12141C]/70 backdrop-blur-[2px] flex flex-col items-center justify-center">
+          <div
+            onClick={() => onLockedAttempt?.('countdown')}
+            className="absolute inset-0 z-20 bg-[#12141C]/70 backdrop-blur-[2px] flex flex-col items-center justify-center cursor-not-allowed"
+          >
             <div
               key={timeLeft}
               className="animate-countdown-pop flex items-center gap-3.5"

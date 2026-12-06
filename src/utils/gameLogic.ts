@@ -25,7 +25,7 @@ export const MODE_MAP: Record<GameModeId, GameModeConfig> = {
 export const PLATFORM_FEE_RATE = 0.02; // Standard 2% WinGo platform fee
 export const INITIAL_BALANCE = 10000;
 export const IST_OFFSET_SEC = 5 * 3600 + 30 * 60; // Exact UTC+05:30 offset (19800s)
-export const IST_OFFSET_MS = IST_OFFSET_SEC * 1000;
+export const IST_OFFSET_MS = 19800000; // Exact UTC+05:30 offset in ms (5.5 hours)
 
 export const MIN_DEPOSIT_AMOUNT = 100;
 export const MIN_WITHDRAW_AMOUNT = 110;
@@ -33,27 +33,173 @@ export const DAILY_CHECKIN_REWARDS = [50, 100, 150, 250, 400, 600, 1200] as cons
 export const REFERRAL_SIGNUP_BONUS = 25;
 export const REFERRAL_COMMISSION_RATE = 0.05; // 5% subordinate bet & deposit commission
 
+export interface DailyMissionDef {
+  id: 'first_bet' | 'bet_5' | 'first_win' | 'wager_1000';
+  title: string;
+  desc: string;
+  target: number;
+  reward: number;
+  unit: 'bets' | 'wins' | '₹';
+}
+
+export const DAILY_MISSIONS_CATALOG: readonly DailyMissionDef[] = [
+  {
+    id: 'first_bet',
+    title: 'Daily First Bet',
+    desc: 'Place at least 1 bet today in any WinGo timer',
+    target: 1,
+    reward: 100,
+    unit: 'bets',
+  },
+  {
+    id: 'bet_5',
+    title: 'Active Predictor',
+    desc: 'Place 5 bets today across WinGo rounds',
+    target: 5,
+    reward: 250,
+    unit: 'bets',
+  },
+  {
+    id: 'first_win',
+    title: 'Daily Victory Bonus',
+    desc: 'Win at least 1 WinGo round today',
+    target: 1,
+    reward: 300,
+    unit: 'wins',
+  },
+  {
+    id: 'wager_1000',
+    title: 'High Roller Milestone',
+    desc: 'Reach ₹1,000 total wager volume today',
+    target: 1000,
+    reward: 500,
+    unit: '₹',
+  },
+] as const;
+
+export function normalizeMissionId(rawId: string): string {
+  const cleaned = rawId.trim().toLowerCase().replace(/-/g, '_');
+  return cleaned;
+}
+
 /**
- * Returns YYYY-MM-DD strictly in IST (UTC+05:30) using pure UTC epoch seconds
- * (`Math.floor(nowMs / 1000)`) so device timezone settings never cause drift.
+ * Normalizes claimed missions from either the new date-keyed object format
+ * `{ "2026-12-06": ["first_bet", "bet_5"] }` OR legacy array format
+ * `["2026-12-06:first-bet"]` into a clean, deduplicated date-keyed map.
  */
-export function getIstDateKey(nowMs: number = Date.now()): string {
-  const istEpochSec = Math.floor(nowMs / 1000) + IST_OFFSET_SEC;
-  const secondsIntoIstDay = ((istEpochSec % 86400) + 86400) % 86400;
-  const istMidnight = new Date((istEpochSec - secondsIntoIstDay) * 1000);
-  const y = istMidnight.getUTCFullYear();
-  const m = String(istMidnight.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(istMidnight.getUTCDate()).padStart(2, '0');
+export function normalizeClaimedMissionsMap(
+  ...sources: unknown[]
+): Record<string, string[]> {
+  const map: Record<string, Set<string>> = {};
+
+  const addEntry = (dateKey: string, missionId: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return;
+    const norm = normalizeMissionId(missionId);
+    if (!norm) return;
+    if (!map[dateKey]) map[dateKey] = new Set();
+    map[dateKey].add(norm);
+  };
+
+  for (const src of sources) {
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        if (typeof item !== 'string') continue;
+        const sep = item.indexOf(':');
+        if (sep > 0) {
+          addEntry(item.slice(0, sep), item.slice(sep + 1));
+        }
+      }
+    } else if (src && typeof src === 'object') {
+      for (const [dateKey, list] of Object.entries(src as Record<string, unknown>)) {
+        if (Array.isArray(list)) {
+          for (const m of list) {
+            if (typeof m === 'string') addEntry(dateKey, m);
+          }
+        }
+      }
+    }
+  }
+
+  // Keep most recent 14 IST calendar dates to keep Firestore user doc compact
+  const sortedDates = Object.keys(map).sort().slice(-14);
+  const out: Record<string, string[]> = {};
+  for (const d of sortedDates) {
+    out[d] = Array.from(map[d]);
+  }
+  return out;
+}
+
+// ============================================================================
+// SERVER-SYNCED UTC CLOCK OFFSET (Prevents Phone Clock Manipulation)
+// ============================================================================
+let serverTimeOffsetMs = 0;
+
+export function setServerTimeOffsetMs(offsetMs: number): void {
+  if (Number.isFinite(offsetMs)) {
+    serverTimeOffsetMs = Math.round(offsetMs);
+  }
+}
+
+export function getServerTimeOffsetMs(): number {
+  return serverTimeOffsetMs;
+}
+
+/** Returns current UTC timestamp adjusted by verified server clock offset */
+export function getServerNowMs(): number {
+  return Date.now() + serverTimeOffsetMs;
+}
+
+/**
+ * Lightweight HTTP Date-header clock calibration against the app's hosting server
+ * (zero Firestore quota cost). Corrects client clock skew even before login.
+ */
+export async function syncServerTimeFromHttpHeader(): Promise<number | null> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4000);
+  try {
+    const t0 = Date.now();
+    const res = await fetch(`${window.location.origin}/?_t=${t0}`, {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const t1 = Date.now();
+    const dateHeader = res.headers.get('date');
+    if (!dateHeader) return null;
+    const serverMs = Date.parse(dateHeader);
+    if (!Number.isFinite(serverMs)) return null;
+    const midpointClientMs = (t0 + t1) / 2;
+    const offset = serverMs - midpointClientMs;
+    setServerTimeOffsetMs(offset);
+    return offset;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * Returns YYYY-MM-DD strictly in IST (UTC+05:30) using UTC offset (`nowMs + 19800000`)
+ * rather than device local timezone settings so changing phone timezone/clock
+ * cannot bypass 24-hour check-in locks or reset Daily Missions early.
+ */
+export function getIstDateKey(nowMs: number = getServerNowMs()): string {
+  const istDate = new Date(nowMs + IST_OFFSET_MS);
+  const y = istDate.getUTCFullYear();
+  const m = String(istDate.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(istDate.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }
 
-export function getYesterdayIstDateKey(nowMs: number = Date.now()): string {
+export function getYesterdayIstDateKey(nowMs: number = getServerNowMs()): string {
   return getIstDateKey(nowMs - 86400 * 1000);
 }
 
 /** Returns exact UTC millisecond timestamp for 00:00:00 IST of the current IST day */
-export function getStartOfIstDayMs(nowMs: number = Date.now()): number {
-  const istEpochSec = Math.floor(nowMs / 1000) + IST_OFFSET_SEC;
+export function getStartOfIstDayMs(nowMs: number = getServerNowMs()): number {
+  const istEpochSec = Math.floor((nowMs + IST_OFFSET_MS) / 1000);
   const secondsIntoIstDay = ((istEpochSec % 86400) + 86400) % 86400;
   const startOfIstDayUtcSec = istEpochSec - secondsIntoIstDay - IST_OFFSET_SEC;
   return startOfIstDayUtcSec * 1000;

@@ -1,10 +1,12 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { Gift, CalendarCheck, Trophy, CheckCircle2, Sparkles } from 'lucide-react';
 import { ActivityState, Language, UserBet } from '../types/game';
 import {
   DAILY_CHECKIN_REWARDS,
+  DAILY_MISSIONS_CATALOG,
   formatINR,
   getIstDateKey,
+  getServerNowMs,
   getYesterdayIstDateKey,
   isBetWin,
   roundCurrency,
@@ -13,6 +15,7 @@ import {
 interface ActivityViewProps {
   activity: ActivityState;
   userBets: UserBet[];
+  nowMs?: number;
   language: Language;
   onClaimCheckIn: () => Promise<void> | void;
   onClaimMission: (
@@ -25,16 +28,21 @@ interface ActivityViewProps {
 export const ActivityView: React.FC<ActivityViewProps> = ({
   activity,
   userBets,
+  nowMs,
   onClaimCheckIn,
   onClaimMission,
 }) => {
   const [claimingCheckIn, setClaimingCheckIn] = useState(false);
   const [claimingMissionId, setClaimingMissionId] = useState<string | null>(null);
+  const checkInLockRef = useRef(false);
+  const missionLockRef = useRef(false);
 
-  const todayStr = getIstDateKey();
-  const yesterdayStr = getYesterdayIstDateKey();
+  const syncedNow = nowMs ?? getServerNowMs();
+  const todayStr = getIstDateKey(syncedNow);
+  const yesterdayStr = getYesterdayIstDateKey(syncedNow);
 
-  const alreadyCheckedIn = activity.lastCheckInDate === todayStr;
+  const alreadyCheckedIn =
+    Boolean(activity.lastCheckInDate) && activity.lastCheckInDate! >= todayStr;
   const streakIsActive =
     activity.lastCheckInDate === todayStr || activity.lastCheckInDate === yesterdayStr;
   const effectiveStreak = streakIsActive ? Math.min(Math.max(activity.checkInStreak, 0), 7) : 0;
@@ -70,51 +78,25 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     };
   }, [userBets, todayStr]);
 
-  const missions = [
-    {
-      id: 'first-bet',
-      title: 'Daily First Bet',
-      desc: 'Place at least 1 bet today in any WinGo timer',
-      progress: Math.min(todayBets, 1),
-      target: 1,
-      reward: 100,
-      unit: 'bets',
-    },
-    {
-      id: 'bet-5',
-      title: 'Active Predictor',
-      desc: 'Place 5 bets today across WinGo rounds',
-      progress: Math.min(todayBets, 5),
-      target: 5,
-      reward: 250,
-      unit: 'bets',
-    },
-    {
-      id: 'first-win',
-      title: 'Daily Victory Bonus',
-      desc: 'Win at least 1 WinGo round today',
-      progress: Math.min(todayWins, 1),
-      target: 1,
-      reward: 300,
-      unit: 'wins',
-    },
-    {
-      id: 'wager-1000',
-      title: 'High Roller Milestone',
-      desc: 'Reach ₹1,000 total wager volume today',
-      progress: Math.min(todayWager, 1000),
-      target: 1000,
-      reward: 500,
-      unit: '₹',
-    },
-  ];
+  const missions = DAILY_MISSIONS_CATALOG.map((def) => {
+    let progress = 0;
+    if (def.id === 'first_bet') progress = Math.min(todayBets, def.target);
+    else if (def.id === 'bet_5') progress = Math.min(todayBets, def.target);
+    else if (def.id === 'first_win') progress = Math.min(todayWins, def.target);
+    else if (def.id === 'wager_1000') progress = Math.min(todayWager, def.target);
+    return { ...def, progress };
+  });
+
+  const claimedTodayIds = activity.claimedMissions[todayStr] ?? [];
 
   const handleCheckInClick = async () => {
-    if (alreadyCheckedIn || claimingCheckIn) return;
+    if (alreadyCheckedIn || claimingCheckIn || checkInLockRef.current) return;
+    checkInLockRef.current = true;
     setClaimingCheckIn(true);
     try {
       await onClaimCheckIn();
     } finally {
+      checkInLockRef.current = false;
       setClaimingCheckIn(false);
     }
   };
@@ -124,11 +106,13 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     reward: number,
     title: string
   ) => {
-    if (claimingMissionId) return;
+    if (claimingMissionId || missionLockRef.current) return;
+    missionLockRef.current = true;
     setClaimingMissionId(missionId);
     try {
       await onClaimMission(missionId, reward, title);
     } finally {
+      missionLockRef.current = false;
       setClaimingMissionId(null);
     }
   };
@@ -247,8 +231,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
 
           <div className="space-y-3">
             {missions.map((m) => {
-              const dailyKey = `${todayStr}:${m.id}`;
-              const claimed = activity.claimedMissions.includes(dailyKey);
+              const claimed = claimedTodayIds.includes(m.id);
               const completed = m.progress >= m.target;
               const pct = Math.min(100, Math.round((m.progress / m.target) * 100));
               const isClaiming = claimingMissionId === m.id;

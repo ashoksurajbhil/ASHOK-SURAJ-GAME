@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { CheckCircle2, Info } from 'lucide-react';
+import { CheckCircle2, Info, RefreshCw, WifiOff } from 'lucide-react';
 import {
   BetSelection,
   ForcedResultsMap,
@@ -22,14 +22,20 @@ import {
   GAME_MODES,
   generateRoundResult,
   getPeriodInfoForTime,
+  getServerNowMs,
   INITIAL_BALANCE,
   INITIAL_MARQUEE_WINNERS,
   MODE_MAP,
   roundCurrency,
   seedInitialHistory,
+  syncServerTimeFromHttpHeader,
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
-import { signOutFirebaseAuth, testFirestoreConnection } from './firebase';
+import {
+  isPermissionDeniedError,
+  signOutFirebaseAuth,
+  testFirestoreConnection,
+} from './firebase';
 import {
   adjustUserBalanceInFirestore,
   bootstrapFirestoreDefaults,
@@ -38,6 +44,7 @@ import {
   claimMissionInFirestore,
   claimPromotionCommissionInFirestore,
   DEFAULT_SITE_CONFIG,
+  getAuthoritativeServerNowMs,
   loginUserFromFirestore,
   placeBetInFirestore,
   processPaymentRequestInFirestore,
@@ -47,6 +54,7 @@ import {
   rollRoundAndSettleInFirestore,
   saveGlobalSettingsInFirestore,
   setPeriodPresetInFirestore,
+  settleOverduePendingBetsInFirestore,
   submitPaymentRequestInFirestore,
   subscribeToBets,
   subscribeToGameState,
@@ -176,7 +184,7 @@ export default function App() {
   const [adminViewOpen, setAdminViewOpen] = useState<boolean>(false);
   const [navTab, setNavTab] = useState<NavTab>('home');
   const [activeMode, setActiveMode] = useState<GameModeId>('1m');
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => getServerNowMs());
   const [quickMultiplier, setQuickMultiplier] = useState<number>(1);
   const [betSelection, setBetSelection] = useState<BetSelection | null>(null);
   const [betSubmitting, setBetSubmitting] = useState<boolean>(false);
@@ -186,6 +194,9 @@ export default function App() {
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [firestoreRetryKey, setFirestoreRetryKey] = useState<number>(0);
+  const [connectionStatus, setConnectionStatus] = useState<
+    'connecting' | 'online' | 'offline' | 'permission-denied'
+  >('connecting');
 
   const firestoreConnectedRef = useRef<boolean>(false);
   const betTxLockRef = useRef<boolean>(false);
@@ -224,10 +235,10 @@ export default function App() {
   });
 
   const lastPeriodMapRef = useRef<Record<GameModeId, string>>({
-    '30s': getPeriodInfoForTime('30s', Date.now()).period,
-    '1m': getPeriodInfoForTime('1m', Date.now()).period,
-    '3m': getPeriodInfoForTime('3m', Date.now()).period,
-    '5m': getPeriodInfoForTime('5m', Date.now()).period,
+    '30s': getPeriodInfoForTime('30s', getServerNowMs()).period,
+    '1m': getPeriodInfoForTime('1m', getServerNowMs()).period,
+    '3m': getPeriodInfoForTime('3m', getServerNowMs()).period,
+    '5m': getPeriodInfoForTime('5m', getServerNowMs()).period,
   });
 
   /**
@@ -256,7 +267,7 @@ export default function App() {
       );
     }
 
-    const now = Date.now();
+    const now = getServerNowMs();
     setHistoryByMode((prev) => {
       const exclude = waitingPeriodRef.current[mode]
         ? new Set([waitingPeriodRef.current[mode]!])
@@ -306,18 +317,54 @@ export default function App() {
   }, [siteConfig.siteName]);
 
   // ============================================================================
-  // FIREBASE BOOTSTRAP + REAL-TIME onSnapshot LISTENERS
+  // FIREBASE BOOTSTRAP + REAL-TIME onSnapshot LISTENERS + OFFLINE/CLOCK RECOVERY
   // ============================================================================
   useEffect(() => {
     let active = true;
     const unsubs: Array<() => void> = [];
 
+    // Anti-freeze failsafe: NEVER let hydration splash hang indefinitely on dead networks
+    const hydrationFailsafe = window.setTimeout(() => {
+      if (active) {
+        setUsersLoaded(true);
+      }
+    }, 5500);
+
+    // Calibrate client clock offset against hosting server HTTP Date header immediately
+    void syncServerTimeFromHttpHeader().then((offset) => {
+      if (active && offset !== null) {
+        const synced = getServerNowMs();
+        setNowMs(synced);
+        for (const cfg of GAME_MODES) {
+          lastPeriodMapRef.current[cfg.id] = getPeriodInfoForTime(cfg.id, synced).period;
+        }
+      }
+    });
+
+    const handleSnapshotError = (err: unknown) => {
+      if (!active) return;
+      if (isPermissionDeniedError(err)) {
+        firestoreConnectedRef.current = false;
+        setConnectionStatus('permission-denied');
+        setUsersLoaded(true);
+        showToast(
+          'Firestore permission denied — check Security Rules in Firebase Console and tap Retry.',
+          'info'
+        );
+      } else {
+        setConnectionStatus('offline');
+        setUsersLoaded(true);
+      }
+    };
+
     (async () => {
+      setConnectionStatus('connecting');
       const conn = await testFirestoreConnection();
       if (!active) return;
 
       if (!conn.ok && conn.reason === 'permission-denied') {
         firestoreConnectedRef.current = false;
+        setConnectionStatus('permission-denied');
         setUsersLoaded(true);
         showToast(
           'Firestore permission denied — publish the updated Security Rules in Firebase Console (wingo-pro-119c1).',
@@ -326,18 +373,34 @@ export default function App() {
         return;
       }
 
+      if (!conn.ok && conn.reason === 'offline') {
+        firestoreConnectedRef.current = false;
+        setConnectionStatus('offline');
+        setUsersLoaded(true);
+        showToast(
+          'Network offline — live sync will resume automatically when your internet reconnects.',
+          'info'
+        );
+        return;
+      }
+
       firestoreConnectedRef.current = true;
+      setConnectionStatus('online');
 
       unsubs.push(
-        subscribeToUsers((list) => {
-          setUsers(list);
-          setUsersLoaded(true);
-        })
+        subscribeToUsers(
+          (list) => {
+            setUsers(list);
+            setUsersLoaded(true);
+            setConnectionStatus('online');
+          },
+          handleSnapshotError
+        )
       );
 
       unsubs.push(
         subscribeToGameState((histUpdate, forcedUpdate, presetsUpdate) => {
-          const now = Date.now();
+          const now = getServerNowMs();
 
           for (const cfg of GAME_MODES) {
             const m = cfg.id;
@@ -449,15 +512,37 @@ export default function App() {
     })();
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && !firestoreConnectedRef.current) {
-        setFirestoreRetryKey((k) => k + 1);
+      if (document.visibilityState === 'visible') {
+        void syncServerTimeFromHttpHeader();
+        if (!firestoreConnectedRef.current) {
+          setFirestoreRetryKey((k) => k + 1);
+        }
       }
     };
+    const handleOnline = () => {
+      showToast('Back online! Re-syncing live game & wallet data...', 'success');
+      void syncServerTimeFromHttpHeader();
+      setFirestoreRetryKey((k) => k + 1);
+    };
+    const handleOffline = () => {
+      firestoreConnectedRef.current = false;
+      setConnectionStatus('offline');
+      showToast(
+        'You are offline. Reconnecting automatically when internet returns.',
+        'info'
+      );
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     return () => {
       active = false;
+      window.clearTimeout(hydrationFailsafe);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       for (const unsub of unsubs) {
         unsub();
       }
@@ -495,17 +580,44 @@ export default function App() {
     }
 
     if (usersLoaded && session.currentUserMobile && !currentUser) {
+      if (connectionStatus === 'offline') {
+        // Stay calm while offline instead of erroneously wiping a valid session
+        return;
+      }
       setSession((prev) => ({ ...prev, currentUserMobile: null }));
       setAdminViewOpen(false);
       setBetSelection(null);
       setWalletModalMode(null);
+      showToast('Your session has expired. Please log in again.', 'info');
       return;
     }
 
     if (adminViewOpen && (!currentUser || currentUser.role !== 'admin')) {
       setAdminViewOpen(false);
     }
-  }, [currentUser, usersLoaded, session.currentUserMobile, adminViewOpen, showToast]);
+  }, [
+    currentUser,
+    usersLoaded,
+    session.currentUserMobile,
+    adminViewOpen,
+    connectionStatus,
+    showToast,
+  ]);
+
+  // Calibrate server time via Firestore serverTimestamp & recover any overdue pending bets
+  // (e.g. if player refreshed or lost internet right at 00:00)
+  const recoveredSessionRef = useRef<string>('');
+  useEffect(() => {
+    if (!currentUser || connectionStatus !== 'online') return;
+    const key = `${currentUser.mobile}:${firestoreRetryKey}`;
+    if (recoveredSessionRef.current === key) return;
+    recoveredSessionRef.current = key;
+
+    void getAuthoritativeServerNowMs(currentUser.mobile).then((serverNow) => {
+      setNowMs(serverNow);
+      void settleOverduePendingBetsInFirestore(currentUser.mobile, serverNow);
+    });
+  }, [currentUser, connectionStatus, firestoreRetryKey]);
 
   // Compute live period info for active mode
   const activePeriodInfo = useMemo(
@@ -567,10 +679,10 @@ export default function App() {
   // MASTER 1-SECOND MULTI-MODE CLOCK & ATOMIC FIRESTORE ROUND SETTLEMENT
   // ============================================================================
   useEffect(() => {
-    let lastWholeSecond = Math.floor(Date.now() / 1000);
+    let lastWholeSecond = Math.floor(getServerNowMs() / 1000);
 
     const interval = window.setInterval(() => {
-      const currentNow = Date.now();
+      const currentNow = getServerNowMs();
       const wholeSecond = Math.floor(currentNow / 1000);
       if (wholeSecond === lastWholeSecond) return;
       lastWholeSecond = wholeSecond;
@@ -651,7 +763,7 @@ export default function App() {
                   mode: cfg.id,
                   finishedPeriod: prevPeriod,
                   nextPeriod: info.period,
-                  nowMs: Date.now(),
+                  nowMs: getServerNowMs(),
                   currentUserMobile: currentUserMobileRef.current,
                 })
                   .then(({ roundResult }) => {
@@ -850,13 +962,13 @@ export default function App() {
         return;
       }
       if (computedTotal > liveUser.balance) {
-        showToast('Insufficient wallet balance.', 'info');
+        showToast('Insufficient wallet balance. Please deposit funds to continue.', 'info');
         return;
       }
 
-      const currentInfo = getPeriodInfoForTime(activeMode, Date.now());
+      const currentInfo = getPeriodInfoForTime(activeMode, getServerNowMs());
       if (currentInfo.timeLeft <= 5) {
-        showToast('Betting is locked for the final 5 seconds.', 'info');
+        showToast('Betting is locked during the final 5 seconds before 00:00.', 'info');
         setBetSelection(null);
         return;
       }
@@ -895,10 +1007,17 @@ export default function App() {
   );
 
   const handleSubmitPaymentRequest = useCallback(
-    async (payload: PaymentSubmitPayload): Promise<boolean> => {
-      if (paymentTxLockRef.current) return false;
+    async (
+      payload: PaymentSubmitPayload
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (paymentTxLockRef.current) {
+        return { ok: false, error: 'Submitting request, please wait...' };
+      }
       const mobile = currentUserMobileRef.current;
-      if (!mobile) return false;
+      if (!mobile) {
+        showToast('Your session has expired. Please log in again.', 'info');
+        return { ok: false, error: 'Your session has expired. Please log in again.' };
+      }
 
       paymentTxLockRef.current = true;
       try {
@@ -912,8 +1031,9 @@ export default function App() {
           upiId: payload.upiId,
         });
         if (!res.ok) {
-          showToast(res.error || 'Request failed.', 'info');
-          return false;
+          const errMsg = res.error || 'Request failed. Please try again.';
+          showToast(errMsg, 'info');
+          return { ok: false, error: errMsg };
         }
 
         soundEngine.playBetConfirm();
@@ -922,7 +1042,7 @@ export default function App() {
             ? `Deposit request of ${formatINR(payload.amount)} submitted (Pending Admin verification)`
             : `Withdraw request of ${formatINR(payload.amount)} submitted (Held pending Admin payout)`
         );
-        return true;
+        return { ok: true };
       } finally {
         paymentTxLockRef.current = false;
       }
@@ -1256,6 +1376,32 @@ export default function App() {
     </AnimatePresence>
   );
 
+  // Non-blocking Offline / Permission Recovery Strip (never freezes the app)
+  const connectionBanner =
+    connectionStatus === 'offline' || connectionStatus === 'permission-denied' ? (
+      <div className="bg-amber-500 text-slate-950 px-3.5 py-2 flex items-center justify-between gap-2 text-[11px] font-bold">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">
+            {connectionStatus === 'permission-denied'
+              ? 'Firestore rules need permission update'
+              : 'Offline — waiting to reconnect'}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            showToast('Retrying live Firestore connection...', 'info');
+            setFirestoreRetryKey((k) => k + 1);
+          }}
+          className="shrink-0 px-2.5 py-1 rounded-md bg-slate-950 text-white text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer active:scale-95"
+        >
+          <RefreshCw className="w-3 h-3" />
+          <span>Retry</span>
+        </button>
+      </div>
+    ) : null;
+
   // Brief hydration guard when restoring a saved session while Firestore snapshot loads
   if (session.currentUserMobile && !currentUser && !usersLoaded) {
     return (
@@ -1340,6 +1486,7 @@ export default function App() {
       {toastOverlay}
 
       <div className="relative w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] pb-20 overflow-x-hidden">
+        {connectionBanner}
         {/* TAB 1: HOME (WINGO GAME LOBBY) */}
         {navTab === 'home' && (
           <main>
@@ -1406,8 +1553,26 @@ export default function App() {
                 soundEngine.playClick();
                 setQuickMultiplier(m);
               }}
+              onLockedAttempt={(reason) => {
+                showToast(
+                  reason === 'waiting'
+                    ? 'Waiting for official result confirmation...'
+                    : 'Betting is locked during the final 5 seconds before 00:00.',
+                  'info'
+                );
+              }}
               onOpenBetSlip={(sel) => {
-                if (activePeriodInfo.timeLeft <= 5 || activeWaitingPeriod) return;
+                if (activeWaitingPeriod) {
+                  showToast('Waiting for official result confirmation...', 'info');
+                  return;
+                }
+                if (activePeriodInfo.timeLeft <= 5) {
+                  showToast(
+                    'Betting is locked during the final 5 seconds before 00:00.',
+                    'info'
+                  );
+                  return;
+                }
                 if (currentUser.status === 'blocked') {
                   showToast('Your account is blocked.', 'info');
                   return;
@@ -1434,6 +1599,7 @@ export default function App() {
           <ActivityView
             activity={currentUser.activity}
             userBets={currentUserBets}
+            nowMs={nowMs}
             language={session.preferences.language}
             onClaimCheckIn={handleClaimCheckIn}
             onClaimMission={handleClaimMission}

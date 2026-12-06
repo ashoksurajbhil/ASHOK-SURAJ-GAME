@@ -9,7 +9,9 @@ import {
   orderBy,
   query,
   runTransaction,
+  serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
 } from 'firebase/firestore';
@@ -23,6 +25,7 @@ import {
   OperationType,
   reportFirestoreError,
   syncFirebaseAuthPassword,
+  withTimeout,
 } from '../firebase';
 import {
   BankAccountDetails,
@@ -43,23 +46,29 @@ import {
 import {
   buildContinuousHistory,
   DAILY_CHECKIN_REWARDS,
+  DAILY_MISSIONS_CATALOG,
   evaluateBet,
   GAME_MODES,
   generateRoundResult,
   getColorsForNumber,
   getIstDateKey,
   getPeriodInfoForTime,
+  getServerNowMs,
   getSizeForNumber,
   getYesterdayIstDateKey,
   INITIAL_BALANCE,
   MIN_DEPOSIT_AMOUNT,
   MIN_WITHDRAW_AMOUNT,
   MODE_MAP,
+  normalizeClaimedMissionsMap,
+  normalizeMissionId,
   PLATFORM_FEE_RATE,
   REFERRAL_COMMISSION_RATE,
   REFERRAL_SIGNUP_BONUS,
   roundCurrency,
   seedInitialHistory,
+  setServerTimeOffsetMs,
+  syncServerTimeFromHttpHeader,
 } from '../utils/gameLogic';
 import {
   constantTimeEqual,
@@ -127,11 +136,15 @@ function normalizeUserDoc(
   const mobile = typeof data.mobile === 'string' && data.mobile ? data.mobile : docId;
   const blocked = data.blocked === true || data.status === 'blocked';
   const rawBal = typeof data.balance === 'number' ? data.balance : 0;
-  const activityRaw = (data.activity as UserAccount['activity']) ?? {
+  const activityRaw = (data.activity as Partial<UserAccount['activity']>) ?? {
     checkInStreak: 0,
     lastCheckInDate: null,
-    claimedMissions: [],
+    claimedMissions: {},
   };
+  const mergedClaimedMissions = normalizeClaimedMissionsMap(
+    activityRaw.claimedMissions,
+    data.claimedMissions
+  );
   const rawCommBal =
     typeof activityRaw.commissionBalance === 'number' &&
     Number.isFinite(activityRaw.commissionBalance)
@@ -175,7 +188,7 @@ function normalizeUserDoc(
     role: data.role === 'admin' ? 'admin' : 'user',
     status: blocked ? 'blocked' : 'active',
     balance: roundCurrency(Math.max(0, Number.isFinite(rawBal) ? rawBal : 0)),
-    createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : getServerNowMs(),
     activity: {
       checkInStreak:
         typeof activityRaw.checkInStreak === 'number' ? activityRaw.checkInStreak : 0,
@@ -183,9 +196,7 @@ function normalizeUserDoc(
         typeof activityRaw.lastCheckInDate === 'string'
           ? activityRaw.lastCheckInDate
           : null,
-      claimedMissions: Array.isArray(activityRaw.claimedMissions)
-        ? activityRaw.claimedMissions
-        : [],
+      claimedMissions: mergedClaimedMissions,
       commissionBalance: rawCommBal,
       totalCommissionEarned: rawTotalComm,
       commissionHistory: Array.isArray(activityRaw.commissionHistory)
@@ -197,6 +208,39 @@ function normalizeUserDoc(
         : {}),
     },
   };
+}
+
+/**
+ * Resolves true Google Cloud / server UTC time so changing a phone's local
+ * date or timezone CANNOT bypass 24-hour check-in locks or reset Daily Missions early.
+ * Uses Firestore `serverTimestamp()` on the user's own doc when logged in, falling
+ * back to HTTP Date header calibration if unavailable.
+ */
+export async function getAuthoritativeServerNowMs(mobile?: string): Promise<number> {
+  if (mobile && /^\d{10}$/.test(mobile)) {
+    try {
+      const userRef = doc(db, 'users', mobile);
+      const t0 = Date.now();
+      await withTimeout(
+        updateDoc(userRef, { lastServerPingAt: serverTimestamp() }),
+        4000
+      );
+      const snap = await withTimeout(getDoc(userRef), 4000);
+      const t1 = Date.now();
+      if (snap.exists()) {
+        const ping = snap.data()?.lastServerPingAt;
+        if (ping instanceof Timestamp) {
+          const serverMs = ping.toMillis();
+          setServerTimeOffsetMs(serverMs - (t0 + t1) / 2);
+          return serverMs;
+        }
+      }
+    } catch {
+      // Fall through to HTTP header calibration
+    }
+  }
+  await syncServerTimeFromHttpHeader();
+  return getServerNowMs();
 }
 
 function generateUniqueUidFromList(existingUsers: UserAccount[]): string {
@@ -235,10 +279,11 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
         blocked: false,
         balance: INITIAL_BALANCE,
         createdAt: now,
+        claimedMissions: {},
         activity: {
           checkInStreak: 0,
           lastCheckInDate: null,
-          claimedMissions: [],
+          claimedMissions: {},
         },
       });
     } else {
@@ -864,10 +909,11 @@ export async function registerUserInFirestore(params: {
         blocked: false,
         balance: safeBonus,
         createdAt: now,
+        claimedMissions: {},
         activity: {
           checkInStreak: 0,
           lastCheckInDate: null,
-          claimedMissions: [],
+          claimedMissions: {},
           commissionBalance: 0,
           totalCommissionEarned: 0,
           commissionHistory: [],
@@ -964,15 +1010,16 @@ export async function placeBetInFirestore(params: {
     return { error: 'Minimum bet amount is ₹1.' };
   }
 
-  // Enforce strict 5-second lock even at the Firestore service layer
-  const livePeriodInfo = getPeriodInfoForTime(mode, Date.now());
+  // Enforce strict 5-second lock using server-synced IST clock
+  const serverNow = getServerNowMs();
+  const livePeriodInfo = getPeriodInfoForTime(mode, serverNow);
   if (livePeriodInfo.timeLeft <= 5 || livePeriodInfo.period !== period) {
-    return { error: 'Betting is locked for the final 5 seconds of this round.' };
+    return { error: 'Betting is locked during the final 5 seconds before 00:00.' };
   }
 
   const fee = roundCurrency(totalAmount * PLATFORM_FEE_RATE);
   const contractAmount = roundCurrency(totalAmount - fee);
-  const now = Date.now();
+  const now = serverNow;
   const orderNumber = `WG${now}${Math.floor(100 + Math.random() * 900)}`;
   const betId = `bet-${now}-${Math.random().toString(36).slice(2, 7)}`;
 
@@ -982,14 +1029,15 @@ export async function placeBetInFirestore(params: {
     const txId = `tx-bet-${mobile}-${now}-${Math.random().toString(36).slice(2, 5)}`;
     const txRef = doc(db, 'transactions', txId);
 
-    const createdBet = await runTransaction(db, async (tx) => {
-      const userSnap = await tx.get(userRef);
-      if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
-      const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
-      if (user.status === 'blocked') throw new Error('USER_BLOCKED');
-      if (!Number.isFinite(user.balance) || totalAmount > user.balance) {
-        throw new Error('INSUFFICIENT_BALANCE');
-      }
+    const createdBet = await withTimeout(
+      runTransaction(db, async (tx) => {
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
+        const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
+        if (user.status === 'blocked') throw new Error('USER_BLOCKED');
+        if (!Number.isFinite(user.balance) || totalAmount > user.balance) {
+          throw new Error('INSUFFICIENT_BALANCE');
+        }
 
       // Check referrer before performing writes (all tx.get before tx.update/set)
       const referrerMobile =
@@ -1069,7 +1117,9 @@ export async function placeBetInFirestore(params: {
       }
 
       return newBet;
-    });
+    }),
+      12000
+    );
 
     return { bet: createdBet };
   } catch (error) {
@@ -1391,69 +1441,14 @@ export async function rollRoundAndSettleInFirestore(params: {
 
     for (const candidate of eligible) {
       try {
-        const settledOutcome = await runTransaction(db, async (tx) => {
-          // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
-          const betRef = doc(db, 'bets', candidate.id);
-          const betSnap = await tx.get(betRef);
-          if (!betSnap.exists()) return null;
-          const liveBet = betSnap.data() as UserBet;
-
-          // Strict double-payout lock: abort immediately if already settled
-          if (liveBet.status !== 'pending') {
-            return { settled: liveBet, freshlySettled: false, nickname: '' };
-          }
-
-          const betRoundResult =
-            historyLookup.get(liveBet.period) ??
-            generateRoundResult(mode, liveBet.period, nowMs);
-          const settled = evaluateBet(liveBet, betRoundResult);
-
-          const userRef = doc(db, 'users', liveBet.userId);
-          const winTxId = `tx-win-${liveBet.id}`;
-          const winTxRef = doc(db, 'transactions', winTxId);
-
-          const userSnap = settled.payout > 0 ? await tx.get(userRef) : null;
-          const winTxSnap = settled.payout > 0 ? await tx.get(winTxRef) : null;
-
-          // 2. ALL ATOMIC WRITES TOGETHER (bet status + user balance + payout ledger)
-          tx.update(betRef, {
-            status: settled.status,
-            payout: settled.payout,
-            netProfit: settled.netProfit,
-            resultNumber: settled.resultNumber,
-            resultColors: settled.resultColors,
-            resultSize: settled.resultSize,
-          });
-
-          let nickname = `Player_${liveBet.userId.slice(-4)}`;
-          if (
-            settled.payout > 0 &&
-            userSnap &&
-            userSnap.exists() &&
-            (!winTxSnap || !winTxSnap.exists())
-          ) {
-            const u = normalizeUserDoc(
-              userSnap.id,
-              userSnap.data() as Record<string, unknown>
-            );
-            nickname = u.nickname;
-            const nextBal = roundCurrency(u.balance + settled.payout);
-            tx.update(userRef, { balance: nextBal });
-
-            const winTx: FirestoreTransactionDoc = {
-              id: winTxId,
-              userId: liveBet.userId,
-              type: 'win',
-              amount: settled.payout,
-              balanceAfter: nextBal,
-              title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
-              subtitle: `Period ${liveBet.period} · Result ${betRoundResult.number}`,
-              timestamp: nowMs,
-            };
-            tx.set(winTxRef, winTx);
-          }
-
-          return { settled, freshlySettled: true, nickname };
+        const betRoundResult =
+          historyLookup.get(candidate.period) ??
+          generateRoundResult(mode, candidate.period, nowMs);
+        const settledOutcome = await settleSingleBetAtomically({
+          betId: candidate.id,
+          mode,
+          roundResult: betRoundResult,
+          nowMs,
         });
 
         if (settledOutcome) {
@@ -1518,6 +1513,175 @@ export async function rollRoundAndSettleInFirestore(params: {
         : null,
     winnerAnnouncements,
   };
+}
+
+/**
+ * Atomic single-payout bet settlement transaction:
+ * - Reads `bets/{betId}`, `users/{mobile}`, and deterministic `transactions/tx-win-{betId}`
+ *   strictly BEFORE any writes.
+ * - Verifies `betDoc.data().status === 'pending'` and `!winTxSnap.exists()` before crediting
+ *   winnings, guaranteeing a bet can NEVER be paid out twice across multiple tabs or refreshes.
+ */
+async function settleSingleBetAtomically(params: {
+  betId: string;
+  mode: GameModeId;
+  roundResult: RoundResult;
+  nowMs: number;
+}): Promise<{ settled: UserBet; freshlySettled: boolean; nickname: string } | null> {
+  const { betId, mode, roundResult, nowMs } = params;
+  return withTimeout(
+    runTransaction(db, async (tx) => {
+      // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
+      const betRef = doc(db, 'bets', betId);
+      const betSnap = await tx.get(betRef);
+      if (!betSnap.exists()) return null;
+      const liveBet = betSnap.data() as UserBet;
+
+      // Strict atomic single-payout guard: abort immediately if not pending
+      if (liveBet.status !== 'pending') {
+        return { settled: liveBet, freshlySettled: false, nickname: '' };
+      }
+
+      const settled = evaluateBet(liveBet, roundResult);
+      const userRef = doc(db, 'users', liveBet.userId);
+      const winTxId = `tx-win-${liveBet.id}`;
+      const winTxRef = doc(db, 'transactions', winTxId);
+
+      const userSnap = settled.payout > 0 ? await tx.get(userRef) : null;
+      const winTxSnap = settled.payout > 0 ? await tx.get(winTxRef) : null;
+
+      // 2. ALL ATOMIC WRITES TOGETHER (bet status + user balance + payout ledger)
+      tx.update(betRef, {
+        status: settled.status,
+        payout: settled.payout,
+        netProfit: settled.netProfit,
+        resultNumber: settled.resultNumber,
+        resultColors: settled.resultColors,
+        resultSize: settled.resultSize,
+        settledAt: nowMs,
+      });
+
+      let nickname = `Player_${liveBet.userId.slice(-4)}`;
+      if (
+        settled.payout > 0 &&
+        userSnap &&
+        userSnap.exists() &&
+        (!winTxSnap || !winTxSnap.exists())
+      ) {
+        const u = normalizeUserDoc(
+          userSnap.id,
+          userSnap.data() as Record<string, unknown>
+        );
+        nickname = u.nickname;
+        const nextBal = roundCurrency(u.balance + settled.payout);
+        tx.update(userRef, { balance: nextBal });
+
+        const winTx: FirestoreTransactionDoc = {
+          id: winTxId,
+          userId: liveBet.userId,
+          type: 'win',
+          amount: settled.payout,
+          balanceAfter: nextBal,
+          title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
+          subtitle: `Period ${liveBet.period} · Result ${roundResult.number}`,
+          timestamp: nowMs,
+        };
+        tx.set(winTxRef, winTx);
+      }
+
+      return { settled, freshlySettled: true, nickname };
+    }),
+    12000
+  );
+}
+
+/**
+ * Recovers and atomically settles any overdue `pending` bets for a player who refreshed
+ * or lost internet right at 00:00, using the exact same single-payout transaction guard.
+ */
+export async function settleOverduePendingBetsInFirestore(
+  mobile: string,
+  nowMs: number = getServerNowMs()
+): Promise<number> {
+  if (!mobile || !/^\d{10}$/.test(mobile)) return 0;
+  try {
+    const q = query(
+      collection(db, 'bets'),
+      where('userId', '==', mobile),
+      where('status', '==', 'pending'),
+      limit(40)
+    );
+    const snap = await withTimeout(getDocs(q), 8000);
+    if (snap.empty) return 0;
+
+    let settledCount = 0;
+    const roundCache = new Map<string, RoundResult>();
+
+    for (const d of snap.docs) {
+      const bet = d.data() as UserBet;
+      const mode: GameModeId =
+        bet.mode === '30s' || bet.mode === '1m' || bet.mode === '3m' || bet.mode === '5m'
+          ? bet.mode
+          : '1m';
+      const currentPeriod = getPeriodInfoForTime(mode, nowMs).period;
+      if (bet.period >= currentPeriod) continue; // Still running
+
+      let resolved = roundCache.get(bet.period) ?? null;
+      if (!resolved) {
+        // Prefer official immutable `rounds/{period}` doc
+        try {
+          const rSnap = await getDoc(doc(db, 'rounds', bet.period));
+          if (rSnap.exists()) {
+            resolved = normalizeStoredRound(
+              mode,
+              bet.period,
+              rSnap.data() as Partial<RoundResult>,
+              nowMs
+            );
+          }
+        } catch {
+          // Ignore if rounds collection not yet enabled
+        }
+        // Fallback to `gameState/{mode}.history`
+        if (!resolved) {
+          try {
+            const mSnap = await getDoc(doc(db, 'gameState', mode));
+            if (mSnap.exists()) {
+              const hist = (mSnap.data() as Partial<GameStateDoc>).history;
+              const match = Array.isArray(hist)
+                ? hist.find((r) => r.period === bet.period)
+                : undefined;
+              if (match) {
+                resolved = normalizeStoredRound(mode, bet.period, match, nowMs);
+              }
+            }
+          } catch {
+            // Fall through to deterministic fallback
+          }
+        }
+        if (!resolved) {
+          resolved = generateRoundResult(mode, bet.period, nowMs);
+        }
+        roundCache.set(bet.period, resolved);
+      }
+
+      try {
+        const res = await settleSingleBetAtomically({
+          betId: bet.id,
+          mode,
+          roundResult: resolved,
+          nowMs,
+        });
+        if (res?.freshlySettled) settledCount += 1;
+      } catch (err) {
+        reportFirestoreError(err, OperationType.UPDATE, `bets/${bet.id}`);
+      }
+    }
+    return settledCount;
+  } catch (err) {
+    reportFirestoreError(err, OperationType.LIST, 'bets');
+    return 0;
+  }
 }
 
 /**
@@ -1645,68 +1809,163 @@ export async function submitPaymentRequestInFirestore(params: {
     }
   }
 
-  const now = Date.now();
-  const reqId = `req-${now}-${Math.random().toString(36).slice(2, 6)}`;
+  const now = getServerNowMs();
+
+  // Duplicate 12-Digit UTR Prevention (Layer 1: query existing `transactions` + optional `used_utrs/{utr}`)
+  if (type === 'deposit') {
+    try {
+      const dupQ = query(
+        collection(db, 'transactions'),
+        where('reference', '==', reference),
+        limit(15)
+      );
+      const dupSnap = await withTimeout(getDocs(dupQ), 8000);
+      const hasExistingDeposit = dupSnap.docs.some((d) => {
+        const raw = d.data() as FirestoreTransactionDoc;
+        if (!raw.isPaymentRequest || raw.requestType === 'withdraw') return false;
+        return raw.requestStatus === 'pending' || raw.requestStatus === 'approved';
+      });
+      if (hasExistingDeposit) {
+        return { ok: false, error: 'This UTR number has already been submitted.' };
+      }
+    } catch (dupErr) {
+      reportFirestoreError(dupErr, OperationType.LIST, 'transactions');
+      return {
+        ok: false,
+        error: formatFriendlyFirebaseError(
+          dupErr,
+          'Could not verify UTR number. Please check your internet connection and retry.'
+        ),
+      };
+    }
+
+    // Optional dedicated `used_utrs/{utr}` check (safe try/catch if rules don't expose collection)
+    try {
+      const usedUtrSnap = await withTimeout(
+        getDoc(doc(db, 'used_utrs', reference)),
+        4000
+      );
+      if (usedUtrSnap.exists()) {
+        const status = usedUtrSnap.data()?.status;
+        if (status !== 'rejected') {
+          return { ok: false, error: 'This UTR number has already been submitted.' };
+        }
+      }
+    } catch {
+      // Non-fatal: primary atomic lock runs inside `transactions/dep-utr-{reference}` below
+    }
+  }
+
+  // Deterministic doc ID for deposits (`dep-utr-{12digitUTR}`) guarantees atomic race-free uniqueness
+  const reqId =
+    type === 'deposit'
+      ? `dep-utr-${reference}`
+      : `req-${now}-${Math.random().toString(36).slice(2, 6)}`;
 
   try {
-    await runTransaction(db, async (tx) => {
-      const userRef = doc(db, 'users', mobile);
-      const userSnap = await tx.get(userRef);
-      if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
-      const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
-      if (user.status === 'blocked') throw new Error('USER_BLOCKED');
+    await withTimeout(
+      runTransaction(db, async (tx) => {
+        // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
+        const userRef = doc(db, 'users', mobile);
+        const reqRef = doc(db, 'transactions', reqId);
+        const userSnap = await tx.get(userRef);
+        const existingReqSnap = type === 'deposit' ? await tx.get(reqRef) : null;
 
-      let balanceAfter = user.balance;
-      if (type === 'withdraw') {
-        if (amount > user.balance) throw new Error('INSUFFICIENT_BALANCE');
-        balanceAfter = roundCurrency(Math.max(0, user.balance - amount));
+        if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
+        const user = normalizeUserDoc(
+          userSnap.id,
+          userSnap.data() as Record<string, unknown>
+        );
+        if (user.status === 'blocked') throw new Error('USER_BLOCKED');
 
-        const nextActivity = {
-          ...user.activity,
-          ...(method === 'bank' && bankAccount ? { bankAccount } : {}),
-          ...(method === 'upi' && upiId ? { upiId: upiId.trim() } : {}),
-        };
-        tx.update(userRef, {
-          balance: balanceAfter,
-          activity: nextActivity,
-        });
+        // Duplicate 12-Digit UTR Prevention (Layer 2: Atomic Transaction Lock across concurrent tabs)
+        if (type === 'deposit' && existingReqSnap && existingReqSnap.exists()) {
+          const prevReq = existingReqSnap.data() as FirestoreTransactionDoc;
+          if (
+            prevReq.requestStatus === 'pending' ||
+            prevReq.requestStatus === 'approved' ||
+            !prevReq.requestStatus
+          ) {
+            throw new Error('DUPLICATE_UTR');
+          }
+        }
 
-        const holdTxId = `tx-wreq-${now}-${Math.random().toString(36).slice(2, 5)}`;
-        const holdTx: FirestoreTransactionDoc = {
-          id: holdTxId,
+        // 2. ALL ATOMIC WRITES TOGETHER
+        let balanceAfter = user.balance;
+        if (type === 'withdraw') {
+          if (amount > user.balance) throw new Error('INSUFFICIENT_BALANCE');
+          balanceAfter = roundCurrency(Math.max(0, user.balance - amount));
+
+          const nextActivity = {
+            ...user.activity,
+            ...(method === 'bank' && bankAccount ? { bankAccount } : {}),
+            ...(method === 'upi' && upiId ? { upiId: upiId.trim() } : {}),
+          };
+          tx.update(userRef, {
+            balance: balanceAfter,
+            activity: nextActivity,
+          });
+
+          const holdTxId = `tx-wreq-${now}-${Math.random().toString(36).slice(2, 5)}`;
+          const holdTx: FirestoreTransactionDoc = {
+            id: holdTxId,
+            userId: mobile,
+            type: 'withdraw',
+            amount: -amount,
+            balanceAfter,
+            title: 'Withdraw Request (Pending Hold)',
+            subtitle: reference,
+            timestamp: now,
+          };
+          tx.set(doc(db, 'transactions', holdTxId), holdTx);
+        }
+
+        const reqDoc: FirestoreTransactionDoc = {
+          id: reqId,
           userId: mobile,
-          type: 'withdraw',
-          amount: -amount,
+          userUid: user.uid,
+          userMobile: user.mobile,
+          type: type === 'deposit' ? 'deposit' : 'withdraw',
+          amount,
           balanceAfter,
-          title: 'Withdraw Request (Pending Hold)',
+          title: type === 'deposit' ? 'Deposit Request' : 'Withdraw Request',
           subtitle: reference,
           timestamp: now,
+          isPaymentRequest: true,
+          requestType: type,
+          requestStatus: 'pending',
+          method: type === 'deposit' ? 'upi' : method,
+          reference,
         };
-        tx.set(doc(db, 'transactions', holdTxId), holdTx);
-      }
+        tx.set(reqRef, reqDoc);
+      }),
+      12000
+    );
 
-      const reqDoc: FirestoreTransactionDoc = {
-        id: reqId,
-        userId: mobile,
-        userUid: user.uid,
-        userMobile: user.mobile,
-        type: type === 'deposit' ? 'deposit' : 'withdraw',
-        amount,
-        balanceAfter,
-        title: type === 'deposit' ? 'Deposit Request' : 'Withdraw Request',
-        subtitle: reference,
-        timestamp: now,
-        isPaymentRequest: true,
-        requestType: type,
-        requestStatus: 'pending',
-        method: type === 'deposit' ? 'upi' : method,
-        reference,
-      };
-      tx.set(doc(db, 'transactions', reqId), reqDoc);
-    });
+    // Best-effort mirror to `used_utrs/{utr}` (non-blocking if rules omit collection)
+    if (type === 'deposit') {
+      try {
+        await setDoc(doc(db, 'used_utrs', reference), {
+          utr: reference,
+          userId: mobile,
+          amount,
+          status: 'pending',
+          requestId: reqId,
+          createdAt: now,
+        });
+      } catch {
+        // Primary atomic uniqueness already enforced in `transactions/dep-utr-{reference}`
+      }
+    }
 
     return { ok: true };
   } catch (error) {
+    if (error instanceof Error && error.message === 'DUPLICATE_UTR') {
+      return { ok: false, error: 'This UTR number has already been submitted.' };
+    }
+    if (error instanceof Error && error.message === 'USER_NOT_FOUND') {
+      return { ok: false, error: 'Your session has expired. Please log in again.' };
+    }
     if (error instanceof Error && error.message === 'USER_BLOCKED') {
       return { ok: false, error: 'Your account is blocked.' };
     }
@@ -1876,6 +2135,10 @@ export async function processPaymentRequestInFirestore(
       tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
       return {
         ok: true,
+        utrToSync:
+          req.requestType === 'deposit' && req.reference && /^\d{12}$/.test(req.reference)
+            ? { utr: req.reference, status: nextStatus }
+            : undefined,
         toastText:
           req.requestType === 'deposit'
             ? `Rejected deposit request (₹${amt.toFixed(2)})`
@@ -1883,7 +2146,31 @@ export async function processPaymentRequestInFirestore(
       };
     });
 
-    return outcome;
+    // Keep optional `used_utrs/{utr}` status in sync if Admin approved or rejected a deposit
+    if (outcome.ok) {
+      const maybeUtr =
+        'utrToSync' in outcome && outcome.utrToSync
+          ? outcome.utrToSync
+          : requestId.startsWith('dep-utr-')
+          ? {
+              utr: requestId.slice('dep-utr-'.length),
+              status: action === 'approve' ? 'approved' : 'rejected',
+            }
+          : null;
+      if (maybeUtr && /^\d{12}$/.test(maybeUtr.utr)) {
+        try {
+          await setDoc(
+            doc(db, 'used_utrs', maybeUtr.utr),
+            { status: maybeUtr.status, processedAt: now },
+            { merge: true }
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    return { ok: outcome.ok, toastText: outcome.toastText, error: outcome.error };
   } catch (error) {
     if (error instanceof Error && error.message === 'UNAUTHORIZED_ADMIN') {
       return { ok: false, error: 'Unauthorized: Administrator access required.' };
@@ -1994,156 +2281,223 @@ export async function resetUserDemoBalanceInFirestore(
 export async function claimCheckInInFirestore(
   mobile: string
 ): Promise<{ ok: boolean; reward?: number; day?: number; error?: string }> {
-  const now = Date.now();
-  const todayStr = getIstDateKey(now);
-  const yesterdayStr = getYesterdayIstDateKey(now);
+  // Tamper-proof server-synced UTC -> IST date (`serverNow + 19800000`)
+  const serverNow = await getAuthoritativeServerNowMs(mobile);
+  const todayStr = getIstDateKey(serverNow);
+  const yesterdayStr = getYesterdayIstDateKey(serverNow);
+  const checkinTxId = `tx-checkin-${mobile}-${todayStr}`;
 
   try {
-    return await runTransaction(db, async (tx) => {
-      const userRef = doc(db, 'users', mobile);
-      const snap = await tx.get(userRef);
-      if (!snap.exists()) return { ok: false, error: 'Account not found.' };
-      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
-      if (u.activity.lastCheckInDate === todayStr) {
-        return { ok: false, error: 'Already checked in today.' };
-      }
+    return await withTimeout(
+      runTransaction(db, async (tx) => {
+        // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
+        const userRef = doc(db, 'users', mobile);
+        const checkinTxRef = doc(db, 'transactions', checkinTxId);
+        const snap = await tx.get(userRef);
+        const checkinTxSnap = await tx.get(checkinTxRef);
 
-      // Consecutive IST daily streak: continue if yesterday, otherwise restart at Day 1
-      const isConsecutive = u.activity.lastCheckInDate === yesterdayStr;
-      const nextStreak = isConsecutive
-        ? u.activity.checkInStreak >= 7
-          ? 1
-          : u.activity.checkInStreak + 1
-        : 1;
-      const reward = DAILY_CHECKIN_REWARDS[nextStreak - 1];
-      const nextBal = roundCurrency(u.balance + reward);
+        if (!snap.exists()) {
+          return { ok: false, error: 'Your session has expired. Please log in again.' };
+        }
+        const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+        if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
 
-      tx.update(userRef, {
-        balance: nextBal,
-        activity: {
-          ...u.activity,
-          checkInStreak: nextStreak,
-          lastCheckInDate: todayStr,
-        },
-      });
-      const txId = `tx-checkin-${mobile}-${todayStr}-${now}`;
-      const txDoc: FirestoreTransactionDoc = {
-        id: txId,
-        userId: mobile,
-        type: 'bonus',
-        amount: reward,
-        balanceAfter: nextBal,
-        title: `Day ${nextStreak} Attendance Bonus`,
-        subtitle: `Daily check-in (${todayStr})`,
-        timestamp: now,
-      };
-      tx.set(doc(db, 'transactions', txId), txDoc);
-      return { ok: true, reward, day: nextStreak };
-    });
+        // Block same-day or future-dated (clock-tampered) check-ins
+        if (
+          checkinTxSnap.exists() ||
+          (u.activity.lastCheckInDate && u.activity.lastCheckInDate >= todayStr)
+        ) {
+          return {
+            ok: false,
+            error: 'Already checked in today (IST). Come back tomorrow!',
+          };
+        }
+
+        // Consecutive IST daily streak: continue if yesterday, otherwise restart at Day 1
+        const isConsecutive = u.activity.lastCheckInDate === yesterdayStr;
+        const nextStreak = isConsecutive
+          ? u.activity.checkInStreak >= 7
+            ? 1
+            : u.activity.checkInStreak + 1
+          : 1;
+        const reward = DAILY_CHECKIN_REWARDS[nextStreak - 1];
+        const nextBal = roundCurrency(u.balance + reward);
+
+        // 2. ALL ATOMIC WRITES TOGETHER
+        tx.update(userRef, {
+          balance: nextBal,
+          lastCheckInServerAt: serverTimestamp(),
+          activity: {
+            ...u.activity,
+            checkInStreak: nextStreak,
+            lastCheckInDate: todayStr,
+          },
+        });
+        const txDoc: FirestoreTransactionDoc = {
+          id: checkinTxId,
+          userId: mobile,
+          type: 'bonus',
+          amount: reward,
+          balanceAfter: nextBal,
+          title: `Day ${nextStreak} Attendance Bonus`,
+          subtitle: `Daily check-in (${todayStr} IST)`,
+          timestamp: serverNow,
+        };
+        tx.set(checkinTxRef, txDoc);
+        return { ok: true, reward, day: nextStreak };
+      }),
+      12000
+    );
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return { ok: false, error: 'Could not claim check-in. Please retry.' };
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not claim check-in. Please check your internet connection and retry.'
+      ),
+    };
   }
 }
 
 export async function claimMissionInFirestore(
   mobile: string,
-  missionId: string,
-  reward: number,
-  title: string
-): Promise<{ ok: boolean; error?: string }> {
-  const now = Date.now();
-  const todayStr = getIstDateKey(now);
-  const dailyKey = `${todayStr}:${missionId}`;
-  const safeReward = roundCurrency(Math.max(0, reward));
-  if (!Number.isFinite(safeReward) || safeReward <= 0) {
-    return { ok: false, error: 'Invalid mission reward.' };
+  rawMissionId: string,
+  _clientReward: number,
+  fallbackTitle: string
+): Promise<{ ok: boolean; reward?: number; error?: string }> {
+  const canonicalId = normalizeMissionId(rawMissionId);
+  const catalogMission = DAILY_MISSIONS_CATALOG.find((m) => m.id === canonicalId);
+  if (!catalogMission) {
+    return { ok: false, error: 'Unknown daily mission.' };
   }
 
-  try {
-    return await runTransaction(db, async (tx) => {
-      const userRef = doc(db, 'users', mobile);
-      const snap = await tx.get(userRef);
-      if (!snap.exists()) return { ok: false, error: 'Account not found.' };
-      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
-      if (u.activity.claimedMissions.includes(dailyKey)) {
-        return { ok: false, error: 'Mission already claimed today.' };
-      }
+  // Always use authoritative catalog reward (never trust client-tampered reward amounts)
+  const safeReward = roundCurrency(catalogMission.reward);
+  const missionTitle = catalogMission.title || fallbackTitle;
 
-      const nextBal = roundCurrency(u.balance + safeReward);
-      const nextClaimed = [...u.activity.claimedMissions, dailyKey].slice(-40);
-      tx.update(userRef, {
-        balance: nextBal,
-        activity: {
-          ...u.activity,
-          claimedMissions: nextClaimed,
-        },
-      });
-      const txId = `tx-mission-${mobile}-${missionId}-${now}`;
-      const txDoc: FirestoreTransactionDoc = {
-        id: txId,
-        userId: mobile,
-        type: 'bonus',
-        amount: safeReward,
-        balanceAfter: nextBal,
-        title: `Daily Mission: ${title}`,
-        subtitle: `Milestone reward (${todayStr})`,
-        timestamp: now,
-      };
-      tx.set(doc(db, 'transactions', txId), txDoc);
-      return { ok: true };
-    });
+  // Tamper-proof server-synced UTC -> IST date (`serverNow + 19800000`)
+  const serverNow = await getAuthoritativeServerNowMs(mobile);
+  const todayStr = getIstDateKey(serverNow);
+  const missionTxId = `tx-mission-${mobile}-${todayStr}-${canonicalId}`;
+
+  try {
+    return await withTimeout(
+      runTransaction(db, async (tx) => {
+        // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
+        const userRef = doc(db, 'users', mobile);
+        const missionTxRef = doc(db, 'transactions', missionTxId);
+        const snap = await tx.get(userRef);
+        const missionTxSnap = await tx.get(missionTxRef);
+
+        if (!snap.exists()) {
+          return { ok: false, error: 'Your session has expired. Please log in again.' };
+        }
+        const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+        if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
+
+        const currentMap = normalizeClaimedMissionsMap(u.activity.claimedMissions);
+        const claimedToday = currentMap[todayStr] ?? [];
+        if (claimedToday.includes(canonicalId) || missionTxSnap.exists()) {
+          return { ok: false, error: 'Mission reward already claimed today (IST).' };
+        }
+
+        const nextBal = roundCurrency(u.balance + safeReward);
+        const nextMap = normalizeClaimedMissionsMap({
+          ...currentMap,
+          [todayStr]: [...claimedToday, canonicalId],
+        });
+
+        // 2. ALL ATOMIC WRITES TOGETHER (stores date-keyed `claimedMissions: { "YYYY-MM-DD": [...] }`)
+        tx.update(userRef, {
+          balance: nextBal,
+          claimedMissions: nextMap,
+          activity: {
+            ...u.activity,
+            claimedMissions: nextMap,
+          },
+        });
+        const txDoc: FirestoreTransactionDoc = {
+          id: missionTxId,
+          userId: mobile,
+          type: 'bonus',
+          amount: safeReward,
+          balanceAfter: nextBal,
+          title: `Daily Mission: ${missionTitle}`,
+          subtitle: `Milestone reward (${todayStr} IST)`,
+          timestamp: serverNow,
+        };
+        tx.set(missionTxRef, txDoc);
+        return { ok: true, reward: safeReward };
+      }),
+      12000
+    );
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return { ok: false, error: 'Could not claim mission reward.' };
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not claim mission reward. Please check your connection and retry.'
+      ),
+    };
   }
 }
 
 export async function claimPromotionCommissionInFirestore(
   mobile: string
 ): Promise<{ ok: boolean; amount?: number; error?: string }> {
-  const now = Date.now();
+  const now = getServerNowMs();
   try {
-    return await runTransaction(db, async (tx) => {
-      const userRef = doc(db, 'users', mobile);
-      const snap = await tx.get(userRef);
-      if (!snap.exists()) return { ok: false, error: 'Account not found.' };
-      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
+    return await withTimeout(
+      runTransaction(db, async (tx) => {
+        const userRef = doc(db, 'users', mobile);
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) {
+          return { ok: false, error: 'Your session has expired. Please log in again.' };
+        }
+        const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+        if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
 
-      const claimable = roundCurrency(u.activity.commissionBalance ?? 0);
-      if (!Number.isFinite(claimable) || claimable < 1) {
-        return { ok: false, error: 'Minimum ₹1.00 commission required to transfer.' };
-      }
+        const claimable = roundCurrency(u.activity.commissionBalance ?? 0);
+        if (!Number.isFinite(claimable) || claimable < 1) {
+          return { ok: false, error: 'Minimum ₹1.00 commission required to transfer.' };
+        }
 
-      const nextBal = roundCurrency(u.balance + claimable);
-      tx.update(userRef, {
-        balance: nextBal,
-        activity: {
-          ...u.activity,
-          commissionBalance: 0,
-        },
-      });
+        const nextBal = roundCurrency(u.balance + claimable);
+        tx.update(userRef, {
+          balance: nextBal,
+          activity: {
+            ...u.activity,
+            commissionBalance: 0,
+          },
+        });
 
-      const txId = `tx-promo-${mobile}-${now}`;
-      const txDoc: FirestoreTransactionDoc = {
-        id: txId,
-        userId: mobile,
-        type: 'bonus',
-        amount: claimable,
-        balanceAfter: nextBal,
-        title: 'Promotion Commission Transfer',
-        subtitle: 'Transferred from Referral Wallet to Main Wallet',
-        timestamp: now,
-      };
-      tx.set(doc(db, 'transactions', txId), txDoc);
-      return { ok: true, amount: claimable };
-    });
+        const txId = `tx-promo-${mobile}-${now}`;
+        const txDoc: FirestoreTransactionDoc = {
+          id: txId,
+          userId: mobile,
+          type: 'bonus',
+          amount: claimable,
+          balanceAfter: nextBal,
+          title: 'Promotion Commission Transfer',
+          subtitle: 'Transferred from Referral Wallet to Main Wallet',
+          timestamp: now,
+        };
+        tx.set(doc(db, 'transactions', txId), txDoc);
+        return { ok: true, amount: claimable };
+      }),
+      12000
+    );
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return { ok: false, error: 'Could not transfer commission right now.' };
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not transfer commission right now. Please retry.'
+      ),
+    };
   }
 }
 
@@ -2198,10 +2552,11 @@ export async function resetGameAndWalletDefaultsInFirestore(
       if (!snap.exists()) return;
       tx.update(userRef, {
         balance: INITIAL_BALANCE,
+        claimedMissions: {},
         activity: {
           checkInStreak: 0,
           lastCheckInDate: null,
-          claimedMissions: [],
+          claimedMissions: {},
           commissionBalance: 0,
           totalCommissionEarned: 0,
           commissionHistory: [],

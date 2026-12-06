@@ -72,10 +72,35 @@ export function formatFriendlyFirebaseError(
   if (code === 'permission-denied' || isPermissionDeniedError(error)) {
     return 'Firestore permission denied. Please check your Firebase Security Rules.';
   }
-  if (code === 'deadline-exceeded') {
-    return 'Request timed out. Please check your connection and retry.';
+  if (code === 'deadline-exceeded' || msg.includes('timed out') || msg.includes('timeout')) {
+    return 'Request timed out. Please check your internet connection and retry.';
   }
   return fallback;
+}
+
+/**
+ * Guarantees an async Firebase/network call settles within `timeoutMs` so
+ * UI buttons and loading spinners can NEVER freeze indefinitely on poor mobile networks.
+ */
+export function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 12000,
+  timeoutMessage = 'Request timed out. Please check your internet connection and retry.'
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      });
+  });
 }
 
 let authInitPromise: Promise<boolean> | null = null;
@@ -253,15 +278,32 @@ export function handleFirestoreError(
 
 export async function testFirestoreConnection(): Promise<{
   ok: boolean;
-  reason?: string;
+  reason?: 'offline' | 'permission-denied';
 }> {
-  await ensureFirebaseAuthSession();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, reason: 'offline' };
+  }
   try {
-    await getDocFromServer(doc(db, 'settings', 'global'));
+    await withTimeout(ensureFirebaseAuthSession(), 4000);
+  } catch {
+    // Continue to Firestore check
+  }
+  try {
+    await withTimeout(
+      getDocFromServer(doc(db, 'settings', 'global')),
+      6000,
+      'the client is offline'
+    );
     return { ok: true };
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('the client is offline')) {
+    const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+    if (
+      msg.includes('the client is offline') ||
+      msg.includes('offline') ||
+      msg.includes('unavailable') ||
+      msg.includes('timed out') ||
+      msg.includes('network')
+    ) {
       console.warn(
         'Firestore offline: Please check your Firebase configuration or internet connection.'
       );

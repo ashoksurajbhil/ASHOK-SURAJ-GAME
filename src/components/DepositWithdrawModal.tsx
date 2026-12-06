@@ -35,7 +35,9 @@ interface DepositWithdrawModalProps {
   savedBankAccount?: BankAccountDetails;
   savedUpiId?: string;
   onClose: () => void;
-  onSubmitRequest: (payload: PaymentSubmitPayload) => Promise<boolean>;
+  onSubmitRequest: (
+    payload: PaymentSubmitPayload
+  ) => Promise<boolean | { ok: boolean; error?: string }>;
   onCopy: (text: string, label: string) => void;
 }
 
@@ -62,6 +64,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [customQrFailed, setCustomQrFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const submitLockRef = useRef(false);
 
   const isDeposit = mode === 'deposit';
@@ -80,6 +83,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
       setWithdrawMethod(savedBankAccount && !savedUpiId ? 'bank' : 'upi');
       setCustomQrFailed(false);
       setSubmitting(false);
+      setSubmitError(null);
       submitLockRef.current = false;
     }
   }, [mode, savedBankAccount, savedUpiId]);
@@ -177,10 +181,14 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
 
     submitLockRef.current = true;
     setSubmitting(true);
+    setSubmitError(null);
     try {
-      const ok = await onSubmitRequest(payload);
+      const result = await onSubmitRequest(payload);
+      const ok = typeof result === 'boolean' ? result : result.ok;
       if (ok) {
         onClose();
+      } else if (typeof result === 'object' && result.error) {
+        setSubmitError(result.error);
       }
     } finally {
       submitLockRef.current = false;
@@ -408,9 +416,10 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                     required
                     placeholder="Enter 12-digit UTR e.g. 432198765432"
                     value={cleanUtr}
-                    onChange={(e) =>
-                      setUtr(e.target.value.replace(/\D/g, '').slice(0, 12))
-                    }
+                    onChange={(e) => {
+                      setSubmitError(null);
+                      setUtr(e.target.value.replace(/\D/g, '').slice(0, 12));
+                    }}
                     className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-bold tracking-wider text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-400"
                   />
                 </div>
@@ -513,6 +522,13 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                   <span>
                     Minimum {isDeposit ? 'deposit' : 'withdrawal'} amount is ₹{minAmount}.
                   </span>
+                </div>
+              )}
+
+              {submitError && (
+                <div className="flex items-start gap-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{submitError}</span>
                 </div>
               )}
 
