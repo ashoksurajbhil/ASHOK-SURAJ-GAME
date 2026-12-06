@@ -32,14 +32,17 @@ import {
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
 import {
+  authEmailToMobile,
   isPermissionDeniedError,
   signOutFirebaseAuth,
+  subscribeToFirebaseAuthState,
   testFirestoreConnection,
 } from './firebase';
 import {
   adjustUserBalanceInFirestore,
   bootstrapFirestoreDefaults,
   changeAdminPasswordInFirestore,
+  changeUserPasswordInFirestore,
   claimCheckInInFirestore,
   claimMissionInFirestore,
   claimPromotionCommissionInFirestore,
@@ -65,6 +68,7 @@ import {
   subscribeToUsers,
   toggleUserBlockedInFirestore,
   updateUserNicknameInFirestore,
+  verifyAdminRoleInFirestore,
 } from './services/firestoreSync';
 import { AuthScreen } from './components/AuthScreen';
 import { AdminPanel } from './components/AdminPanel';
@@ -201,6 +205,12 @@ export default function App() {
   const firestoreConnectedRef = useRef<boolean>(false);
   const betTxLockRef = useRef<boolean>(false);
   const paymentTxLockRef = useRef<boolean>(false);
+  const checkInTxLockRef = useRef<boolean>(false);
+  const missionTxLockRef = useRef<boolean>(false);
+  const commissionTxLockRef = useRef<boolean>(false);
+  const overdueSettleLockRef = useRef<boolean>(false);
+  const lastOverdueSettleAtRef = useRef<number>(0);
+  const adminOpenLockRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
@@ -604,8 +614,63 @@ export default function App() {
     showToast,
   ]);
 
+  // Synchronize Firebase Auth state (`onAuthStateChanged`) with active player session
+  useEffect(() => {
+    const unsub = subscribeToFirebaseAuthState((fbUser) => {
+      if (!fbUser || fbUser.isAnonymous) return;
+      const authMobile = authEmailToMobile(fbUser.email);
+      if (authMobile && !currentUserMobileRef.current) {
+        setSession((prev) =>
+          prev.currentUserMobile ? prev : { ...prev, currentUserMobile: authMobile }
+        );
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Deduplicated overdue pending-bet settlement runner (login, refresh, tab resume, Home, My History)
+  const triggerOverdueSettlement = useCallback(
+    async (force = false, explicitNowMs?: number) => {
+      const mobile = currentUserMobileRef.current;
+      if (!mobile || !firestoreConnectedRef.current) return;
+      if (overdueSettleLockRef.current) return;
+
+      const now = Date.now();
+      if (!force && now - lastOverdueSettleAtRef.current < 3000) return;
+
+      overdueSettleLockRef.current = true;
+      lastOverdueSettleAtRef.current = now;
+      try {
+        const res = await settleOverduePendingBetsInFirestore(
+          mobile,
+          explicitNowMs ?? getServerNowMs()
+        );
+        if (res.settledCount > 0) {
+          if (res.totalPayout > 0) {
+            soundEngine.playWin();
+            showToast(
+              `Settled ${res.settledCount} pending bet${
+                res.settledCount > 1 ? 's' : ''
+              } · +${formatINR(res.totalPayout)} credited to wallet!`
+            );
+          } else {
+            showToast(
+              `Settled ${res.settledCount} completed pending bet${
+                res.settledCount > 1 ? 's' : ''
+              }.`,
+              'info'
+            );
+          }
+        }
+      } finally {
+        overdueSettleLockRef.current = false;
+      }
+    },
+    [showToast]
+  );
+
   // Calibrate server time via Firestore serverTimestamp & recover any overdue pending bets
-  // (e.g. if player refreshed or lost internet right at 00:00)
+  // (e.g. if player logged out, refreshed, closed the app, or lost internet before 00:00)
   const recoveredSessionRef = useRef<string>('');
   useEffect(() => {
     if (!currentUser || connectionStatus !== 'online') return;
@@ -615,9 +680,35 @@ export default function App() {
 
     void getAuthoritativeServerNowMs(currentUser.mobile).then((serverNow) => {
       setNowMs(serverNow);
-      void settleOverduePendingBetsInFirestore(currentUser.mobile, serverNow);
+      void triggerOverdueSettlement(true, serverNow);
     });
-  }, [currentUser, connectionStatus, firestoreRetryKey]);
+  }, [currentUser, connectionStatus, firestoreRetryKey, triggerOverdueSettlement]);
+
+  // Also auto-settle overdue pending bets when returning to the app/tab
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && currentUserMobileRef.current) {
+        void triggerOverdueSettlement(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [triggerOverdueSettlement]);
+
+  // Auto-settle if the user opens Home while any of their pending bets belong to an ended period
+  useEffect(() => {
+    if (!currentUser || navTab !== 'home' || connectionStatus !== 'online') return;
+    const serverNow = getServerNowMs();
+    const hasOverduePending = allBets.some(
+      (b) =>
+        b.userId === currentUser.mobile &&
+        b.status === 'pending' &&
+        b.period < getPeriodInfoForTime(b.mode, serverNow).period
+    );
+    if (hasOverduePending) {
+      void triggerOverdueSettlement(false, serverNow);
+    }
+  }, [currentUser, navTab, connectionStatus, allBets, triggerOverdueSettlement]);
 
   // Compute live period info for active mode
   const activePeriodInfo = useMemo(
@@ -811,7 +902,7 @@ export default function App() {
         if (!conn.ok && conn.reason === 'permission-denied') {
           return {
             error:
-              'Firestore permission denied. Please publish the updated Firestore Security Rules in Firebase Console (wingo-pro-119c1) and try again.',
+              'Unable to access your account right now. Please try again shortly or contact support.',
             countAsFailure: false,
           };
         }
@@ -821,7 +912,7 @@ export default function App() {
       const res = await loginUserFromFirestore(mobile, password);
       if (res.error || !res.user) {
         return {
-          error: res.error || 'Login failed.',
+          error: res.error || 'Login failed. Please check your credentials.',
           countAsFailure: res.countAsFailure,
         };
       }
@@ -861,7 +952,7 @@ export default function App() {
       if (!firestoreConnectedRef.current) {
         const conn = await testFirestoreConnection();
         if (!conn.ok && conn.reason === 'permission-denied') {
-          return 'Firestore permission denied. Please publish the updated Firestore Security Rules in Firebase Console (wingo-pro-119c1) and try again.';
+          return 'Registration is temporarily unavailable. Please try again shortly or contact support.';
         }
         setFirestoreRetryKey((k) => k + 1);
       }
@@ -1061,45 +1152,65 @@ export default function App() {
   }, [showToast]);
 
   const handleClaimCheckIn = useCallback(async () => {
+    if (checkInTxLockRef.current) return;
     const mobile = currentUserMobileRef.current;
     if (!mobile) return;
-    const res = await claimCheckInInFirestore(mobile);
-    if (res.ok && res.reward) {
-      soundEngine.playWin();
-      showToast(
-        `Day ${res.day} Check-in claimed! +${formatINR(res.reward)} added to wallet`
-      );
-    } else if (res.error) {
-      showToast(res.error, 'info');
+    checkInTxLockRef.current = true;
+    try {
+      const res = await claimCheckInInFirestore(mobile);
+      if (res.ok && res.reward) {
+        soundEngine.playWin();
+        showToast(
+          `Day ${res.day} Check-in claimed! +${formatINR(res.reward)} added to wallet`
+        );
+      } else if (res.error) {
+        showToast(res.error, 'info');
+      }
+    } finally {
+      checkInTxLockRef.current = false;
     }
   }, [showToast]);
 
   const handleClaimMission = useCallback(
     async (missionId: string, reward: number, title: string) => {
+      if (missionTxLockRef.current) return;
       const mobile = currentUserMobileRef.current;
       if (!mobile) return;
-      const res = await claimMissionInFirestore(mobile, missionId, reward, title);
-      if (res.ok) {
-        soundEngine.playWin();
-        showToast(`Daily mission claimed! +${formatINR(reward)} added to wallet`);
-      } else if (res.error) {
-        showToast(res.error, 'info');
+      missionTxLockRef.current = true;
+      try {
+        const res = await claimMissionInFirestore(mobile, missionId, reward, title);
+        if (res.ok) {
+          soundEngine.playWin();
+          showToast(
+            `Daily mission claimed! +${formatINR(res.reward ?? reward)} added to wallet`
+          );
+        } else if (res.error) {
+          showToast(res.error, 'info');
+        }
+      } finally {
+        missionTxLockRef.current = false;
       }
     },
     [showToast]
   );
 
   const handleClaimCommission = useCallback(async () => {
+    if (commissionTxLockRef.current) return;
     const mobile = currentUserMobileRef.current;
     if (!mobile) return;
-    const res = await claimPromotionCommissionInFirestore(mobile);
-    if (res.ok && res.amount) {
-      soundEngine.playWin();
-      showToast(
-        `Transferred ${formatINR(res.amount)} commission to your Main Wallet!`
-      );
-    } else if (res.error) {
-      showToast(res.error, 'info');
+    commissionTxLockRef.current = true;
+    try {
+      const res = await claimPromotionCommissionInFirestore(mobile);
+      if (res.ok && res.amount) {
+        soundEngine.playWin();
+        showToast(
+          `Transferred ${formatINR(res.amount)} commission to your Main Wallet!`
+        );
+      } else if (res.error) {
+        showToast(res.error, 'info');
+      }
+    } finally {
+      commissionTxLockRef.current = false;
     }
   }, [showToast]);
 
@@ -1129,12 +1240,14 @@ export default function App() {
       number: number | null;
       isCurrentPeriod: boolean;
     }): Promise<boolean> => {
-      if (!getVerifiedAdminMobile()) return false;
+      const adminMobile = getVerifiedAdminMobile();
+      if (!adminMobile) return false;
       const ok = await setPeriodPresetInFirestore({
         mode,
         periodId,
         number,
         isCurrentPeriod,
+        adminMobile,
       });
       if (!ok) {
         showToast('Could not save result lock in Firebase. Please retry.', 'info');
@@ -1154,8 +1267,9 @@ export default function App() {
 
   const handleAdjustUserBalance = useCallback(
     async (mobile: string, delta: number) => {
-      if (!getVerifiedAdminMobile()) return;
-      const res = await adjustUserBalanceInFirestore(mobile, delta);
+      const adminMobile = getVerifiedAdminMobile();
+      if (!adminMobile) return;
+      const res = await adjustUserBalanceInFirestore(mobile, delta, adminMobile);
       if (!res) {
         showToast('Could not adjust user balance. Please retry.', 'info');
         return;
@@ -1174,7 +1288,7 @@ export default function App() {
     async (mobile: string) => {
       const adminMobile = getVerifiedAdminMobile();
       if (!adminMobile || mobile === adminMobile) return;
-      const res = await toggleUserBlockedInFirestore(mobile);
+      const res = await toggleUserBlockedInFirestore(mobile, adminMobile);
       if (!res) {
         showToast('Could not update user status. Please retry.', 'info');
         return;
@@ -1211,10 +1325,11 @@ export default function App() {
 
   const handleSaveSiteConfig = useCallback(
     async (config: SiteConfig): Promise<{ ok: boolean; error?: string }> => {
-      if (!getVerifiedAdminMobile()) {
+      const adminMobile = getVerifiedAdminMobile();
+      if (!adminMobile) {
         return { ok: false, error: 'Unauthorized: admin access required.' };
       }
-      const res = await saveGlobalSettingsInFirestore(config);
+      const res = await saveGlobalSettingsInFirestore(config, adminMobile);
       if (res.ok) {
         soundEngine.playBetConfirm();
         showToast('Global UPI/QR & platform settings synced to Firebase!');
@@ -1271,6 +1386,32 @@ export default function App() {
       },
     }));
   }, []);
+
+  const handleChangeUserPassword = useCallback(
+    async ({
+      currentPassword,
+      newPassword,
+    }: {
+      currentPassword: string;
+      newPassword: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const mobile = currentUserMobileRef.current;
+      if (!mobile) {
+        return { ok: false, error: 'Your session has expired. Please log in again.' };
+      }
+      const res = await changeUserPasswordInFirestore({
+        mobile,
+        currentPassword,
+        newPassword,
+      });
+      if (res.ok) {
+        soundEngine.playBetConfirm();
+        showToast('Password updated successfully!');
+      }
+      return res;
+    },
+    [showToast]
+  );
 
   const handleUpdateNickname = useCallback(
     async (nickname: string) => {
@@ -1384,7 +1525,7 @@ export default function App() {
           <WifiOff className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">
             {connectionStatus === 'permission-denied'
-              ? 'Firestore rules need permission update'
+              ? 'Connection restricted — tap Retry to reconnect'
               : 'Offline — waiting to reconnect'}
           </span>
         </div>
@@ -1590,6 +1731,9 @@ export default function App() {
               waitingPeriod={activeWaitingPeriod}
               userBets={currentUserBets}
               language={session.preferences.language}
+              onOpenMyHistory={() => {
+                void triggerOverdueSettlement(true);
+              }}
             />
           </main>
         )}
@@ -1645,11 +1789,25 @@ export default function App() {
             userBets={currentUserBets}
             onUpdateSettings={handleUpdatePreferences}
             onUpdateNickname={handleUpdateNickname}
+            onChangePassword={handleChangeUserPassword}
             onCopy={handleCopy}
             onOpenRules={() => setHowToPlayOpen(true)}
-            onOpenAdminPanel={() => {
-              soundEngine.playClick();
-              setAdminViewOpen(true);
+            onOpenAdminPanel={async () => {
+              if (adminOpenLockRef.current) return;
+              adminOpenLockRef.current = true;
+              try {
+                const isVerifiedAdmin = await verifyAdminRoleInFirestore(
+                  currentUser.mobile
+                );
+                if (!isVerifiedAdmin) {
+                  showToast('Unauthorized: verified admin privileges required.', 'info');
+                  return;
+                }
+                soundEngine.playClick();
+                setAdminViewOpen(true);
+              } finally {
+                adminOpenLockRef.current = false;
+              }
             }}
             onLogout={handleLogout}
             onClearAllData={handleClearAllData}

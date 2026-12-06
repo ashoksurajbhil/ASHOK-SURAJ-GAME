@@ -570,6 +570,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </form>
             )}
           </div>
+
+          {/* Compact 18+ & Responsible Gaming / Terms Notice */}
+          <div className="mt-4 bg-white/80 border border-slate-200/80 rounded-2xl px-3.5 py-3 flex items-start gap-2.5">
+            <span className="shrink-0 w-7 h-7 rounded-full bg-red-600 text-white font-mono-num text-[11px] font-black flex items-center justify-center">
+              18+
+            </span>
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              <span className="font-extrabold text-slate-800">
+                18+ Only · Responsible Gaming:
+              </span>{' '}
+              By logging in or registering, you confirm you are at least 18 years old and
+              agree to our Platform Terms & Privacy Policy. Please play responsibly.
+            </p>
+          </div>
         </div>
       </div>
     </div>

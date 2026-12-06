@@ -6,6 +6,7 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   AlertCircle,
+  Check,
   Copy,
   Clock,
   Landmark,
@@ -63,14 +64,37 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
   const [ifsc, setIfsc] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [customQrFailed, setCustomQrFailed] = useState(false);
+  const [upiCopied, setUpiCopied] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const submitLockRef = useRef(false);
 
   const isDeposit = mode === 'deposit';
-  const adminUpi = siteConfig.upiId || 'ashoksurajgame.pay@okaxis';
-  const adminUpiName = siteConfig.upiName || siteConfig.siteName || 'ASHOK SURAJ GAME';
-  const customQrUrl = (siteConfig.upiQrUrl ?? '').trim();
+  const adminUpi = (siteConfig.upiId || 'ashoksurajgame.pay@okaxis').trim();
+  const adminUpiName = (
+    siteConfig.upiName ||
+    siteConfig.siteName ||
+    'ASHOK SURAJ GAME'
+  ).trim();
+
+  // Only allow safe http(s) or relative image URLs for Admin custom QR
+  const rawQrUrl = (siteConfig.upiQrUrl ?? '').trim();
+  const customQrUrl = (() => {
+    if (!rawQrUrl) return '';
+    if (rawQrUrl.startsWith('/') && !rawQrUrl.startsWith('//')) return rawQrUrl;
+    try {
+      const parsed = new URL(rawQrUrl);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+        ? parsed.toString()
+        : '';
+    } catch {
+      return '';
+    }
+  })();
+
+  useEffect(() => {
+    setCustomQrFailed(false);
+  }, [customQrUrl]);
 
   useEffect(() => {
     if (mode) {
@@ -82,6 +106,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
       setIfsc(savedBankAccount?.ifsc ?? '');
       setWithdrawMethod(savedBankAccount && !savedUpiId ? 'bank' : 'upi');
       setCustomQrFailed(false);
+      setUpiCopied(false);
       setSubmitting(false);
       setSubmitError(null);
       submitLockRef.current = false;
@@ -95,7 +120,7 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
       : 0;
   const safeBalance = Number.isFinite(balance) ? Math.max(0, balance) : 0;
 
-  // Generate live scannable UPI QR code matching Admin UPI ID & selected deposit amount
+  // Generate crisp scannable UPI QR code directly from Admin UPI ID & selected deposit amount
   useEffect(() => {
     if (!isDeposit || !mode) return;
     let cancelled = false;
@@ -105,8 +130,9 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
     )}&am=${qrAmt}&cu=INR`;
 
     QRCode.toDataURL(upiUri, {
-      width: 176,
-      margin: 1,
+      width: 280,
+      margin: 2,
+      errorCorrectionLevel: 'M',
       color: { dark: '#111827', light: '#FFFFFF' },
     })
       .then((url) => {
@@ -275,31 +301,49 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => onCopy(adminUpi, 'UPI ID')}
+                      onClick={() => {
+                        onCopy(adminUpi, 'UPI ID');
+                        setUpiCopied(true);
+                        window.setTimeout(() => setUpiCopied(false), 1800);
+                      }}
                       className="shrink-0 h-8 px-2.5 rounded-lg bg-white border border-emerald-200 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer active:scale-95"
                     >
-                      <Copy className="w-3 h-3" />
-                      <span>Copy</span>
+                      {upiCopied ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-600" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy UPI ID</span>
+                        </>
+                      )}
                     </button>
                   </div>
 
-                  {/* Live Scannable UPI QR */}
+                  {/* Live Scannable UPI QR with automatic fallback */}
                   <div className="flex flex-col items-center bg-white rounded-xl p-2.5 border border-emerald-100">
                     {showCustomQr ? (
                       <img
                         src={customQrUrl}
                         alt="Admin Deposit QR"
                         onError={() => setCustomQrFailed(true)}
-                        className="w-36 h-36 object-contain rounded-lg"
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0) {
+                            setCustomQrFailed(true);
+                          }
+                        }}
+                        className="w-40 h-40 object-contain rounded-lg"
                       />
                     ) : qrDataUrl ? (
                       <img
                         src={qrDataUrl}
                         alt="UPI Payment QR Code"
-                        className="w-36 h-36 object-contain"
+                        className="w-40 h-40 object-contain rounded-lg"
                       />
                     ) : (
-                      <div className="w-36 h-36 rounded-lg bg-slate-100 flex items-center justify-center text-[11px] text-slate-400">
+                      <div className="w-40 h-40 rounded-lg bg-slate-100 flex items-center justify-center text-[11px] text-slate-400">
                         Generating QR...
                       </div>
                     )}

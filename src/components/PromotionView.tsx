@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useRef } from 'react';
 import {
   Copy,
   Users,
@@ -37,6 +37,7 @@ export const PromotionView: React.FC<PromotionViewProps> = ({
   onCopy,
 }) => {
   const [claiming, setClaiming] = useState(false);
+  const claimLockRef = useRef(false);
 
   const inviteLink = `${
     typeof window !== 'undefined' ? window.location.origin : 'https://ashoksurajgame.app'
@@ -101,11 +102,13 @@ export const PromotionView: React.FC<PromotionViewProps> = ({
   }, [allUsers, allBets, currentUser]);
 
   const handleTransfer = async () => {
-    if (claiming || commissionBalance < 1) return;
+    if (claiming || claimLockRef.current || commissionBalance < 1) return;
+    claimLockRef.current = true;
     setClaiming(true);
     try {
       await onClaimCommission();
     } finally {
+      claimLockRef.current = false;
       setClaiming(false);
     }
   };

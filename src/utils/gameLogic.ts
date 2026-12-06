@@ -362,48 +362,58 @@ export function buildContinuousHistory(
 }
 
 /**
- * Evaluates a user bet against a round result using authentic WinGo payout multipliers
- * applied to the post-2%-fee contract amount.
+ * Evaluates a user bet against a round result using exact official WinGo payout rules
+ * applied to the post-2%-fee contractAmount:
+ * - Number (0-9): exact match -> 9x
+ * - Big (5-9) / Small (0-4): match -> 2x
+ * - Violet: result 0 or 5 -> 4.5x
+ * - Green: result 1, 3, 7, 9 -> 2x; result 5 (Green + Violet split) -> 1.5x
+ * - Red: result 2, 4, 6, 8 -> 2x; result 0 (Red + Violet split) -> 1.5x
  */
 export function evaluateBet(bet: UserBet, result: RoundResult): UserBet {
   let multiplier = 0;
+  const num = result.number;
+  const resultSize: BetSize = getSizeForNumber(num);
+  const resultColors: BetColor[] = getColorsForNumber(num);
 
   if (bet.selection.category === 'number') {
-    if (bet.selection.value === result.number) {
+    const pickedNum = Number(bet.selection.value);
+    if (Number.isInteger(pickedNum) && pickedNum === num) {
       multiplier = 9;
     }
   } else if (bet.selection.category === 'size') {
-    if (bet.selection.value === result.size) {
+    if (bet.selection.value === resultSize) {
       multiplier = 2;
     }
   } else if (bet.selection.category === 'color') {
     const picked = bet.selection.value as BetColor;
     if (picked === 'violet') {
-      if (result.colors.includes('violet')) {
+      if (num === 0 || num === 5) {
         multiplier = 4.5;
       }
     } else if (picked === 'green') {
-      if (result.number === 5) {
-        multiplier = 1.5; // Authentic half-violet rule on 5
-      } else if (result.colors.includes('green')) {
+      if (num === 5) {
+        multiplier = 1.5; // Exact Green + Violet split rule on 5
+      } else if (num === 1 || num === 3 || num === 7 || num === 9) {
         multiplier = 2;
       }
     } else if (picked === 'red') {
-      if (result.number === 0) {
-        multiplier = 1.5; // Authentic half-violet rule on 0
-      } else if (result.colors.includes('red')) {
+      if (num === 0) {
+        multiplier = 1.5; // Exact Red + Violet split rule on 0
+      } else if (num === 2 || num === 4 || num === 6 || num === 8) {
         multiplier = 2;
       }
     }
   }
 
   const isWin = multiplier > 0;
-  const safeContract = Number.isFinite(bet.contractAmount)
-    ? Math.max(0, bet.contractAmount)
-    : 0;
   const safeTotal = Number.isFinite(bet.totalAmount)
     ? Math.max(0, bet.totalAmount)
     : 0;
+  const safeContract =
+    Number.isFinite(bet.contractAmount) && bet.contractAmount > 0
+      ? bet.contractAmount
+      : roundCurrency(safeTotal * (1 - PLATFORM_FEE_RATE));
   const payout = isWin ? roundCurrency(safeContract * multiplier) : 0;
   const netProfit = isWin
     ? roundCurrency(payout - safeTotal)
@@ -414,9 +424,9 @@ export function evaluateBet(bet: UserBet, result: RoundResult): UserBet {
     status: isWin ? 'won' : 'lost',
     payout,
     netProfit,
-    resultNumber: result.number,
-    resultColors: result.colors,
-    resultSize: result.size,
+    resultNumber: num,
+    resultColors,
+    resultSize,
   };
 }
 

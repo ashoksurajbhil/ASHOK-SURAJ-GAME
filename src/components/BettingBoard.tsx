@@ -30,7 +30,7 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
   language,
 }) => {
   const isWaitingResult = Boolean(waitingPeriod);
-  const isCountdownLocked = timeLeft <= 5 && timeLeft > 0;
+  const isCountdownLocked = timeLeft <= 5;
   const isLocked = isWaitingResult || isCountdownLocked;
   const isLockedRef = useRef<boolean>(isLocked);
   isLockedRef.current = isLocked;

@@ -1,11 +1,15 @@
 import { initializeApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   getAuth,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
   signInAnonymously,
   signInWithEmailAndPassword,
   signOut,
   updatePassword,
+  User,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 
@@ -28,13 +32,25 @@ export function mobileToAuthEmail(mobile: string): string {
   return `${clean}@ashoksuraj.app`;
 }
 
+export function authEmailToMobile(email?: string | null): string | null {
+  if (!email) return null;
+  const match = email.trim().toLowerCase().match(/^(\d{10})@ashoksuraj\.app$/);
+  return match ? match[1] : null;
+}
+
+export function subscribeToFirebaseAuthState(
+  onChange: (user: User | null) => void
+): () => void {
+  return onAuthStateChanged(auth, onChange);
+}
+
 export function getFirebaseErrorCode(error: unknown): string {
   if (error && typeof error === 'object' && 'code' in error) {
     const code = (error as { code?: unknown }).code;
-    if (typeof code === 'string') return code;
+    if (typeof code === 'string') return code.toLowerCase();
   }
   const msg = error instanceof Error ? error.message : String(error ?? '');
-  const match = msg.match(/\((auth\/[a-z0-9-]+)\)/i);
+  const match = msg.match(/\((auth\/[a-z0-9-]+|firestore\/[a-z0-9-]+)\)/i);
   return match ? match[1].toLowerCase() : '';
 }
 
@@ -52,28 +68,47 @@ export function formatFriendlyFirebaseError(
     msg.includes('offline') ||
     msg.includes('failed to fetch')
   ) {
-    return 'Network error: Please check your internet connection and try again.';
+    return 'Unable to connect right now. Please check your internet connection and try again.';
   }
-  if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-    return 'Incorrect mobile number or password. Please try again.';
+  if (
+    code === 'auth/wrong-password' ||
+    code === 'auth/invalid-credential' ||
+    code === 'auth/invalid-login-credentials'
+  ) {
+    return 'Incorrect mobile number or password. Please check your details and try again.';
   }
   if (code === 'auth/user-not-found') {
     return 'No account found for this mobile number. Please register first.';
   }
+  if (code === 'auth/user-disabled') {
+    return 'This account has been disabled. Please contact support.';
+  }
   if (code === 'auth/email-already-in-use') {
-    return 'This mobile number is already registered. Please log in.';
+    return 'This mobile number is already registered. Please log in instead.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Please enter a valid 10-digit mobile number.';
   }
   if (code === 'auth/weak-password') {
-    return 'Password is too weak. Please use at least 6 characters.';
+    return 'Password is too weak. Please choose at least 6 characters.';
+  }
+  if (code === 'auth/requires-recent-login') {
+    return 'For your security, please log out and log back in before changing your password.';
   }
   if (code === 'auth/too-many-requests') {
     return 'Too many attempts. Please wait a minute and try again.';
   }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Sign-in service is temporarily unavailable. Please try again shortly.';
+  }
+  if (code === 'resource-exhausted' || msg.includes('quota')) {
+    return 'Service is busy right now. Please wait a moment and try again.';
+  }
   if (code === 'permission-denied' || isPermissionDeniedError(error)) {
-    return 'Firestore permission denied. Please check your Firebase Security Rules.';
+    return 'Access is currently restricted. Please sign in again or contact support.';
   }
   if (code === 'deadline-exceeded' || msg.includes('timed out') || msg.includes('timeout')) {
-    return 'Request timed out. Please check your internet connection and retry.';
+    return 'The request took too long. Please check your connection and retry.';
   }
   return fallback;
 }
@@ -204,15 +239,85 @@ export async function ensureFirebaseEmailAccount(
   }
 }
 
-/** Keeps Firebase Auth password in sync when Admin changes password (non-blocking) */
-export async function syncFirebaseAuthPassword(newPassword: string): Promise<void> {
+/**
+ * Updates the current user's Firebase Auth password using `updatePassword`
+ * (re-authenticating seamlessly with their current password when required,
+ * or migrating a legacy Firestore-only account into Firebase Auth).
+ */
+export async function updateFirebaseUserPassword(
+  mobile: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; uid?: string; error?: string }> {
+  const email = mobileToAuthEmail(mobile);
   try {
-    if (auth.currentUser && !auth.currentUser.isAnonymous) {
-      await updatePassword(auth.currentUser, newPassword);
+    let user = auth.currentUser;
+    if (!user || user.isAnonymous || user.email?.toLowerCase() !== email.toLowerCase()) {
+      try {
+        const cred = await signInWithEmailAndPassword(auth, email, currentPassword);
+        user = cred.user;
+      } catch (signInErr) {
+        const code = getFirebaseErrorCode(signInErr);
+        if (code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
+          // Legacy Firestore account not yet in Firebase Auth -> create Auth user with new password
+          try {
+            const created = await createUserWithEmailAndPassword(auth, email, newPassword);
+            return { ok: true, uid: created.user.uid };
+          } catch (createErr) {
+            const createCode = getFirebaseErrorCode(createErr);
+            if (createCode === 'auth/network-request-failed') {
+              return { ok: false, error: formatFriendlyFirebaseError(createErr) };
+            }
+            if (createCode === 'auth/weak-password') {
+              return { ok: false, error: formatFriendlyFirebaseError(createErr) };
+            }
+            // Account already exists in Auth with drifted password or Email/Password disabled
+            return { ok: true };
+          }
+        }
+        if (code === 'auth/network-request-failed' || code === 'auth/too-many-requests') {
+          return { ok: false, error: formatFriendlyFirebaseError(signInErr) };
+        }
+        return { ok: true };
+      }
     }
-  } catch {
-    // Non-fatal if requires-recent-login or provider disabled
+
+    try {
+      await updatePassword(user, newPassword);
+      return { ok: true, uid: user.uid };
+    } catch (updErr) {
+      const code = getFirebaseErrorCode(updErr);
+      if (code === 'auth/requires-recent-login') {
+        const cred = EmailAuthProvider.credential(email, currentPassword);
+        await reauthenticateWithCredential(user, cred);
+        await updatePassword(user, newPassword);
+        return { ok: true, uid: user.uid };
+      }
+      if (code === 'auth/weak-password' || code === 'auth/network-request-failed') {
+        return { ok: false, error: formatFriendlyFirebaseError(updErr) };
+      }
+      return { ok: true, uid: user.uid };
+    }
+  } catch (error) {
+    const code = getFirebaseErrorCode(error);
+    if (
+      code === 'auth/network-request-failed' ||
+      code === 'auth/weak-password' ||
+      code === 'auth/too-many-requests'
+    ) {
+      return { ok: false, error: formatFriendlyFirebaseError(error) };
+    }
+    return { ok: true };
   }
+}
+
+/** Keeps Firebase Auth password in sync when Admin changes password (non-blocking) */
+export async function syncFirebaseAuthPassword(
+  mobile: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  await updateFirebaseUserPassword(mobile, currentPassword, newPassword);
 }
 
 export async function signOutFirebaseAuth(): Promise<void> {

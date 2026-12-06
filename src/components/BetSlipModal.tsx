@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Minus, Plus, Check, AlertCircle } from 'lucide-react';
 import { BetSelection, GameModeId, Language } from '../types/game';
@@ -123,6 +123,7 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
   const [multiplier, setMultiplier] = useState<number>(initialMultiplier);
   const [agreed, setAgreed] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const confirmLockRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -130,6 +131,7 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
       setQuantity(1);
       setAgreed(true);
       setSubmitting(false);
+      confirmLockRef.current = false;
     }
   }, [isOpen, initialMultiplier, selection]);
 
@@ -155,11 +157,13 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
   );
 
   const handleConfirm = async () => {
-    if (!canConfirm || !selection || isBusy) return;
+    if (!canConfirm || !selection || isBusy || confirmLockRef.current) return;
+    confirmLockRef.current = true;
     setSubmitting(true);
     try {
       await onConfirmBet({ selection, unitAmount, quantity: safeQuantity, multiplier });
     } finally {
+      confirmLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -174,7 +178,9 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
-            onClick={onClose}
+            onClick={() => {
+              if (!isBusy) onClose();
+            }}
             className="fixed inset-0 bg-black/55 backdrop-blur-[2px]"
           />
 
@@ -371,8 +377,9 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
             <div className="grid grid-cols-12 border-t border-slate-100">
               <button
                 type="button"
+                disabled={isBusy}
                 onClick={onClose}
-                className="col-span-4 h-13 bg-[#F3F4F8] hover:bg-slate-200 text-slate-700 text-sm font-bold transition cursor-pointer"
+                className="col-span-4 h-13 bg-[#F3F4F8] hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-sm font-bold transition cursor-pointer disabled:cursor-not-allowed"
               >
                 {t(language, 'cancel')}
               </button>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Copy,
   Volume2,
@@ -11,6 +11,12 @@ import {
   Crown,
   LogOut,
   ChevronRight,
+  ChevronDown,
+  KeyRound,
+  Eye,
+  EyeOff,
+  AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
 import { UserAccount, UserBet, UserSettings } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
@@ -22,6 +28,10 @@ interface AccountViewProps {
   userBets: UserBet[];
   onUpdateSettings: (partial: Partial<UserSettings>) => void;
   onUpdateNickname: (nickname: string) => void;
+  onChangePassword: (params: {
+    currentPassword: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onCopy: (text: string, label: string) => void;
   onOpenRules: () => void;
   onOpenAdminPanel: () => void;
@@ -35,6 +45,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   userBets,
   onUpdateSettings,
   onUpdateNickname,
+  onChangePassword,
   onCopy,
   onOpenRules,
   onOpenAdminPanel,
@@ -44,6 +55,17 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(currentUser.nickname);
   const [confirmClear, setConfirmClear] = useState(false);
+
+  // Change Password form state
+  const [passwordFormOpen, setPasswordFormOpen] = useState(false);
+  const [currentPass, setCurrentPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [showPasswords, setShowPasswords] = useState(false);
+  const [passError, setPassError] = useState<string | null>(null);
+  const [passSuccess, setPassSuccess] = useState<string | null>(null);
+  const [changingPass, setChangingPass] = useState(false);
+  const passLockRef = useRef(false);
 
   const totalWagered = userBets.reduce((s, b) => s + b.totalAmount, 0);
   const vipLevel = Math.min(10, Math.floor(totalWagered / 2500) + 1);
@@ -55,6 +77,50 @@ export const AccountView: React.FC<AccountViewProps> = ({
       onUpdateNickname(trimmed.slice(0, 20));
     }
     setEditingName(false);
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (changingPass || passLockRef.current) return;
+    setPassError(null);
+    setPassSuccess(null);
+
+    if (!currentPass) {
+      setPassError('Please enter your current password.');
+      return;
+    }
+    if (newPass.length < 6) {
+      setPassError('New password must be at least 6 characters long.');
+      return;
+    }
+    if (newPass === currentPass) {
+      setPassError('New password must be different from your current password.');
+      return;
+    }
+    if (newPass !== confirmPass) {
+      setPassError('New passwords do not match.');
+      return;
+    }
+
+    passLockRef.current = true;
+    setChangingPass(true);
+    try {
+      const res = await onChangePassword({
+        currentPassword: currentPass,
+        newPassword: newPass,
+      });
+      if (!res.ok) {
+        setPassError(res.error || 'Could not update password. Please try again.');
+      } else {
+        setPassSuccess('Password updated successfully!');
+        setCurrentPass('');
+        setNewPass('');
+        setConfirmPass('');
+      }
+    } finally {
+      passLockRef.current = false;
+      setChangingPass(false);
+    }
   };
 
   return (
@@ -276,6 +342,128 @@ export const AccountView: React.FC<AccountViewProps> = ({
             </button>
           </div>
 
+          {/* Change Password Accordion */}
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                setPasswordFormOpen((v) => !v);
+                setPassError(null);
+                setPassSuccess(null);
+              }}
+              className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 transition text-left cursor-pointer"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-extrabold text-slate-900">
+                    Change Password
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Update your account login password securely
+                  </div>
+                </div>
+              </div>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-400 transition-transform ${
+                  passwordFormOpen ? 'rotate-180 text-red-500' : ''
+                }`}
+              />
+            </button>
+
+            {passwordFormOpen && (
+              <form
+                onSubmit={handlePasswordSubmit}
+                className="px-4 pb-4 pt-1 space-y-2.5 bg-[#FAFBFD] border-t border-slate-100"
+              >
+                {passError && (
+                  <div className="flex items-start gap-2 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{passError}</span>
+                  </div>
+                )}
+                {passSuccess && (
+                  <div className="flex items-start gap-2 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{passSuccess}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    Current Password
+                  </label>
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    placeholder="Enter current password"
+                    value={currentPass}
+                    onChange={(e) => setCurrentPass(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    New Password (min 6 characters)
+                  </label>
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    placeholder="Enter new password"
+                    value={newPass}
+                    onChange={(e) => setNewPass(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    Confirm New Password
+                  </label>
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    placeholder="Re-enter new password"
+                    value={confirmPass}
+                    onChange={(e) => setConfirmPass(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowPasswords((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-500 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showPasswords ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Hide passwords</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Show passwords</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={changingPass}
+                    className="h-9 px-4 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-95 disabled:opacity-55 text-white text-xs font-extrabold shadow-xs transition cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {changingPass ? 'Updating...' : 'Update Password'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+
           {/* Rules Link */}
           <button
             type="button"
@@ -346,6 +534,21 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </div>
             </div>
           )}
+        </div>
+
+        {/* Compact 18+ & Responsible Gaming / Terms Notice */}
+        <div className="bg-slate-100/90 border border-slate-200/80 rounded-2xl px-3.5 py-3 flex items-start gap-2.5">
+          <span className="shrink-0 w-7 h-7 rounded-full bg-red-600 text-white font-mono-num text-[11px] font-black flex items-center justify-center">
+            18+
+          </span>
+          <div className="text-[11px] text-slate-600 leading-relaxed">
+            <span className="font-extrabold text-slate-800">
+              Responsible Gaming & Terms:
+            </span>{' '}
+            Strictly for users aged 18+ only. Play responsibly within your personal limits.
+            Use of this platform is subject to fair-play rules, privacy guidelines, and
+            applicable local regulations.
+          </div>
         </div>
       </div>
     </div>

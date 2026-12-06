@@ -23,6 +23,7 @@ interface HistorySectionProps {
   waitingPeriod?: string | null;
   userBets: UserBet[];
   language: Language;
+  onOpenMyHistory?: () => void;
 }
 
 const PAGE_SIZE = 10;
@@ -81,6 +82,7 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
   waitingPeriod,
   userBets,
   language,
+  onOpenMyHistory,
 }) => {
   const [activeTab, setActiveTab] = useState<HistoryTab>('game');
   const [gamePage, setGamePage] = useState(1);
@@ -145,7 +147,12 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => {
+                setActiveTab(tab.id);
+                if (tab.id === 'my') {
+                  onOpenMyHistory?.();
+                }
+              }}
               className={`h-10 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${
                 active
                   ? 'bg-gradient-to-r from-[#F95959] to-[#E52B2B] text-white shadow-[0_4px_12px_rgba(229,43,43,0.28)]'
