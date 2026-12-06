@@ -1,1 +1,8 @@
-
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "app.vercel.ashok_suraj_game.twa",
+        "sha256_cert_fingerprints": ["68:AE:DA:2D:EA:56:1C:AB:20:C0:4D:31:EC:5A:96:00:34:68:0F:81:9D:34:16:F3:08:28:6C:A4:4D:4E:21:D6"]
+      }
+    }]
