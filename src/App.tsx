@@ -32,6 +32,7 @@ import {
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
 import {
+  auth,
   authEmailToMobile,
   isPermissionDeniedError,
   signOutFirebaseAuth,
@@ -198,6 +199,8 @@ export default function App() {
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [firestoreRetryKey, setFirestoreRetryKey] = useState<number>(0);
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid ?? null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] = useState<
     'connecting' | 'online' | 'offline' | 'permission-denied'
   >('connecting');
@@ -329,16 +332,11 @@ export default function App() {
   // ============================================================================
   // FIREBASE BOOTSTRAP + REAL-TIME onSnapshot LISTENERS + OFFLINE/CLOCK RECOVERY
   // ============================================================================
+  const hasActiveSession = Boolean(session.currentUserMobile || authUid);
+
   useEffect(() => {
     let active = true;
     const unsubs: Array<() => void> = [];
-
-    // Anti-freeze failsafe: NEVER let hydration splash hang indefinitely on dead networks
-    const hydrationFailsafe = window.setTimeout(() => {
-      if (active) {
-        setUsersLoaded(true);
-      }
-    }, 5500);
 
     // Calibrate client clock offset against hosting server HTTP Date header immediately
     void syncServerTimeFromHttpHeader().then((offset) => {
@@ -351,16 +349,54 @@ export default function App() {
       }
     });
 
+    // Wait for Firebase Auth initial hydration (`onAuthStateChanged`) before opening Firestore listeners
+    if (!authReady) {
+      return () => {
+        active = false;
+      };
+    }
+
+    // When not yet signed in (Login/Register screen), NEVER attach protected collection listeners
+    // or show permission error banners/toasts before the user has logged in.
+    if (!hasActiveSession) {
+      setUsersLoaded(true);
+      setConnectionStatus('online');
+      // Quietly read public brand/welcomeBonus settings if readable; suppress permission errors cleanly
+      unsubs.push(
+        subscribeToSettings(
+          (cfg) => {
+            if (active) setSiteConfig(cfg);
+          },
+          () => {
+            // Suppress background permission errors while unauthenticated
+          },
+          true
+        )
+      );
+      return () => {
+        active = false;
+        for (const unsub of unsubs) unsub();
+      };
+    }
+
+    // Anti-freeze failsafe: NEVER let hydration splash hang indefinitely on dead networks
+    const hydrationFailsafe = window.setTimeout(() => {
+      if (active) {
+        setUsersLoaded(true);
+      }
+    }, 5500);
+
     const handleSnapshotError = (err: unknown) => {
       if (!active) return;
       if (isPermissionDeniedError(err)) {
+        // Suppress permission errors if Firebase Auth is not signed in yet
+        if (!auth.currentUser) {
+          setUsersLoaded(true);
+          return;
+        }
         firestoreConnectedRef.current = false;
         setConnectionStatus('permission-denied');
         setUsersLoaded(true);
-        showToast(
-          'Firestore permission denied — check Security Rules in Firebase Console and tap Retry.',
-          'info'
-        );
       } else {
         setConnectionStatus('offline');
         setUsersLoaded(true);
@@ -373,13 +409,14 @@ export default function App() {
       if (!active) return;
 
       if (!conn.ok && conn.reason === 'permission-denied') {
+        if (!auth.currentUser) {
+          setUsersLoaded(true);
+          setConnectionStatus('online');
+          return;
+        }
         firestoreConnectedRef.current = false;
         setConnectionStatus('permission-denied');
         setUsersLoaded(true);
-        showToast(
-          'Firestore permission denied — publish the updated Security Rules in Firebase Console (wingo-pro-119c1).',
-          'info'
-        );
         return;
       }
 
@@ -557,7 +594,7 @@ export default function App() {
         unsub();
       }
     };
-  }, [showToast, firestoreRetryKey, confirmOfficialRound]);
+  }, [showToast, firestoreRetryKey, confirmOfficialRound, hasActiveSession, authReady]);
 
   // Direct real-time listener on `rounds/{waitingPeriod}` for the active mode so
   // the moment Firestore confirms the official doc, the lock screen clears immediately.
@@ -617,6 +654,8 @@ export default function App() {
   // Synchronize Firebase Auth state (`onAuthStateChanged`) with active player session
   useEffect(() => {
     const unsub = subscribeToFirebaseAuthState((fbUser) => {
+      setAuthUid(fbUser?.uid ?? null);
+      setAuthReady(true);
       if (!fbUser || fbUser.isAnonymous) return;
       const authMobile = authEmailToMobile(fbUser.email);
       if (authMobile && !currentUserMobileRef.current) {
@@ -897,18 +936,6 @@ export default function App() {
       password: string;
       remember: boolean;
     }): Promise<{ error?: string; countAsFailure?: boolean } | null> => {
-      if (!firestoreConnectedRef.current) {
-        const conn = await testFirestoreConnection();
-        if (!conn.ok && conn.reason === 'permission-denied') {
-          return {
-            error:
-              'Unable to access your account right now. Please try again shortly or contact support.',
-            countAsFailure: false,
-          };
-        }
-        setFirestoreRetryKey((k) => k + 1);
-      }
-
       const res = await loginUserFromFirestore(mobile, password);
       if (res.error || !res.user) {
         return {
@@ -917,7 +944,10 @@ export default function App() {
         };
       }
 
-      // Ensure user exists in local state immediately while snapshot catches up
+      firestoreConnectedRef.current = true;
+      setConnectionStatus('online');
+      setUsersLoaded(true);
+      // Ensure user exists in local state immediately while live listeners mount with fresh Auth token
       setUsers((prev) =>
         prev.some((u) => u.mobile === res.user!.mobile)
           ? prev.map((u) => (u.mobile === res.user!.mobile ? res.user! : u))
@@ -930,6 +960,7 @@ export default function App() {
           ? { mobile, remember: true }
           : { mobile: '', remember: false },
       }));
+      setFirestoreRetryKey((k) => k + 1);
       setNavTab('home');
       setAdminViewOpen(false);
       soundEngine.playBetConfirm();
@@ -949,14 +980,6 @@ export default function App() {
       password: string;
       inviteCode: string;
     }): Promise<string | null> => {
-      if (!firestoreConnectedRef.current) {
-        const conn = await testFirestoreConnection();
-        if (!conn.ok && conn.reason === 'permission-denied') {
-          return 'Registration is temporarily unavailable. Please try again shortly or contact support.';
-        }
-        setFirestoreRetryKey((k) => k + 1);
-      }
-
       const res = await registerUserInFirestore({
         mobile,
         password,
@@ -968,6 +991,9 @@ export default function App() {
         return res.error || 'Registration failed.';
       }
 
+      firestoreConnectedRef.current = true;
+      setConnectionStatus('online');
+      setUsersLoaded(true);
       setUsers((prev) =>
         prev.some((u) => u.mobile === res.user!.mobile)
           ? prev
@@ -977,6 +1003,7 @@ export default function App() {
         ...prev,
         currentUserMobile: res.user!.mobile,
       }));
+      setFirestoreRetryKey((k) => k + 1);
       setNavTab('home');
       setAdminViewOpen(false);
       soundEngine.playWin();
@@ -993,6 +1020,7 @@ export default function App() {
   const handleLogout = useCallback(() => {
     void signOutFirebaseAuth();
     setSession((prev) => ({ ...prev, currentUserMobile: null }));
+    setConnectionStatus('online');
     setAdminViewOpen(false);
     setBetSelection(null);
     setResultPopup(null);

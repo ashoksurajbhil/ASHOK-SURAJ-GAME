@@ -167,6 +167,7 @@ export async function attemptFirebaseEmailSignIn(
 ): Promise<{
   signedIn: boolean;
   uid?: string;
+  errorCode?: string;
   networkError?: string;
   rateLimitedError?: string;
 }> {
@@ -179,18 +180,20 @@ export async function attemptFirebaseEmailSignIn(
     if (code === 'auth/network-request-failed') {
       return {
         signedIn: false,
+        errorCode: code,
         networkError: formatFriendlyFirebaseError(error),
       };
     }
     if (code === 'auth/too-many-requests') {
       return {
         signedIn: false,
+        errorCode: code,
         rateLimitedError: formatFriendlyFirebaseError(error),
       };
     }
-    // Legacy user (not yet in Firebase Auth), password changed in Firestore,
+    // Legacy user (not yet in Firebase Auth), wrong password,
     // or Email/Password provider not enabled yet -> allow Firestore verification flow
-    return { signedIn: false };
+    return { signedIn: false, errorCode: code };
   }
 }
 

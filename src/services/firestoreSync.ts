@@ -21,6 +21,7 @@ import {
   ensureFirebaseAuthSession,
   ensureFirebaseEmailAccount,
   formatFriendlyFirebaseError,
+  isPermissionDeniedError,
   mobileToAuthEmail,
   OperationType,
   reportFirestoreError,
@@ -583,7 +584,8 @@ export function subscribeToTransactions(
 
 export function subscribeToSettings(
   onData: (config: SiteConfig) => void,
-  onError?: (err: unknown) => void
+  onError?: (err: unknown) => void,
+  silentOnPermissionDenied = false
 ) {
   const ref = doc(db, 'settings', 'global');
   return onSnapshot(
@@ -616,7 +618,9 @@ export function subscribeToSettings(
       });
     },
     (err) => {
-      reportFirestoreError(err, OperationType.GET, 'settings/global');
+      if (!(silentOnPermissionDenied && isPermissionDeniedError(err))) {
+        reportFirestoreError(err, OperationType.GET, 'settings/global');
+      }
       onError?.(err);
     }
   );
@@ -639,8 +643,7 @@ export async function loginUserFromFirestore(
   }
 
   try {
-    // Phase 1: Attempt Firebase Email/Password sign-in (`${mobile}@ashoksuraj.app`).
-    // Gracefully falls through for legacy Firestore-only accounts without throwing.
+    // Step A: Try Firebase Email/Password sign-in (`${mobile}@ashoksuraj.app`).
     const authAttempt = await attemptFirebaseEmailSignIn(cleanMobile, password);
     if (authAttempt.networkError) {
       return { error: authAttempt.networkError, countAsFailure: false };
@@ -648,13 +651,44 @@ export async function loginUserFromFirestore(
     if (authAttempt.rateLimitedError) {
       return { error: authAttempt.rateLimitedError, countAsFailure: false };
     }
-    if (!authAttempt.signedIn) {
-      await ensureFirebaseAuthSession();
+
+    // Step B: Read `users/{mobile}` directly from Firestore (readable for legacy migration).
+    // If Firebase Auth returned `auth/user-not-found` or `auth/invalid-credential`, we verify
+    // the stored Firestore password hash first, then immediately create & link their Firebase Auth account.
+    const userRef = doc(db, 'users', cleanMobile);
+    let snap;
+    try {
+      snap = await withTimeout(getDoc(userRef), 10000);
+    } catch (readErr) {
+      if (!authAttempt.signedIn && isPermissionDeniedError(readErr)) {
+        // Optional anonymous auth fallback before concluding credentials failed
+        const anonOk = await ensureFirebaseAuthSession();
+        if (anonOk) {
+          try {
+            snap = await withTimeout(getDoc(userRef), 10000);
+          } catch (retryErr) {
+            if (isPermissionDeniedError(retryErr)) {
+              return {
+                error:
+                  'Incorrect mobile number or password. If you are a new user, please tap Register.',
+                countAsFailure: true,
+              };
+            }
+            throw retryErr;
+          }
+        } else {
+          // Never show "Access is currently restricted" on login when Auth rejected credentials
+          return {
+            error:
+              'Incorrect mobile number or password. If you are a new user, please tap Register.',
+            countAsFailure: true,
+          };
+        }
+      } else {
+        throw readErr;
+      }
     }
 
-    // Phase 2: Verify user document & SHA-256 credentials in Firestore
-    const userRef = doc(db, 'users', cleanMobile);
-    const snap = await getDoc(userRef);
     if (!snap.exists()) {
       return {
         error: 'No account found for this mobile number. Please check or register.',
@@ -712,7 +746,7 @@ export async function loginUserFromFirestore(
       };
     }
 
-    // Silently migrate verified legacy user into Firebase Email/Password Auth (`${mobile}@ashoksuraj.app`)
+    // Legacy user verified against Firestore -> immediately create Firebase Auth account & link UID
     let syncedAuthUid = authAttempt.uid;
     if (!authAttempt.signedIn) {
       const migrated = await ensureFirebaseEmailAccount(cleanMobile, password);
@@ -730,7 +764,7 @@ export async function loginUserFromFirestore(
             : {}),
         });
       } catch {
-        // Non-fatal; will retry migration on next login
+        // Non-fatal; will retry linking on next login
       }
     }
 
@@ -953,18 +987,52 @@ export async function registerUserInFirestore(params: {
     await ensureFirebaseAuthSession();
   }
 
-  // Resolve referrer by matching inviteCode (or UID / mobile)
-  const matchedReferrer = cleanInvite
-    ? existingUsers.find(
-        (u) =>
-          u.mobile !== mobile &&
-          (u.inviteCode.toUpperCase() === cleanInvite ||
-            u.uid === cleanInvite ||
-            u.mobile === cleanInvite)
-      )
-    : undefined;
+  // Resolve referrer by matching inviteCode (or UID / mobile), querying Firestore
+  // safely if `existingUsers` hasn't loaded yet on the pre-login screen
+  let matchedReferrerMobile: string | null = null;
+  if (cleanInvite) {
+    const localMatch = existingUsers.find(
+      (u) =>
+        u.mobile !== mobile &&
+        (u.inviteCode.toUpperCase() === cleanInvite ||
+          u.uid === cleanInvite ||
+          u.mobile === cleanInvite)
+    );
+    if (localMatch) {
+      matchedReferrerMobile = localMatch.mobile;
+    } else {
+      try {
+        if (/^\d{10}$/.test(cleanInvite) && cleanInvite !== mobile) {
+          const refSnap = await withTimeout(getDoc(doc(db, 'users', cleanInvite)), 5000);
+          if (refSnap.exists()) matchedReferrerMobile = refSnap.id;
+        } else {
+          const qCode = query(
+            collection(db, 'users'),
+            where('inviteCode', '==', cleanInvite),
+            limit(1)
+          );
+          const codeSnap = await withTimeout(getDocs(qCode), 5000);
+          if (!codeSnap.empty && codeSnap.docs[0].id !== mobile) {
+            matchedReferrerMobile = codeSnap.docs[0].id;
+          } else if (/^\d{6}$/.test(cleanInvite)) {
+            const qUid = query(
+              collection(db, 'users'),
+              where('uid', '==', cleanInvite),
+              limit(1)
+            );
+            const uidSnap = await withTimeout(getDocs(qUid), 5000);
+            if (!uidSnap.empty && uidSnap.docs[0].id !== mobile) {
+              matchedReferrerMobile = uidSnap.docs[0].id;
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: still allow registration even if referrer lookup isn't readable
+      }
+    }
+  }
 
-  const now = Date.now();
+  const now = getServerNowMs();
   const uid = generateUniqueUidFromList(existingUsers);
   const safeBonus = roundCurrency(
     Number.isFinite(welcomeBonus) ? Math.max(0, welcomeBonus) : 0
@@ -973,16 +1041,17 @@ export async function registerUserInFirestore(params: {
   try {
     const hashedPassword = await hashPasswordSHA256(password);
     const userRef = doc(db, 'users', mobile);
-    const referrerRef = matchedReferrer
-      ? doc(db, 'users', matchedReferrer.mobile)
+    const referrerRef = matchedReferrerMobile
+      ? doc(db, 'users', matchedReferrerMobile)
       : null;
 
-    const newUser = await runTransaction(db, async (tx) => {
-      // All reads MUST execute before writes in a Firestore transaction
-      const existing = await tx.get(userRef);
-      if (existing.exists()) {
-        throw new Error('MOBILE_EXISTS');
-      }
+    const newUser = await withTimeout(
+      runTransaction(db, async (tx) => {
+        // All reads MUST execute before writes in a Firestore transaction
+        const existing = await tx.get(userRef);
+        if (existing.exists()) {
+          throw new Error('MOBILE_EXISTS');
+        }
       const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
       const validReferrer =
         referrerSnap && referrerSnap.exists()
@@ -1071,7 +1140,9 @@ export async function registerUserInFirestore(params: {
       }
 
       return userObj;
-    });
+    }),
+      12000
+    );
 
     return { user: { ...newUser, password: '' } };
   } catch (error) {
