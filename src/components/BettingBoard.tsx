@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Shuffle } from 'lucide-react';
+import { Loader2, Shuffle } from 'lucide-react';
 import { BetSelection, Language, UserBet } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
@@ -7,6 +7,7 @@ import { NumberBall } from './NumberBall';
 
 interface BettingBoardProps {
   timeLeft: number;
+  waitingPeriod?: string | null;
   selectedMultiplier: number;
   onSelectMultiplier: (m: number) => void;
   onOpenBetSlip: (selection: BetSelection) => void;
@@ -19,13 +20,16 @@ const NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 export const BettingBoard: React.FC<BettingBoardProps> = ({
   timeLeft,
+  waitingPeriod,
   selectedMultiplier,
   onSelectMultiplier,
   onOpenBetSlip,
   activeRoundBets,
   language,
 }) => {
-  const isLocked = timeLeft <= 5 && timeLeft > 0;
+  const isWaitingResult = Boolean(waitingPeriod);
+  const isCountdownLocked = timeLeft <= 5 && timeLeft > 0;
+  const isLocked = isWaitingResult || isCountdownLocked;
   const isLockedRef = useRef<boolean>(isLocked);
   isLockedRef.current = isLocked;
   const [randomHighlight, setRandomHighlight] = useState<number | null>(null);
@@ -258,8 +262,23 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
           </div>
         )}
 
+        {/* Waiting for Official Firestore Result Lock Overlay (Zero Flashing) */}
+        {isWaitingResult && (
+          <div className="absolute inset-0 z-20 bg-[#12141C]/80 backdrop-blur-[3px] flex flex-col items-center justify-center px-6 text-center">
+            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#F95959] to-[#CC1F28] shadow-[0_12px_30px_rgba(229,43,43,0.45)] flex items-center justify-center">
+              <Loader2 className="w-8 h-8 text-white animate-spin" />
+            </div>
+            <p className="mt-4 text-sm font-extrabold tracking-wide text-white">
+              {t(language, 'waitingForResult')}
+            </p>
+            <p className="mt-1 font-mono-num text-[11px] font-bold text-amber-300 bg-black/40 px-3 py-1 rounded-full">
+              Period {waitingPeriod}
+            </p>
+          </div>
+        )}
+
         {/* Last 5 Seconds Lock Overlay */}
-        {isLocked && (
+        {!isWaitingResult && isCountdownLocked && (
           <div className="absolute inset-0 z-20 bg-[#12141C]/70 backdrop-blur-[2px] flex flex-col items-center justify-center">
             <div
               key={timeLeft}

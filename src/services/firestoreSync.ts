@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -23,6 +24,7 @@ import {
   PaymentRequest,
   PaymentRequestStatus,
   PaymentRequestType,
+  PeriodPresetsMap,
   RoundResult,
   SiteConfig,
   UserAccount,
@@ -73,8 +75,29 @@ export interface GameStateDoc {
   mode: GameModeId;
   periodId: string;
   forcedNextNumber: number | null;
+  periodPresets?: Record<string, number>;
   history: RoundResult[];
   updatedAt: number;
+}
+
+function sanitizePeriodPresets(
+  raw: unknown,
+  minKeepPeriod?: string
+): Record<string, number> {
+  const cleaned: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object') return cleaned;
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(([k, v]) => {
+      if (!/^\d{10,20}$/.test(k)) return false;
+      if (minKeepPeriod && k < minKeepPeriod) return false;
+      return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 9;
+    })
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, 12);
+  for (const [k, v] of entries) {
+    cleaned[k] = v as number;
+  }
+  return cleaned;
 }
 
 export const DEFAULT_SITE_CONFIG: SiteConfig = {
@@ -314,7 +337,8 @@ export function subscribeToUsers(
 export function subscribeToGameState(
   onData: (
     historyByMode: Partial<Record<GameModeId, RoundResult[]>>,
-    forcedResults: Partial<ForcedResultsMap>
+    forcedResults: Partial<ForcedResultsMap>,
+    periodPresets: Partial<PeriodPresetsMap>
   ) => void,
   onError?: (err: unknown) => void
 ) {
@@ -338,7 +362,10 @@ export function subscribeToGameState(
               ? data.forcedNextNumber
               : null,
         };
-        onData(historyUpdate, forcedUpdate);
+        const presetsUpdate: Partial<PeriodPresetsMap> = {
+          [mode]: sanitizePeriodPresets(data.periodPresets),
+        };
+        onData(historyUpdate, forcedUpdate, presetsUpdate);
       },
       (err) => {
         reportFirestoreError(err, OperationType.GET, `gameState/${mode}`);
@@ -352,6 +379,38 @@ export function subscribeToGameState(
       unsub();
     }
   };
+}
+
+/**
+ * Direct real-time listener on a specific `rounds/{periodId}` document.
+ * Used while a client is on the "Waiting for Result..." screen so the moment
+ * Firestore confirms the official document, it displays immediately with zero flash.
+ */
+export function subscribeToRoundDoc(
+  mode: GameModeId,
+  periodId: string,
+  onConfirmed: (result: RoundResult) => void
+): () => void {
+  const ref = doc(db, 'rounds', periodId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      const raw = snap.data() as Partial<RoundResult>;
+      if (typeof raw.number !== 'number' || raw.number < 0 || raw.number > 9) return;
+      onConfirmed({
+        period: periodId,
+        mode: raw.mode && MODE_MAP[raw.mode] ? raw.mode : mode,
+        number: raw.number,
+        colors: getColorsForNumber(raw.number),
+        size: getSizeForNumber(raw.number),
+        timestamp: typeof raw.timestamp === 'number' ? raw.timestamp : Date.now(),
+      });
+    },
+    () => {
+      // Silently ignore if `rounds` rules are not enabled yet (gameState listener will confirm)
+    }
+  );
 }
 
 /**
@@ -955,47 +1014,67 @@ export async function placeBetInFirestore(params: {
 }
 
 /**
- * Persists a completed round using its exact Period ID as the Firestore document ID
- * (`rounds/{periodId}`) ONLY if the document does not already exist, preventing
- * race conditions or duplicate entries across multiple concurrent users.
+ * Reads an optional Admin preset from `admin_presets/{periodId}` (silently returns null
+ * if the collection is not yet enabled in Firestore Security Rules).
  */
-async function persistCompletedRoundIfAbsent(
-  candidate: RoundResult
-): Promise<RoundResult> {
+async function readAdminPresetDoc(periodId: string): Promise<number | null> {
   try {
-    const roundRef = doc(db, 'rounds', candidate.period);
-    const snap = await getDoc(roundRef);
-    if (snap.exists()) {
-      const data = snap.data() as Partial<RoundResult>;
-      if (typeof data.number === 'number' && data.number >= 0 && data.number <= 9) {
-        return {
-          period: candidate.period,
-          mode: candidate.mode,
-          number: data.number,
-          colors: getColorsForNumber(data.number),
-          size: getSizeForNumber(data.number),
-          timestamp:
-            typeof data.timestamp === 'number' ? data.timestamp : candidate.timestamp,
-        };
-      }
+    const snap = await getDoc(doc(db, 'admin_presets', periodId));
+    if (!snap.exists()) return null;
+    const data = snap.data() as { number?: unknown };
+    if (
+      typeof data.number === 'number' &&
+      Number.isInteger(data.number) &&
+      data.number >= 0 &&
+      data.number <= 9
+    ) {
+      return data.number;
     }
-    await setDoc(roundRef, candidate, { merge: true });
-    return candidate;
+    return null;
   } catch {
-    // Graceful fallback if `rounds` collection is not yet enabled in Firestore Security Rules
-    return candidate;
+    return null;
   }
 }
 
+function normalizeStoredRound(
+  mode: GameModeId,
+  period: string,
+  raw: Partial<RoundResult>,
+  fallbackTs: number
+): RoundResult | null {
+  if (
+    typeof raw.number !== 'number' ||
+    !Number.isInteger(raw.number) ||
+    raw.number < 0 ||
+    raw.number > 9
+  ) {
+    return null;
+  }
+  return {
+    period,
+    mode,
+    number: raw.number,
+    colors: getColorsForNumber(raw.number),
+    size: getSizeForNumber(raw.number),
+    timestamp: typeof raw.timestamp === 'number' ? raw.timestamp : fallbackTs,
+  };
+}
+
 /**
- * Multi-device atomic round rollover:
- * 1. Checks `rounds/{finishedPeriod}` (doc ID = Period ID) and transactionally resolves
- *    `gameState/{mode}` so ALL phones get the EXACT same winning number (honoring Admin's
- *    `forcedNextNumber` and clearing it to null for the next round) with continuous,
- *    deduplicated history and zero skipped periods.
- * 2. Writes `rounds/{finishedPeriod}` with `setDoc(..., { merge: true })` ONLY if absent.
- * 3. Transactionally settles each pending bet for that `mode` and `period <= finishedPeriod`
- *    against its exact Period ID result so no bet is ever double-settled or double-credited.
+ * Multi-device atomic round rollover with STRICT SINGLE-WRITE LOCK:
+ * 1. Always checks existing `rounds/{finishedPeriod}` FIRST — once written, it can NEVER
+ *    be overwritten or altered (`tx.set(roundRef, ...)` is strictly create-only).
+ * 2. If `rounds/{finishedPeriod}` does not exist yet, checks Admin preset strictly in order:
+ *    a) `admin_presets/{finishedPeriod}`
+ *    b) `gameState/{mode}.periodPresets[finishedPeriod]`
+ *    c) `gameState/{mode}.forcedNextNumber`
+ *    d) Deterministic seeded hash ONLY when Admin did NOT set a target number.
+ * 3. Atomically creates `rounds/{finishedPeriod}` AND updates `gameState/{mode}` in the
+ *    same Firestore transaction (consuming ONLY the finished period's preset while keeping
+ *    any future period presets intact). Falls back cleanly to `gameState/{mode}`-only
+ *    atomic transaction if `rounds` rules are not yet enabled in Firebase Console.
+ * 4. Transactionally settles all pending bets for `finishedPeriod` strictly against that
+ *    exact confirmed `roundResult`.
  */
 export async function rollRoundAndSettleInFirestore(params: {
   mode: GameModeId;
@@ -1014,103 +1093,202 @@ export async function rollRoundAndSettleInFirestore(params: {
 }> {
   const { mode, finishedPeriod, nextPeriod, nowMs, currentUserMobile } = params;
   const modeRef = doc(db, 'gameState', mode);
+  const roundRef = doc(db, 'rounds', finishedPeriod);
 
-  // Step 1a: Check if another online user already wrote the canonical `rounds/{finishedPeriod}` doc
-  let preExistingRound: RoundResult | null = null;
-  try {
-    const roundSnap = await getDoc(doc(db, 'rounds', finishedPeriod));
-    if (roundSnap.exists()) {
-      const d = roundSnap.data() as Partial<RoundResult>;
-      if (typeof d.number === 'number' && d.number >= 0 && d.number <= 9) {
-        preExistingRound = {
-          period: finishedPeriod,
-          mode,
-          number: d.number,
-          colors: getColorsForNumber(d.number),
-          size: getSizeForNumber(d.number),
-          timestamp: typeof d.timestamp === 'number' ? d.timestamp : nowMs,
-        };
-      }
-    }
-  } catch {
-    // Ignore if `rounds` collection is not enabled in Firestore rules yet
-  }
+  // Step 1a: Check optional dedicated `admin_presets/{finishedPeriod}` doc before transaction
+  const dedicatedAdminPreset = await readAdminPresetDoc(finishedPeriod);
 
-  // Step 1b: Atomically lock/fetch the canonical RoundResult in `gameState/{mode}`
-  let roundResult: RoundResult;
-  let canonicalHistorySnapshot: RoundResult[] = [];
-  try {
-    const txOutcome = await runTransaction(db, async (tx) => {
-      const snap = await tx.get(modeRef);
-      const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
-      const existingHistory = Array.isArray(data.history) ? data.history : [];
+  // Helper to compute next `gameState/{mode}` payload given current doc data + resolved round
+  const buildNextModePayload = (
+    data: Partial<GameStateDoc>,
+    resolved: RoundResult,
+    consumedForcedFallback: boolean
+  ) => {
+    const existingHistory = Array.isArray(data.history) ? data.history : [];
+    const continuousHistory = buildContinuousHistory(
+      mode,
+      nowMs,
+      [resolved, ...existingHistory],
+      60
+    );
+    const cleanedPresets = sanitizePeriodPresets(data.periodPresets, nextPeriod);
+    delete cleanedPresets[finishedPeriod];
 
-      const existing =
-        preExistingRound ?? existingHistory.find((r) => r.period === finishedPeriod);
-      if (existing) {
-        const normalizedExisting: RoundResult = {
-          period: existing.period,
-          mode,
-          number: existing.number,
-          colors: getColorsForNumber(existing.number),
-          size: getSizeForNumber(existing.number),
-          timestamp: typeof existing.timestamp === 'number' ? existing.timestamp : nowMs,
-        };
-        const continuousHistory = buildContinuousHistory(
-          mode,
-          nowMs,
-          [normalizedExisting, ...existingHistory],
-          60
-        );
-        if (data.periodId !== nextPeriod || !existingHistory.some((r) => r.period === finishedPeriod)) {
-          tx.set(modeRef, {
-            mode,
-            periodId: nextPeriod,
-            forcedNextNumber: data.forcedNextNumber ?? null,
-            history: continuousHistory,
-            updatedAt: nowMs,
-          });
-        }
-        return { resolved: normalizedExisting, history: continuousHistory };
-      }
+    // If Next Period already has an explicit preset, mirror it to forcedNextNumber;
+    // otherwise clear forcedNextNumber if it was consumed for finishedPeriod
+    const nextPeriodPreset =
+      typeof cleanedPresets[nextPeriod] === 'number' ? cleanedPresets[nextPeriod] : null;
+    const nextForced =
+      nextPeriodPreset !== null
+        ? nextPeriodPreset
+        : consumedForcedFallback
+        ? null
+        : typeof data.forcedNextNumber === 'number' &&
+          data.forcedNextNumber >= 0 &&
+          data.forcedNextNumber <= 9
+        ? data.forcedNextNumber
+        : null;
 
-      const forcedNum =
-        typeof data.forcedNextNumber === 'number' &&
-        data.forcedNextNumber >= 0 &&
-        data.forcedNextNumber <= 9
-          ? data.forcedNextNumber
-          : null;
-
-      const generated = generateRoundResult(mode, finishedPeriod, nowMs, forcedNum);
-      const continuousHistory = buildContinuousHistory(
-        mode,
-        nowMs,
-        [generated, ...existingHistory],
-        60
-      );
-
-      tx.set(modeRef, {
+    return {
+      payload: {
         mode,
         periodId: nextPeriod,
-        forcedNextNumber: null,
+        forcedNextNumber: nextForced,
+        periodPresets: cleanedPresets,
         history: continuousHistory,
         updatedAt: nowMs,
-      });
+      },
+      history: continuousHistory,
+    };
+  };
 
-      return { resolved: generated, history: continuousHistory };
+  // Step 1b: Single atomic transaction creating `rounds/{finishedPeriod}` (STRICT CREATE-ONLY)
+  // AND updating `gameState/{mode}` together so no second device can ever overwrite or race.
+  let roundResult: RoundResult;
+  let canonicalHistorySnapshot: RoundResult[] = [];
+
+  try {
+    const txOutcome = await runTransaction(db, async (tx) => {
+      // ALL reads first (Firestore transaction requirement)
+      const roundSnap = await tx.get(roundRef);
+      const modeSnap = await tx.get(modeRef);
+      const modeData = modeSnap.exists() ? (modeSnap.data() as Partial<GameStateDoc>) : {};
+      const existingHistory = Array.isArray(modeData.history) ? modeData.history : [];
+
+      // Case 1: Official immutable `rounds/{finishedPeriod}` already exists -> NEVER overwrite!
+      if (roundSnap.exists()) {
+        const locked = normalizeStoredRound(
+          mode,
+          finishedPeriod,
+          roundSnap.data() as Partial<RoundResult>,
+          nowMs
+        );
+        if (locked) {
+          const { payload, history } = buildNextModePayload(modeData, locked, false);
+          if (
+            modeData.periodId !== nextPeriod ||
+            !existingHistory.some((r) => r.period === finishedPeriod && r.number === locked.number)
+          ) {
+            tx.set(modeRef, payload);
+          }
+          return { resolved: locked, history };
+        }
+      }
+
+      // Case 2: Check if `gameState/{mode}.history` already recorded this period
+      const existingInHistory = existingHistory.find((r) => r.period === finishedPeriod);
+      const normalizedFromHistory = existingInHistory
+        ? normalizeStoredRound(mode, finishedPeriod, existingInHistory, nowMs)
+        : null;
+      if (normalizedFromHistory) {
+        // Persist write-once `rounds/{finishedPeriod}` doc (strict CREATE only)
+        if (!roundSnap.exists()) {
+          tx.set(roundRef, normalizedFromHistory);
+        }
+        const { payload, history } = buildNextModePayload(modeData, normalizedFromHistory, false);
+        if (modeData.periodId !== nextPeriod) {
+          tx.set(modeRef, payload);
+        }
+        return { resolved: normalizedFromHistory, history };
+      }
+
+      // Case 3: Fresh settlement -> ALWAYS check Admin preset FIRST!
+      const mapPresets = sanitizePeriodPresets(modeData.periodPresets);
+      const presetFromMap =
+        typeof mapPresets[finishedPeriod] === 'number' ? mapPresets[finishedPeriod] : null;
+      const legacyForced =
+        typeof modeData.forcedNextNumber === 'number' &&
+        Number.isInteger(modeData.forcedNextNumber) &&
+        modeData.forcedNextNumber >= 0 &&
+        modeData.forcedNextNumber <= 9
+          ? modeData.forcedNextNumber
+          : null;
+
+      const adminChosenNumber =
+        dedicatedAdminPreset !== null
+          ? dedicatedAdminPreset
+          : presetFromMap !== null
+          ? presetFromMap
+          : legacyForced;
+
+      const consumedForcedFallback =
+        dedicatedAdminPreset === null && presetFromMap === null && legacyForced !== null;
+
+      const generated = generateRoundResult(mode, finishedPeriod, nowMs, adminChosenNumber);
+
+      // STRICT CREATE-ONLY write on `rounds/{finishedPeriod}` (never updates an existing doc!)
+      tx.set(roundRef, generated);
+
+      const { payload, history } = buildNextModePayload(
+        modeData,
+        generated,
+        consumedForcedFallback || presetFromMap !== null || dedicatedAdminPreset !== null
+      );
+      tx.set(modeRef, payload);
+
+      return { resolved: generated, history };
     });
 
     roundResult = txOutcome.resolved;
     canonicalHistorySnapshot = txOutcome.history;
-  } catch (error) {
-    reportFirestoreError(error, OperationType.WRITE, `gameState/${mode}`);
-    throw error;
+  } catch (combinedErr) {
+    // Graceful fallback ONLY if `rounds` collection is not yet permitted in Firebase Console rules:
+    // fall back to atomic write-once transaction on `gameState/{mode}` so app keeps working 100%!
+    try {
+      const fallbackOutcome = await runTransaction(db, async (tx) => {
+        const modeSnap = await tx.get(modeRef);
+        const modeData = modeSnap.exists() ? (modeSnap.data() as Partial<GameStateDoc>) : {};
+        const existingHistory = Array.isArray(modeData.history) ? modeData.history : [];
+
+        const existingInHistory = existingHistory.find((r) => r.period === finishedPeriod);
+        const normalizedFromHistory = existingInHistory
+          ? normalizeStoredRound(mode, finishedPeriod, existingInHistory, nowMs)
+          : null;
+        if (normalizedFromHistory) {
+          const { payload, history } = buildNextModePayload(modeData, normalizedFromHistory, false);
+          if (modeData.periodId !== nextPeriod) {
+            tx.set(modeRef, payload);
+          }
+          return { resolved: normalizedFromHistory, history };
+        }
+
+        const mapPresets = sanitizePeriodPresets(modeData.periodPresets);
+        const presetFromMap =
+          typeof mapPresets[finishedPeriod] === 'number' ? mapPresets[finishedPeriod] : null;
+        const legacyForced =
+          typeof modeData.forcedNextNumber === 'number' &&
+          Number.isInteger(modeData.forcedNextNumber) &&
+          modeData.forcedNextNumber >= 0 &&
+          modeData.forcedNextNumber <= 9
+            ? modeData.forcedNextNumber
+            : null;
+
+        const adminChosenNumber =
+          dedicatedAdminPreset !== null
+            ? dedicatedAdminPreset
+            : presetFromMap !== null
+            ? presetFromMap
+            : legacyForced;
+
+        const generated = generateRoundResult(mode, finishedPeriod, nowMs, adminChosenNumber);
+        const { payload, history } = buildNextModePayload(
+          modeData,
+          generated,
+          adminChosenNumber !== null
+        );
+        tx.set(modeRef, payload);
+        return { resolved: generated, history };
+      });
+
+      roundResult = fallbackOutcome.resolved;
+      canonicalHistorySnapshot = fallbackOutcome.history;
+    } catch (fallbackErr) {
+      reportFirestoreError(fallbackErr ?? combinedErr, OperationType.WRITE, `gameState/${mode}`);
+      throw fallbackErr;
+    }
   }
 
-  // Step 1c: Persist write-once document keyed by Period ID (`rounds/{finishedPeriod}`)
-  roundResult = await persistCompletedRoundIfAbsent(roundResult);
-
-  // Step 2: Query pending bets for this mode and settle each atomically
+  // Step 2: Query pending bets for this mode and settle each atomically against exact confirmed result
   let myTotalBet = 0;
   let myTotalPayout = 0;
   let myCount = 0;
@@ -1141,7 +1319,6 @@ export async function rollRoundAndSettleInFirestore(params: {
           if (!betSnap.exists()) return null;
           const liveBet = betSnap.data() as UserBet;
           if (liveBet.status !== 'pending') {
-            // Already settled by another device; still return for local popup if it belongs to this user
             return { settled: liveBet, freshlySettled: false, nickname: '' };
           }
 
@@ -1179,7 +1356,7 @@ export async function rollRoundAndSettleInFirestore(params: {
                 amount: settled.payout,
                 balanceAfter: nextBal,
                 title: `WinGo ${MODE_MAP[mode].shortLabel} Payout`,
-                subtitle: `Period ${finishedPeriod} · Result ${roundResult.number}`,
+                subtitle: `Period ${liveBet.period} · Result ${betRoundResult.number}`,
                 timestamp: nowMs,
               };
               tx.set(doc(db, 'transactions', winTxId), winTx);
@@ -1253,26 +1430,100 @@ export async function rollRoundAndSettleInFirestore(params: {
   };
 }
 
-export async function setForcedNumberInFirestore(
-  mode: GameModeId,
-  forcedNextNumber: number | null
-): Promise<boolean> {
+/**
+ * Locks or clears a target number (0-9) for an EXACT Period ID (Current or Next Period).
+ * - Atomically writes to `gameState/{mode}.periodPresets[periodId]` (works immediately
+ *   with existing Firestore Security Rules) and syncs `forcedNextNumber` when targeting
+ *   the current running period.
+ * - Also mirrors to `admin_presets/{periodId}` inside a safe try/catch for dedicated
+ *   preset rules.
+ */
+export async function setPeriodPresetInFirestore(params: {
+  mode: GameModeId;
+  periodId: string;
+  number: number | null;
+  isCurrentPeriod: boolean;
+}): Promise<boolean> {
+  const { mode, periodId, number, isCurrentPeriod } = params;
+  if (number !== null && (!Number.isInteger(number) || number < 0 || number > 9)) {
+    return false;
+  }
+
+  const now = Date.now();
+  const currentInfo = getPeriodInfoForTime(mode, now);
   const modeRef = doc(db, 'gameState', mode);
+
   try {
-    await setDoc(
-      modeRef,
-      {
-        mode,
-        forcedNextNumber,
-        updatedAt: Date.now(),
-      },
-      { merge: true }
-    );
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(modeRef);
+      const data = snap.exists() ? (snap.data() as Partial<GameStateDoc>) : {};
+      const nextPresets = sanitizePeriodPresets(data.periodPresets, currentInfo.period);
+
+      if (number === null) {
+        delete nextPresets[periodId];
+      } else {
+        nextPresets[periodId] = number;
+      }
+
+      const nextForced = isCurrentPeriod
+        ? number
+        : typeof nextPresets[currentInfo.period] === 'number'
+        ? nextPresets[currentInfo.period]
+        : typeof data.forcedNextNumber === 'number' &&
+          data.forcedNextNumber >= 0 &&
+          data.forcedNextNumber <= 9
+        ? data.forcedNextNumber
+        : null;
+
+      tx.set(
+        modeRef,
+        {
+          mode,
+          periodId: data.periodId || currentInfo.period,
+          forcedNextNumber: nextForced,
+          periodPresets: nextPresets,
+          history: Array.isArray(data.history) ? data.history : [],
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    });
+
+    // Optional mirror to `admin_presets/{periodId}` (non-blocking if rules don't include it yet)
+    try {
+      const presetRef = doc(db, 'admin_presets', periodId);
+      if (number === null) {
+        await deleteDoc(presetRef);
+      } else {
+        await setDoc(presetRef, {
+          period: periodId,
+          mode,
+          number,
+          updatedAt: now,
+        });
+      }
+    } catch {
+      // Safe no-op when `admin_presets` collection isn't enabled in Firestore rules yet
+    }
+
     return true;
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `gameState/${mode}`);
     return false;
   }
+}
+
+export async function setForcedNumberInFirestore(
+  mode: GameModeId,
+  forcedNextNumber: number | null
+): Promise<boolean> {
+  const currentInfo = getPeriodInfoForTime(mode, Date.now());
+  return setPeriodPresetInFirestore({
+    mode,
+    periodId: currentInfo.period,
+    number: forcedNextNumber,
+    isCurrentPeriod: true,
+  });
 }
 
 export async function submitPaymentRequestInFirestore(params: {

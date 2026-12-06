@@ -7,6 +7,7 @@ import {
   GameModeId,
   NavTab,
   PaymentRequest,
+  PeriodPresetsMap,
   ResultPopupData,
   RoundResult,
   SiteConfig,
@@ -45,10 +46,11 @@ import {
   resetUserDemoBalanceInFirestore,
   rollRoundAndSettleInFirestore,
   saveGlobalSettingsInFirestore,
-  setForcedNumberInFirestore,
+  setPeriodPresetInFirestore,
   submitPaymentRequestInFirestore,
   subscribeToBets,
   subscribeToGameState,
+  subscribeToRoundDoc,
   subscribeToRounds,
   subscribeToSettings,
   subscribeToTransactions,
@@ -151,6 +153,20 @@ export default function App() {
     '3m': null,
     '5m': null,
   });
+  const [periodPresets, setPeriodPresets] = useState<PeriodPresetsMap>({
+    '30s': {},
+    '1m': {},
+    '3m': {},
+    '5m': {},
+  });
+  const [waitingPeriodByMode, setWaitingPeriodByMode] = useState<
+    Record<GameModeId, string | null>
+  >({
+    '30s': null,
+    '1m': null,
+    '3m': null,
+    '5m': null,
+  });
   const [allBets, setAllBets] = useState<UserBet[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequest[]>([]);
@@ -191,12 +207,71 @@ export default function App() {
 
   const rollingPeriodsRef = useRef<Set<string>>(new Set());
 
+  // Immutable per-mode cache of officially confirmed Firestore rounds (once shown, NEVER flips!)
+  const immutableRoundsRef = useRef<Record<GameModeId, Record<string, RoundResult>>>({
+    '30s': {},
+    '1m': {},
+    '3m': {},
+    '5m': {},
+  });
+
+  const waitingPeriodRef = useRef<Record<GameModeId, string | null>>({
+    '30s': null,
+    '1m': null,
+    '3m': null,
+    '5m': null,
+  });
+
   const lastPeriodMapRef = useRef<Record<GameModeId, string>>({
     '30s': getPeriodInfoForTime('30s', Date.now()).period,
     '1m': getPeriodInfoForTime('1m', Date.now()).period,
     '3m': getPeriodInfoForTime('3m', Date.now()).period,
     '5m': getPeriodInfoForTime('5m', Date.now()).period,
   });
+
+  /**
+   * Locks an officially confirmed Firestore RoundResult into memory (write-once per period)
+   * and clears any active "Waiting for Result..." overlay for that period.
+   */
+  const confirmOfficialRound = useCallback((mode: GameModeId, round: RoundResult) => {
+    const modeCache = immutableRoundsRef.current[mode];
+    const canonical = modeCache[round.period] ?? round;
+    if (!modeCache[round.period]) {
+      modeCache[round.period] = canonical;
+      // Keep cache bounded to recent 100 periods per mode
+      const keys = Object.keys(modeCache);
+      if (keys.length > 100) {
+        keys.sort();
+        for (const k of keys.slice(0, keys.length - 100)) {
+          delete modeCache[k];
+        }
+      }
+    }
+
+    if (waitingPeriodRef.current[mode] === canonical.period) {
+      waitingPeriodRef.current[mode] = null;
+      setWaitingPeriodByMode((prev) =>
+        prev[mode] === canonical.period ? { ...prev, [mode]: null } : prev
+      );
+    }
+
+    const now = Date.now();
+    setHistoryByMode((prev) => {
+      const exclude = waitingPeriodRef.current[mode]
+        ? new Set([waitingPeriodRef.current[mode]!])
+        : undefined;
+      return {
+        ...prev,
+        [mode]: buildContinuousHistory(
+          mode,
+          now,
+          [canonical, ...Object.values(modeCache), ...(prev[mode] ?? [])],
+          60,
+          exclude
+        ),
+      };
+    });
+  }, []);
 
   const showToast = useCallback((text: string, tone: 'success' | 'info' = 'success') => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -260,27 +335,52 @@ export default function App() {
       );
 
       unsubs.push(
-        subscribeToGameState((histUpdate, forcedUpdate) => {
+        subscribeToGameState((histUpdate, forcedUpdate, presetsUpdate) => {
           const now = Date.now();
-          setHistoryByMode((prev) => ({
-            '30s': histUpdate['30s']
-              ? buildContinuousHistory('30s', now, [...histUpdate['30s'], ...prev['30s']], 60)
-              : prev['30s'],
-            '1m': histUpdate['1m']
-              ? buildContinuousHistory('1m', now, [...histUpdate['1m'], ...prev['1m']], 60)
-              : prev['1m'],
-            '3m': histUpdate['3m']
-              ? buildContinuousHistory('3m', now, [...histUpdate['3m'], ...prev['3m']], 60)
-              : prev['3m'],
-            '5m': histUpdate['5m']
-              ? buildContinuousHistory('5m', now, [...histUpdate['5m'], ...prev['5m']], 60)
-              : prev['5m'],
-          }));
+
+          for (const cfg of GAME_MODES) {
+            const m = cfg.id;
+            const rows = histUpdate[m];
+            const waitingP = waitingPeriodRef.current[m];
+            if (rows && waitingP) {
+              const confirmedRow = rows.find((r) => r.period === waitingP);
+              if (confirmedRow) {
+                confirmOfficialRound(m, confirmedRow);
+              }
+            }
+          }
+
+          setHistoryByMode((prev) => {
+            const next = { ...prev };
+            for (const cfg of GAME_MODES) {
+              const m = cfg.id;
+              if (!histUpdate[m]) continue;
+              const waitingP = waitingPeriodRef.current[m];
+              const exclude = waitingP ? new Set([waitingP]) : undefined;
+              const immutableList = Object.values(immutableRoundsRef.current[m]);
+              next[m] = buildContinuousHistory(
+                m,
+                now,
+                [...immutableList, ...histUpdate[m]!, ...prev[m]],
+                60,
+                exclude
+              );
+            }
+            return next;
+          });
+
           setForcedResults((prev) => ({
             '30s': forcedUpdate['30s'] !== undefined ? forcedUpdate['30s'] : prev['30s'],
             '1m': forcedUpdate['1m'] !== undefined ? forcedUpdate['1m'] : prev['1m'],
             '3m': forcedUpdate['3m'] !== undefined ? forcedUpdate['3m'] : prev['3m'],
             '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
+          }));
+
+          setPeriodPresets((prev) => ({
+            '30s': presetsUpdate['30s'] !== undefined ? presetsUpdate['30s'] : prev['30s'],
+            '1m': presetsUpdate['1m'] !== undefined ? presetsUpdate['1m'] : prev['1m'],
+            '3m': presetsUpdate['3m'] !== undefined ? presetsUpdate['3m'] : prev['3m'],
+            '5m': presetsUpdate['5m'] !== undefined ? presetsUpdate['5m'] : prev['5m'],
           }));
         })
       );
@@ -288,20 +388,40 @@ export default function App() {
       unsubs.push(
         subscribeToRounds((roundsByMode) => {
           const now = Date.now();
-          setHistoryByMode((prev) => ({
-            '30s': roundsByMode['30s']
-              ? buildContinuousHistory('30s', now, [...roundsByMode['30s'], ...prev['30s']], 60)
-              : prev['30s'],
-            '1m': roundsByMode['1m']
-              ? buildContinuousHistory('1m', now, [...roundsByMode['1m'], ...prev['1m']], 60)
-              : prev['1m'],
-            '3m': roundsByMode['3m']
-              ? buildContinuousHistory('3m', now, [...roundsByMode['3m'], ...prev['3m']], 60)
-              : prev['3m'],
-            '5m': roundsByMode['5m']
-              ? buildContinuousHistory('5m', now, [...roundsByMode['5m'], ...prev['5m']], 60)
-              : prev['5m'],
-          }));
+          for (const cfg of GAME_MODES) {
+            const m = cfg.id;
+            const rows = roundsByMode[m];
+            if (!rows || rows.length === 0) continue;
+            for (const r of rows) {
+              if (!immutableRoundsRef.current[m][r.period]) {
+                immutableRoundsRef.current[m][r.period] = r;
+              }
+              if (waitingPeriodRef.current[m] === r.period) {
+                waitingPeriodRef.current[m] = null;
+                setWaitingPeriodByMode((prev) =>
+                  prev[m] === r.period ? { ...prev, [m]: null } : prev
+                );
+              }
+            }
+          }
+          setHistoryByMode((prev) => {
+            const next = { ...prev };
+            for (const cfg of GAME_MODES) {
+              const m = cfg.id;
+              if (!roundsByMode[m]) continue;
+              const waitingP = waitingPeriodRef.current[m];
+              const exclude = waitingP ? new Set([waitingP]) : undefined;
+              const immutableList = Object.values(immutableRoundsRef.current[m]);
+              next[m] = buildContinuousHistory(
+                m,
+                now,
+                [...immutableList, ...roundsByMode[m]!, ...prev[m]],
+                60,
+                exclude
+              );
+            }
+            return next;
+          });
         })
       );
 
@@ -341,7 +461,17 @@ export default function App() {
         unsub();
       }
     };
-  }, [showToast, firestoreRetryKey]);
+  }, [showToast, firestoreRetryKey, confirmOfficialRound]);
+
+  // Direct real-time listener on `rounds/{waitingPeriod}` for the active mode so
+  // the moment Firestore confirms the official doc, the lock screen clears immediately.
+  const activeWaitingPeriod = waitingPeriodByMode[activeMode];
+  useEffect(() => {
+    if (!activeWaitingPeriod || !firestoreConnectedRef.current) return;
+    return subscribeToRoundDoc(activeMode, activeWaitingPeriod, (confirmed) => {
+      confirmOfficialRound(activeMode, confirmed);
+    });
+  }, [activeMode, activeWaitingPeriod, confirmOfficialRound]);
 
   // Live current user derived from Firestore `users` snapshot
   const currentUser = useMemo(
@@ -382,12 +512,12 @@ export default function App() {
     [activeMode, nowMs]
   );
 
-  // Auto-close bet slip during strict final 5-second lock
+  // Auto-close bet slip during strict final 5-second lock or while awaiting Firestore result
   useEffect(() => {
-    if (activePeriodInfo.timeLeft <= 5 && betSelection) {
+    if ((activePeriodInfo.timeLeft <= 5 || activeWaitingPeriod) && betSelection) {
       setBetSelection(null);
     }
-  }, [activePeriodInfo.timeLeft, betSelection]);
+  }, [activePeriodInfo.timeLeft, activeWaitingPeriod, betSelection]);
 
   // Authentic WinGo countdown beep strictly once per second at 5, 4, 3, 2, 1
   const lastCountdownKeyRef = useRef<string>('');
@@ -468,16 +598,15 @@ export default function App() {
 
           if (!firestoreConnectedRef.current) {
             const localResult = generateRoundResult(cfg.id, prevPeriod, currentNow, null);
-            setHistoryByMode((prev) => ({
-              ...prev,
-              [cfg.id]: buildContinuousHistory(
-                cfg.id,
-                currentNow,
-                [localResult, ...(prev[cfg.id] ?? [])],
-                60
-              ),
-            }));
+            confirmOfficialRound(cfg.id, localResult);
             continue;
+          }
+
+          // Enter "Waiting for Result..." lock screen synchronously in the SAME batched render
+          // as setNowMs(currentNow) so NO guessed or seeded number EVER flashes at 00:00!
+          if (!immutableRoundsRef.current[cfg.id][prevPeriod]) {
+            waitingPeriodRef.current[cfg.id] = prevPeriod;
+            setWaitingPeriodByMode((prev) => ({ ...prev, [cfg.id]: prevPeriod }));
           }
 
           rollRoundAndSettleInFirestore({
@@ -488,6 +617,9 @@ export default function App() {
             currentUserMobile: currentUserMobileRef.current,
           })
             .then(({ roundResult, currentUserSummary, winnerAnnouncements }) => {
+              // Lock official Firestore result immutably & clear "Waiting for Result..." screen
+              confirmOfficialRound(cfg.id, roundResult);
+
               if (winnerAnnouncements.length > 0) {
                 setRecentWinMarquee((curr) =>
                   [...winnerAnnouncements, ...curr].slice(0, 10)
@@ -511,7 +643,28 @@ export default function App() {
               }
             })
             .catch(() => {
-              // Handled in firestoreSync
+              // Retry once after brief backoff if network flickered during rollover
+              window.setTimeout(() => {
+                if (waitingPeriodRef.current[cfg.id] !== prevPeriod) return;
+                rollRoundAndSettleInFirestore({
+                  mode: cfg.id,
+                  finishedPeriod: prevPeriod,
+                  nextPeriod: info.period,
+                  nowMs: Date.now(),
+                  currentUserMobile: currentUserMobileRef.current,
+                })
+                  .then(({ roundResult }) => {
+                    confirmOfficialRound(cfg.id, roundResult);
+                  })
+                  .catch(() => {
+                    if (waitingPeriodRef.current[cfg.id] === prevPeriod) {
+                      waitingPeriodRef.current[cfg.id] = null;
+                      setWaitingPeriodByMode((prev) =>
+                        prev[cfg.id] === prevPeriod ? { ...prev, [cfg.id]: null } : prev
+                      );
+                    }
+                  });
+              }, 1500);
             })
             .finally(() => {
               // Keep rollingPeriodsRef bounded
@@ -525,7 +678,7 @@ export default function App() {
     }, 200);
 
     return () => window.clearInterval(interval);
-  }, []);
+  }, [confirmOfficialRound]);
 
   // ============================================================================
   // AUTH HANDLERS (LIVE FIRESTORE)
@@ -825,20 +978,36 @@ export default function App() {
   // ============================================================================
   // ADMIN PANEL HANDLERS (REAL-TIME FIRESTORE SYNC ACROSS ALL PHONES)
   // ============================================================================
-  const handleSetForcedResult = useCallback(
-    async (mode: GameModeId, number: number | null) => {
-      const ok = await setForcedNumberInFirestore(mode, number);
+  const handleSetPeriodPreset = useCallback(
+    async ({
+      mode,
+      periodId,
+      number,
+      isCurrentPeriod,
+    }: {
+      mode: GameModeId;
+      periodId: string;
+      number: number | null;
+      isCurrentPeriod: boolean;
+    }): Promise<boolean> => {
+      const ok = await setPeriodPresetInFirestore({
+        mode,
+        periodId,
+        number,
+        isCurrentPeriod,
+      });
       if (!ok) {
-        showToast('Could not update result lock in Firebase. Please retry.', 'info');
-        return;
+        showToast('Could not save result lock in Firebase. Please retry.', 'info');
+        return false;
       }
-      soundEngine.playClick();
+      soundEngine.playBetConfirm();
       showToast(
         number !== null
-          ? `Locked ${MODE_MAP[mode].label} next result to #${number} (Live synced)`
-          : `${MODE_MAP[mode].label} switched to Auto / Random mode`,
+          ? `Locked ${MODE_MAP[mode].label} Period ${periodId.slice(-4)} → #${number} (Live synced)`
+          : `Cleared lock for ${MODE_MAP[mode].label} Period ${periodId.slice(-4)} (Auto mode)`,
         'info'
       );
+      return true;
     },
     [showToast]
   );
@@ -1003,16 +1172,17 @@ export default function App() {
     [currentUserBets, activeMode, activePeriodInfo.period]
   );
 
-  const activeModeHistory = useMemo(
-    () =>
-      buildContinuousHistory(
-        activeMode,
-        activePeriodInfo.periodStartMs,
-        historyByMode[activeMode] ?? [],
-        60
-      ),
-    [activeMode, activePeriodInfo.periodStartMs, historyByMode]
-  );
+  const activeModeHistory = useMemo(() => {
+    const exclude = activeWaitingPeriod ? new Set([activeWaitingPeriod]) : undefined;
+    const immutableList = Object.values(immutableRoundsRef.current[activeMode]);
+    return buildContinuousHistory(
+      activeMode,
+      activePeriodInfo.periodStartMs,
+      [...immutableList, ...(historyByMode[activeMode] ?? [])],
+      60,
+      exclude
+    );
+  }, [activeMode, activePeriodInfo.periodStartMs, historyByMode, activeWaitingPeriod]);
 
   const combinedMarquee = useMemo(() => {
     const ann = siteConfig.announcement.trim();
@@ -1095,12 +1265,13 @@ export default function App() {
           paymentRequests={paymentRequests}
           siteConfig={siteConfig}
           forcedResults={forcedResults}
+          periodPresets={periodPresets}
           onExitToPlayer={() => {
             soundEngine.playClick();
             setAdminViewOpen(false);
           }}
           onLogout={handleLogout}
-          onSetForcedResult={handleSetForcedResult}
+          onSetPeriodPreset={handleSetPeriodPreset}
           onAdjustUserBalance={handleAdjustUserBalance}
           onToggleBlockUser={handleToggleBlockUser}
           onProcessRequest={handleProcessRequest}
@@ -1177,6 +1348,7 @@ export default function App() {
               period={activePeriodInfo.period}
               timeLeft={activePeriodInfo.timeLeft}
               recentResults={activeModeHistory}
+              waitingPeriod={activeWaitingPeriod}
               language={session.preferences.language}
               onOpenHowToPlay={() => {
                 soundEngine.playClick();
@@ -1186,13 +1358,14 @@ export default function App() {
 
             <BettingBoard
               timeLeft={activePeriodInfo.timeLeft}
+              waitingPeriod={activeWaitingPeriod}
               selectedMultiplier={quickMultiplier}
               onSelectMultiplier={(m) => {
                 soundEngine.playClick();
                 setQuickMultiplier(m);
               }}
               onOpenBetSlip={(sel) => {
-                if (activePeriodInfo.timeLeft <= 5) return;
+                if (activePeriodInfo.timeLeft <= 5 || activeWaitingPeriod) return;
                 if (currentUser.status === 'blocked') {
                   showToast('Your account is blocked.', 'info');
                   return;
@@ -1207,6 +1380,7 @@ export default function App() {
             <HistorySection
               activeMode={activeMode}
               history={activeModeHistory}
+              waitingPeriod={activeWaitingPeriod}
               userBets={currentUserBets}
               language={session.preferences.language}
             />

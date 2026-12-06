@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { ChevronLeft, ChevronRight, ChevronDown, Inbox } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ChevronDown, Inbox, Loader2 } from 'lucide-react';
 import {
   BetColor,
   GameModeId,
@@ -14,6 +14,7 @@ import { t } from '../utils/i18n';
 interface HistorySectionProps {
   activeMode: GameModeId;
   history: RoundResult[];
+  waitingPeriod?: string | null;
   userBets: UserBet[];
   language: Language;
 }
@@ -71,6 +72,7 @@ function getSelectionBadgeStyle(bet: UserBet): { bg: string; short: string } {
 export const HistorySection: React.FC<HistorySectionProps> = ({
   activeMode,
   history,
+  waitingPeriod,
   userBets,
   language,
 }) => {
@@ -161,6 +163,17 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
           </div>
 
           <div className="divide-y divide-slate-100">
+            {safeGamePage === 1 && waitingPeriod && (
+              <div className="grid grid-cols-12 items-center py-2.5 px-3 text-center bg-amber-50/80">
+                <div className="col-span-5 text-left pl-1 font-mono-num text-[12px] font-bold text-amber-900 truncate">
+                  {waitingPeriod}
+                </div>
+                <div className="col-span-7 flex items-center justify-center gap-1.5 text-[11px] font-extrabold text-amber-700">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{t(language, 'waitingForResult')}</span>
+                </div>
+              </div>
+            )}
             {pagedHistory.map((row) => (
               <div
                 key={row.period}
@@ -268,6 +281,17 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
               </div>
             ))}
           </div>
+
+          {/* Waiting banner on Chart tab while awaiting official Firestore result */}
+          {safeChartPage === 1 && waitingPeriod && (
+            <div className="px-3 py-2 bg-amber-50 border-b border-amber-200/70 flex items-center justify-between text-[11px] font-bold text-amber-800">
+              <span className="font-mono-num">{waitingPeriod}</span>
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                {t(language, 'waitingForResult')}
+              </span>
+            </div>
+          )}
 
           {/* Trend Rows with SVG Line Connecting Winning Numbers */}
           <div className="relative px-2 py-1 overflow-x-hidden">

@@ -10,6 +10,7 @@ interface PeriodBannerProps {
   period: string;
   timeLeft: number;
   recentResults: RoundResult[];
+  waitingPeriod?: string | null;
   language: Language;
   onOpenHowToPlay: () => void;
 }
@@ -33,13 +34,14 @@ export const PeriodBanner: React.FC<PeriodBannerProps> = ({
   period,
   timeLeft,
   recentResults,
+  waitingPeriod,
   language,
   onOpenHowToPlay,
 }) => {
   const modeCfg = MODE_MAP[mode];
   const { m1, m2, s1, s2 } = formatTimeMMSS(timeLeft);
   const isUrgent = timeLeft <= 5;
-  const last5 = recentResults.slice(0, 5);
+  const lastBalls = waitingPeriod ? recentResults.slice(0, 4) : recentResults.slice(0, 5);
 
   return (
     <div className="px-3.5 mt-3">
@@ -82,9 +84,17 @@ export const PeriodBanner: React.FC<PeriodBannerProps> = ({
               </div>
             </div>
 
-            {/* Last 5 winning balls */}
+            {/* Last 5 winning balls (never shows a guessed ball while awaiting Firestore confirmation) */}
             <div className="flex items-center gap-1.5 mt-2.5">
-              {last5.map((r) => (
+              {waitingPeriod && (
+                <div
+                  title={t(language, 'waitingForResult')}
+                  className="w-6 h-6 rounded-full bg-amber-300/25 border border-amber-200/80 text-amber-100 flex items-center justify-center font-mono-num text-[11px] font-black animate-pulse"
+                >
+                  ?
+                </div>
+              )}
+              {lastBalls.map((r) => (
                 <NumberBall key={r.period} num={r.number} size="xs" />
               ))}
             </div>

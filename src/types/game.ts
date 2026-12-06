@@ -146,6 +146,7 @@ export interface SiteConfig {
 }
 
 export type ForcedResultsMap = Record<GameModeId, number | null>;
+export type PeriodPresetsMap = Record<GameModeId, Record<string, number>>;
 
 export interface UserSettings {
   soundEnabled: boolean;

@@ -59,6 +59,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     privacyPolicy: 'Privacy Agreement',
     logOut: 'Log Out',
     openAdminPanel: 'Open Admin Panel',
+    waitingForResult: 'Waiting for Result...',
   },
   hi: {
     walletBalance: 'वॉलेट बैलेंस',
@@ -118,6 +119,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     privacyPolicy: 'गोपनीयता समझौता',
     logOut: 'लॉग आउट',
     openAdminPanel: 'एडमिन पैनल खोलें',
+    waitingForResult: 'परिणाम की प्रतीक्षा...',
   },
 };
 

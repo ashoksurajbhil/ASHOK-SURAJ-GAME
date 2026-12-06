@@ -110,6 +110,12 @@ export function getPeriodInfoForTime(modeId: GameModeId, nowMs: number) {
   };
 }
 
+/** Returns deterministic Period Info for the upcoming period immediately following the active one */
+export function getNextPeriodInfo(modeId: GameModeId, nowMs: number) {
+  const current = getPeriodInfoForTime(modeId, nowMs);
+  return getPeriodInfoForTime(modeId, current.periodEndMs + 1000);
+}
+
 export function generateRoundResult(
   modeId: GameModeId,
   period: string,
@@ -134,12 +140,15 @@ export function generateRoundResult(
  * Builds a strict, unbroken descending sequence of completed periods for a mode
  * with ZERO skipped or duplicate periods. Uses canonical Firestore results when
  * present and deterministic seeded-hash fallbacks for any unwritten past periods.
+ * Pass `excludePeriods` to withhold a just-finished period while waiting for
+ * official Firestore confirmation (prevents any temporary/seeded number from flashing).
  */
 export function buildContinuousHistory(
   modeId: GameModeId,
   nowMs: number,
   storedHistory: RoundResult[] = [],
-  count = 60
+  count = 60,
+  excludePeriods?: ReadonlySet<string>
 ): RoundResult[] {
   const cfg = MODE_MAP[modeId];
   const durationMs = cfg.durationSec * 1000;
@@ -171,6 +180,9 @@ export function buildContinuousHistory(
   for (let i = 1; i <= count; i++) {
     const pastStartMs = currentInfo.periodStartMs - i * durationMs;
     const pastInfo = getPeriodInfoForTime(modeId, pastStartMs);
+    if (excludePeriods && excludePeriods.has(pastInfo.period)) {
+      continue;
+    }
     const canonical = byPeriod.get(pastInfo.period);
     if (canonical) {
       continuous.push(canonical);

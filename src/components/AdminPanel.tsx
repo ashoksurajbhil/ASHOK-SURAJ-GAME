@@ -27,6 +27,7 @@ import {
   ForcedResultsMap,
   GameModeId,
   PaymentRequest,
+  PeriodPresetsMap,
   SiteConfig,
   UserAccount,
   UserBet,
@@ -36,6 +37,7 @@ import {
   formatTimeMMSS,
   GAME_MODES,
   getColorsForNumber,
+  getNextPeriodInfo,
   getPeriodInfoForTime,
   getSizeForNumber,
   MODE_MAP,
@@ -52,9 +54,15 @@ interface AdminPanelProps {
   paymentRequests: PaymentRequest[];
   siteConfig: SiteConfig;
   forcedResults: ForcedResultsMap;
+  periodPresets: PeriodPresetsMap;
   onExitToPlayer: () => void;
   onLogout: () => void;
-  onSetForcedResult: (mode: GameModeId, number: number | null) => void;
+  onSetPeriodPreset: (params: {
+    mode: GameModeId;
+    periodId: string;
+    number: number | null;
+    isCurrentPeriod: boolean;
+  }) => Promise<boolean> | boolean;
   onAdjustUserBalance: (userId: string, delta: number) => void;
   onToggleBlockUser: (userId: string) => void;
   onProcessRequest: (
@@ -79,9 +87,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   paymentRequests,
   siteConfig,
   forcedResults,
+  periodPresets,
   onExitToPlayer,
   onLogout,
-  onSetForcedResult,
+  onSetPeriodPreset,
   onAdjustUserBalance,
   onToggleBlockUser,
   onProcessRequest,
@@ -90,6 +99,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [controlMode, setControlMode] = useState<GameModeId>('1m');
+  const [targetSlot, setTargetSlot] = useState<'current' | 'next'>('current');
+  const [draftNumber, setDraftNumber] = useState<number | null>(null);
+  const [savingPreset, setSavingPreset] = useState<boolean>(false);
 
   // Users tab state
   const [userQuery, setUserQuery] = useState('');
@@ -180,9 +192,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftUpiQrUrl(siteConfig.upiQrUrl ?? '');
   }, [siteConfig]);
 
-  // Period info for controlMode
+  // Period info for controlMode (Current + Next)
   const controlPeriodInfo = useMemo(
     () => getPeriodInfoForTime(controlMode, nowMs),
+    [controlMode, nowMs]
+  );
+  const nextPeriodInfo = useMemo(
+    () => getNextPeriodInfo(controlMode, nowMs),
     [controlMode, nowMs]
   );
   const { m1, m2, s1, s2 } = formatTimeMMSS(controlPeriodInfo.timeLeft);
@@ -264,7 +280,92 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return paymentRequests.filter((r) => r.status !== 'pending');
   }, [paymentRequests, requestFilter]);
 
-  const lockedNumber = forcedResults[controlMode];
+  const modePresets = periodPresets[controlMode] ?? {};
+  const currentPeriodLocked: number | null =
+    typeof modePresets[controlPeriodInfo.period] === 'number'
+      ? modePresets[controlPeriodInfo.period]
+      : forcedResults[controlMode];
+  const nextPeriodLocked: number | null =
+    typeof modePresets[nextPeriodInfo.period] === 'number'
+      ? modePresets[nextPeriodInfo.period]
+      : null;
+
+  const targetPeriodId =
+    targetSlot === 'current' ? controlPeriodInfo.period : nextPeriodInfo.period;
+  const activeTargetLocked =
+    targetSlot === 'current' ? currentPeriodLocked : nextPeriodLocked;
+  const lockedNumber = currentPeriodLocked;
+
+  // Keep draftNumber synced when switching mode or target slot (Current / Next)
+  useEffect(() => {
+    setDraftNumber(activeTargetLocked);
+  }, [controlMode, targetSlot, targetPeriodId]);
+
+  const upcomingModeLocks = useMemo(() => {
+    const entries: Array<{ period: string; number: number; label: string }> = [];
+    const seen = new Set<string>();
+    if (currentPeriodLocked !== null) {
+      entries.push({
+        period: controlPeriodInfo.period,
+        number: currentPeriodLocked,
+        label: 'Current',
+      });
+      seen.add(controlPeriodInfo.period);
+    }
+    if (nextPeriodLocked !== null) {
+      entries.push({
+        period: nextPeriodInfo.period,
+        number: nextPeriodLocked,
+        label: 'Next',
+      });
+      seen.add(nextPeriodInfo.period);
+    }
+    for (const [p, n] of Object.entries(modePresets)) {
+      if (!seen.has(p) && p >= controlPeriodInfo.period) {
+        entries.push({ period: p, number: n, label: 'Scheduled' });
+      }
+    }
+    return entries.sort((a, b) => a.period.localeCompare(b.period));
+  }, [
+    modePresets,
+    currentPeriodLocked,
+    nextPeriodLocked,
+    controlPeriodInfo.period,
+    nextPeriodInfo.period,
+  ]);
+
+  const handleLockTargetPeriod = async () => {
+    if (draftNumber === null || savingPreset) return;
+    setSavingPreset(true);
+    try {
+      await onSetPeriodPreset({
+        mode: controlMode,
+        periodId: targetPeriodId,
+        number: draftNumber,
+        isCurrentPeriod: targetSlot === 'current',
+      });
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleClearPeriodLock = async (periodId: string, isCurrent: boolean) => {
+    if (savingPreset) return;
+    setSavingPreset(true);
+    try {
+      await onSetPeriodPreset({
+        mode: controlMode,
+        periodId,
+        number: null,
+        isCurrentPeriod: isCurrent,
+      });
+      if (periodId === targetPeriodId) {
+        setDraftNumber(null);
+      }
+    } finally {
+      setSavingPreset(false);
+    }
+  };
 
   const handleConfirmAdjust = (userId: string, mode: 'add' | 'deduct') => {
     const raw = Number(adjustAmount);
@@ -485,8 +586,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="divide-y divide-slate-100">
                 {GAME_MODES.map((m) => {
                   const info = getPeriodInfoForTime(m.id, nowMs);
+                  const nextInfo = getNextPeriodInfo(m.id, nowMs);
                   const tm = formatTimeMMSS(info.timeLeft);
-                  const forced = forcedResults[m.id];
+                  const mPresets = periodPresets[m.id] ?? {};
+                  const curLock =
+                    typeof mPresets[info.period] === 'number'
+                      ? mPresets[info.period]
+                      : forcedResults[m.id];
+                  const nxtLock =
+                    typeof mPresets[nextInfo.period] === 'number'
+                      ? mPresets[nextInfo.period]
+                      : null;
                   return (
                     <div
                       key={m.id}
@@ -498,13 +608,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {info.period}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-2">
                         <span
                           className={`text-[10px] font-bold ${
-                            forced !== null ? 'text-amber-600' : 'text-slate-400'
+                            curLock !== null || nxtLock !== null
+                              ? 'text-amber-600'
+                              : 'text-slate-400'
                           }`}
                         >
-                          {forced !== null ? `Locked: #${forced}` : 'Auto'}
+                          {curLock !== null
+                            ? `Cur: #${curLock}`
+                            : nxtLock !== null
+                            ? `Next: #${nxtLock}`
+                            : 'Auto'}
                         </span>
                         <span className="font-mono-num font-extrabold text-red-600 bg-red-50 px-2 py-0.5 rounded-md">
                           {tm.m1}{tm.m2}:{tm.s1}{tm.s2}
@@ -518,45 +634,89 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
 
-        {/* TAB 2: LIVE RESULT CONTROL */}
+        {/* TAB 2: LIVE RESULT CONTROL — "SET PERIOD RESULT" */}
         {activeTab === 'control' && (
           <div className="p-3.5 space-y-3.5">
-            {/* Mode Selector */}
+            {/* Live Running Modes Selector (All 4 Modes with Countdown & Lock Status) */}
             <div className="grid grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-100 shadow-xs">
-              {GAME_MODES.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setControlMode(m.id)}
-                  className={`py-2 rounded-xl text-xs font-extrabold transition cursor-pointer ${
-                    controlMode === m.id
-                      ? 'bg-[#E52B2B] text-white shadow-xs'
-                      : 'text-slate-500 hover:bg-slate-50'
-                  }`}
-                >
-                  {m.shortLabel}
-                </button>
-              ))}
+              {GAME_MODES.map((m) => {
+                const mInfo = getPeriodInfoForTime(m.id, nowMs);
+                const mNext = getNextPeriodInfo(m.id, nowMs);
+                const mTm = formatTimeMMSS(mInfo.timeLeft);
+                const mPresets = periodPresets[m.id] ?? {};
+                const curL =
+                  typeof mPresets[mInfo.period] === 'number'
+                    ? mPresets[mInfo.period]
+                    : forcedResults[m.id];
+                const nxtL =
+                  typeof mPresets[mNext.period] === 'number'
+                    ? mPresets[mNext.period]
+                    : null;
+                const active = controlMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setControlMode(m.id)}
+                    className={`py-2 px-1 rounded-xl flex flex-col items-center gap-0.5 transition cursor-pointer ${
+                      active
+                        ? 'bg-[#E52B2B] text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="text-xs font-extrabold leading-none">
+                      {m.shortLabel}
+                    </span>
+                    <span
+                      className={`font-mono-num text-[10px] font-bold ${
+                        active
+                          ? mInfo.timeLeft <= 5
+                            ? 'text-amber-200'
+                            : 'text-white/90'
+                          : mInfo.timeLeft <= 5
+                          ? 'text-red-600'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {mTm.m1}{mTm.m2}:{mTm.s1}{mTm.s2}
+                    </span>
+                    {(curL !== null || nxtL !== null) && (
+                      <span
+                        className={`mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-black leading-tight ${
+                          active
+                            ? 'bg-amber-300 text-slate-950'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        #{curL ?? nxtL}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Live Period & Timer Box */}
-            <div className="bg-[#181B24] text-white rounded-2xl p-4 shadow-md">
-              <div className="flex items-center justify-between">
+            {/* Prominent "Set Period Result" Control Card */}
+            <div className="bg-white rounded-2xl p-4 border border-slate-100 shadow-xs space-y-3.5">
+              <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="text-[11px] font-semibold text-slate-400">
-                    {MODE_MAP[controlMode].label} · Active Period
+                  <div className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <Lock className="w-4 h-4 text-[#E52B2B]" />
+                    <span>Set Period Result</span>
                   </div>
-                  <div className="font-mono-num text-sm font-extrabold mt-0.5">
-                    {controlPeriodInfo.period}
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Direct Firestore lock — zero flash, never changes once shown
                   </div>
                 </div>
-                <div className="text-right">
-                  <div className="text-[10px] text-slate-400">Time Remaining</div>
+                <div className="text-right shrink-0">
+                  <div className="text-[10px] font-semibold text-slate-400">
+                    {MODE_MAP[controlMode].label}
+                  </div>
                   <div
-                    className={`font-mono-num text-2xl font-black ${
+                    className={`font-mono-num text-lg font-black leading-tight ${
                       controlPeriodInfo.timeLeft <= 5
-                        ? 'text-amber-400'
-                        : 'text-emerald-400'
+                        ? 'text-[#E52B2B]'
+                        : 'text-emerald-600'
                     }`}
                   >
                     {m1}{m2}:{s1}{s2}
@@ -564,125 +724,235 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
-              {/* Current Period Bet Volume Breakdown */}
-              <div className="mt-4 pt-3 border-t border-white/10">
-                <div className="flex items-center justify-between text-[11px] text-slate-300 mb-2">
-                  <span>Current Round Bet Volume</span>
-                  <span className="font-mono-num font-bold text-white">
-                    Total {formatINR(livePeriodVolume.total)}
-                  </span>
-                </div>
-                <div className="grid grid-cols-5 gap-1.5 text-center">
-                  <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/30 py-1.5 px-1 min-w-0">
-                    <div className="text-[10px] font-bold text-emerald-300">Green</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
-                      ₹{livePeriodVolume.green}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-purple-500/20 border border-purple-500/30 py-1.5 px-1 min-w-0">
-                    <div className="text-[10px] font-bold text-purple-300">Violet</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
-                      ₹{livePeriodVolume.violet}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-red-500/20 border border-red-500/30 py-1.5 px-1 min-w-0">
-                    <div className="text-[10px] font-bold text-red-300">Red</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
-                      ₹{livePeriodVolume.red}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-amber-500/20 border border-amber-500/30 py-1.5 px-1 min-w-0">
-                    <div className="text-[10px] font-bold text-amber-300">Big</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
-                      ₹{livePeriodVolume.big}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-blue-500/20 border border-blue-500/30 py-1.5 px-1 min-w-0">
-                    <div className="text-[10px] font-bold text-blue-300">Small</div>
-                    <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
-                      ₹{livePeriodVolume.small}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Result Lock Selector Card */}
-            <div className="bg-white rounded-2xl p-4 border border-slate-100 shadow-xs space-y-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-extrabold text-slate-900">
-                    Next Round Result Setter
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Tap any ball (0–9) to lock the exact draw result
-                  </div>
-                </div>
-
-                {/* Auto / Random Mode Toggle */}
+              {/* Target Period Selector: Current Period vs Next Period */}
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => onSetForcedResult(controlMode, null)}
-                  className={`h-8 px-3 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
-                    lockedNumber === null
-                      ? 'bg-[#17B15E] text-white shadow-xs'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  onClick={() => setTargetSlot('current')}
+                  className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                    targetSlot === 'current'
+                      ? 'bg-red-50/80 border-[#E52B2B] ring-1 ring-[#E52B2B]/30'
+                      : 'bg-[#F8F9FC] border-slate-200 hover:border-slate-300'
                   }`}
                 >
-                  <Shuffle className="w-3.5 h-3.5" />
-                  <span>Auto / Random</span>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wide text-[#E52B2B]">
+                      Current Period
+                    </span>
+                    <span
+                      className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                        currentPeriodLocked !== null
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {currentPeriodLocked !== null ? `#${currentPeriodLocked}` : 'AUTO'}
+                    </span>
+                  </div>
+                  <div className="mt-1 font-mono-num text-[11px] font-extrabold text-slate-900 truncate">
+                    {controlPeriodInfo.period}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">
+                    Ends in {m1}{m2}:{s1}{s2}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setTargetSlot('next')}
+                  className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                    targetSlot === 'next'
+                      ? 'bg-red-50/80 border-[#E52B2B] ring-1 ring-[#E52B2B]/30'
+                      : 'bg-[#F8F9FC] border-slate-200 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wide text-indigo-700">
+                      Next Period
+                    </span>
+                    <span
+                      className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                        nextPeriodLocked !== null
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {nextPeriodLocked !== null ? `#${nextPeriodLocked}` : 'AUTO'}
+                    </span>
+                  </div>
+                  <div className="mt-1 font-mono-num text-[11px] font-extrabold text-slate-900 truncate">
+                    {nextPeriodInfo.period}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">
+                    Upcoming round
+                  </div>
                 </button>
               </div>
 
-              {/* Active Lock Banner */}
-              <div
-                className={`rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs font-bold ${
-                  lockedNumber !== null
-                    ? 'bg-amber-50 border border-amber-300 text-amber-900'
-                    : 'bg-[#F5F6FA] border border-slate-200 text-slate-600'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  {lockedNumber !== null ? (
-                    <Lock className="w-4 h-4 text-amber-600" />
-                  ) : (
-                    <Shuffle className="w-4 h-4 text-emerald-600" />
-                  )}
-                  <span>
-                    {lockedNumber !== null
-                      ? `Locked Next Result: #${lockedNumber} (${getColorsForNumber(
-                          lockedNumber
-                        ).join(' + ')}, ${getSizeForNumber(lockedNumber)})`
-                      : 'Auto / Random Mode Active'}
+              {/* 0-9 Number Ball Picker */}
+              <div>
+                <div className="flex items-center justify-between text-[11px] mb-2">
+                  <span className="font-bold text-slate-700">
+                    Choose Winning Number (0–9)
                   </span>
+                  {draftNumber !== null && (
+                    <span className="font-bold text-amber-700">
+                      #{draftNumber} · {getColorsForNumber(draftNumber).join(' + ')} ·{' '}
+                      {getSizeForNumber(draftNumber).toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-5 gap-2">
+                  {NUMBERS.map((num) => {
+                    const isSelected = draftNumber === num;
+                    const isSavedLock = activeTargetLocked === num;
+                    const numVol =
+                      targetSlot === 'current' ? livePeriodVolume.numbers[num] : 0;
+                    return (
+                      <button
+                        key={num}
+                        type="button"
+                        onClick={() => setDraftNumber(num)}
+                        className={`relative flex flex-col items-center p-1.5 rounded-xl border transition cursor-pointer active:scale-95 ${
+                          isSelected
+                            ? 'bg-amber-50 border-amber-500 ring-2 ring-amber-400/40 shadow-sm'
+                            : 'bg-[#F8F9FC] border-slate-100 hover:border-slate-300'
+                        }`}
+                      >
+                        <NumberBall num={num} size="sm" highlighted={isSelected} />
+                        <span className="mt-1 font-mono-num text-[10px] font-bold text-slate-600">
+                          {isSavedLock
+                            ? 'LOCKED'
+                            : numVol > 0
+                            ? `₹${numVol}`
+                            : getSizeForNumber(num) === 'big'
+                            ? 'Big'
+                            : 'Small'}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              {/* 0-9 Ball Grid with per-number bet totals */}
-              <div className="grid grid-cols-5 gap-2.5 pt-1">
-                {NUMBERS.map((num) => {
-                  const isLocked = lockedNumber === num;
-                  const numVol = livePeriodVolume.numbers[num];
-                  return (
-                    <button
-                      key={num}
-                      type="button"
-                      onClick={() =>
-                        onSetForcedResult(controlMode, isLocked ? null : num)
-                      }
-                      className={`flex flex-col items-center p-1.5 rounded-xl border transition cursor-pointer active:scale-95 ${
-                        isLocked
-                          ? 'bg-amber-50 border-amber-400 shadow-sm'
-                          : 'bg-[#F8F9FC] border-slate-100 hover:border-slate-300'
-                      }`}
+              {/* Primary Lock CTA + Auto/Clear Button */}
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={draftNumber === null || savingPreset}
+                  onClick={handleLockTargetPeriod}
+                  className="flex-1 h-11 rounded-xl bg-gradient-to-r from-[#F95959] to-[#CC1F28] hover:brightness-105 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer active:scale-[0.98]"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    {savingPreset
+                      ? 'Saving Lock...'
+                      : draftNumber !== null
+                      ? `Lock #${draftNumber} for ${
+                          targetSlot === 'current' ? 'Current' : 'Next'
+                        } Period`
+                      : `Select a Number to Lock`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={activeTargetLocked === null || savingPreset}
+                  onClick={() =>
+                    handleClearPeriodLock(targetPeriodId, targetSlot === 'current')
+                  }
+                  className="h-11 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-700 text-xs font-extrabold inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+                  title="Clear Lock & Return to Auto Mode"
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  <span>Auto</span>
+                </button>
+              </div>
+
+              {/* Active Locked Presets Summary */}
+              {upcomingModeLocks.length > 0 && (
+                <div className="pt-2.5 border-t border-slate-100 space-y-1.5">
+                  <div className="text-[11px] font-extrabold text-slate-700">
+                    Active Locked Results ({MODE_MAP[controlMode].label})
+                  </div>
+                  {upcomingModeLocks.map((item) => (
+                    <div
+                      key={item.period}
+                      className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-xs"
                     >
-                      <NumberBall num={num} size="sm" highlighted={isLocked} />
-                      <span className="mt-1 font-mono-num text-[10px] font-bold text-slate-600">
-                        {numVol > 0 ? `₹${numVol}` : isLocked ? 'LOCK' : '—'}
-                      </span>
-                    </button>
-                  );
-                })}
+                      <div className="flex items-center gap-2 min-w-0">
+                        <NumberBall num={item.number} size="xs" />
+                        <div className="min-w-0">
+                          <div className="font-mono-num text-[11px] font-extrabold text-slate-900 truncate">
+                            {item.period}
+                          </div>
+                          <div className="text-[10px] font-bold text-amber-800">
+                            {item.label} · {getColorsForNumber(item.number).join(' + ')} ·{' '}
+                            {getSizeForNumber(item.number).toUpperCase()}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savingPreset}
+                        onClick={() =>
+                          handleClearPeriodLock(
+                            item.period,
+                            item.period === controlPeriodInfo.period
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-[10px] font-extrabold text-amber-900 hover:bg-amber-100 cursor-pointer shrink-0"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Live Period Bet Volume Breakdown Card */}
+            <div className="bg-[#181B24] text-white rounded-2xl p-4 shadow-md">
+              <div className="flex items-center justify-between text-[11px] text-slate-300 mb-2.5">
+                <span className="font-bold">
+                  Current Round Live Bets ({controlPeriodInfo.period.slice(-6)})
+                </span>
+                <span className="font-mono-num font-extrabold text-white">
+                  Total {formatINR(livePeriodVolume.total)}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5 text-center">
+                <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/30 py-1.5 px-1 min-w-0">
+                  <div className="text-[10px] font-bold text-emerald-300">Green</div>
+                  <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
+                    ₹{livePeriodVolume.green}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-purple-500/20 border border-purple-500/30 py-1.5 px-1 min-w-0">
+                  <div className="text-[10px] font-bold text-purple-300">Violet</div>
+                  <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
+                    ₹{livePeriodVolume.violet}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-red-500/20 border border-red-500/30 py-1.5 px-1 min-w-0">
+                  <div className="text-[10px] font-bold text-red-300">Red</div>
+                  <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
+                    ₹{livePeriodVolume.red}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-amber-500/20 border border-amber-500/30 py-1.5 px-1 min-w-0">
+                  <div className="text-[10px] font-bold text-amber-300">Big</div>
+                  <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
+                    ₹{livePeriodVolume.big}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-blue-500/20 border border-blue-500/30 py-1.5 px-1 min-w-0">
+                  <div className="text-[10px] font-bold text-blue-300">Small</div>
+                  <div className="font-mono-num text-[11px] font-extrabold mt-0.5 truncate">
+                    ₹{livePeriodVolume.small}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
