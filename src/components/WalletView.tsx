@@ -279,8 +279,12 @@ export const WalletView: React.FC<WalletViewProps> = ({
                         </span>
                       </div>
                       <div className="font-mono-num text-[10px] text-slate-400 truncate mt-0.5">
-                        {req.type === 'deposit' ? 'UTR: ' : 'UPI: '}
-                        {req.reference}
+                        {req.type === 'deposit'
+                          ? `UTR: ${req.reference}`
+                          : req.reference.startsWith('UPI:') ||
+                            req.reference.startsWith('Bank:')
+                          ? req.reference
+                          : `UPI: ${req.reference}`}
                       </div>
                     </div>
                     <div className="text-right shrink-0">

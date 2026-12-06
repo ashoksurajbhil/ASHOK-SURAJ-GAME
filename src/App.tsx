@@ -35,6 +35,7 @@ import {
   changeAdminPasswordInFirestore,
   claimCheckInInFirestore,
   claimMissionInFirestore,
+  claimPromotionCommissionInFirestore,
   DEFAULT_SITE_CONFIG,
   loginUserFromFirestore,
   placeBetInFirestore,
@@ -65,7 +66,10 @@ import { HistorySection } from './components/HistorySection';
 import { BetSlipModal } from './components/BetSlipModal';
 import { ResultModal } from './components/ResultModal';
 import { HowToPlayModal } from './components/HowToPlayModal';
-import { DepositWithdrawModal } from './components/DepositWithdrawModal';
+import {
+  DepositWithdrawModal,
+  PaymentSubmitPayload,
+} from './components/DepositWithdrawModal';
 import { ActivityView } from './components/ActivityView';
 import { PromotionView } from './components/PromotionView';
 import { WalletView } from './components/WalletView';
@@ -736,27 +740,31 @@ export default function App() {
   );
 
   const handleSubmitPaymentRequest = useCallback(
-    async (type: 'deposit' | 'withdraw', amount: number, reference: string) => {
+    async (payload: PaymentSubmitPayload): Promise<boolean> => {
       const mobile = currentUserMobileRef.current;
-      if (!mobile) return;
+      if (!mobile) return false;
 
       const res = await submitPaymentRequestInFirestore({
         mobile,
-        type,
-        amount,
-        reference,
+        type: payload.type,
+        amount: payload.amount,
+        reference: payload.reference,
+        method: payload.method,
+        bankAccount: payload.bankAccount,
+        upiId: payload.upiId,
       });
       if (!res.ok) {
         showToast(res.error || 'Request failed.', 'info');
-        return;
+        return false;
       }
 
       soundEngine.playBetConfirm();
       showToast(
-        type === 'deposit'
-          ? `Deposit request of ${formatINR(amount)} submitted (Pending approval)`
-          : `Withdraw request of ${formatINR(amount)} submitted (Pending approval)`
+        payload.type === 'deposit'
+          ? `Deposit request of ${formatINR(payload.amount)} submitted (Pending Admin verification)`
+          : `Withdraw request of ${formatINR(payload.amount)} submitted (Held pending Admin payout)`
       );
+      return true;
     },
     [showToast]
   );
@@ -771,31 +779,48 @@ export default function App() {
     }
   }, [showToast]);
 
-  const handleClaimCheckIn = useCallback(
-    async (reward: number) => {
-      const mobile = currentUserMobileRef.current;
-      if (!mobile) return;
-      const ok = await claimCheckInInFirestore(mobile, reward);
-      if (ok) {
-        soundEngine.playWin();
-        showToast(`Check-in claimed! +${formatINR(reward)} added to wallet`);
-      }
-    },
-    [showToast]
-  );
+  const handleClaimCheckIn = useCallback(async () => {
+    const mobile = currentUserMobileRef.current;
+    if (!mobile) return;
+    const res = await claimCheckInInFirestore(mobile);
+    if (res.ok && res.reward) {
+      soundEngine.playWin();
+      showToast(
+        `Day ${res.day} Check-in claimed! +${formatINR(res.reward)} added to wallet`
+      );
+    } else if (res.error) {
+      showToast(res.error, 'info');
+    }
+  }, [showToast]);
 
   const handleClaimMission = useCallback(
     async (missionId: string, reward: number, title: string) => {
       const mobile = currentUserMobileRef.current;
       if (!mobile) return;
-      const ok = await claimMissionInFirestore(mobile, missionId, reward, title);
-      if (ok) {
+      const res = await claimMissionInFirestore(mobile, missionId, reward, title);
+      if (res.ok) {
         soundEngine.playWin();
-        showToast(`Mission reward claimed! +${formatINR(reward)}`);
+        showToast(`Daily mission claimed! +${formatINR(reward)} added to wallet`);
+      } else if (res.error) {
+        showToast(res.error, 'info');
       }
     },
     [showToast]
   );
+
+  const handleClaimCommission = useCallback(async () => {
+    const mobile = currentUserMobileRef.current;
+    if (!mobile) return;
+    const res = await claimPromotionCommissionInFirestore(mobile);
+    if (res.ok && res.amount) {
+      soundEngine.playWin();
+      showToast(
+        `Transferred ${formatINR(res.amount)} commission to your Main Wallet!`
+      );
+    } else if (res.error) {
+      showToast(res.error, 'info');
+    }
+  }, [showToast]);
 
   // ============================================================================
   // ADMIN PANEL HANDLERS (REAL-TIME FIRESTORE SYNC ACROSS ALL PHONES)
@@ -1201,7 +1226,13 @@ export default function App() {
 
         {/* TAB 3: PROMOTION */}
         {navTab === 'promotion' && (
-          <PromotionView settings={userSettingsAdapter} onCopy={handleCopy} />
+          <PromotionView
+            currentUser={currentUser}
+            allUsers={users}
+            allBets={allBets}
+            onClaimCommission={handleClaimCommission}
+            onCopy={handleCopy}
+          />
         )}
 
         {/* TAB 4: WALLET */}
@@ -1295,6 +1326,9 @@ export default function App() {
         <DepositWithdrawModal
           mode={walletModalMode}
           balance={currentUser.balance}
+          siteConfig={siteConfig}
+          savedBankAccount={currentUser.activity.bankAccount}
+          savedUpiId={currentUser.activity.upiId}
           onClose={() => setWalletModalMode(null)}
           onSubmitRequest={handleSubmitPaymentRequest}
           onCopy={handleCopy}

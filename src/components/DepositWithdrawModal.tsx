@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import QRCode from 'qrcode';
 import {
   X,
   ArrowDownToLine,
@@ -7,42 +8,79 @@ import {
   AlertCircle,
   Copy,
   Clock,
+  Landmark,
+  Smartphone,
+  QrCode,
 } from 'lucide-react';
-import { formatINR } from '../utils/gameLogic';
+import { BankAccountDetails, SiteConfig } from '../types/game';
+import {
+  formatINR,
+  MIN_DEPOSIT_AMOUNT,
+  MIN_WITHDRAW_AMOUNT,
+} from '../utils/gameLogic';
+
+export interface PaymentSubmitPayload {
+  type: 'deposit' | 'withdraw';
+  amount: number;
+  reference: string;
+  method: 'upi' | 'bank';
+  bankAccount?: BankAccountDetails;
+  upiId?: string;
+}
 
 interface DepositWithdrawModalProps {
   mode: 'deposit' | 'withdraw' | null;
   balance: number;
+  siteConfig: SiteConfig;
+  savedBankAccount?: BankAccountDetails;
+  savedUpiId?: string;
   onClose: () => void;
-  onSubmitRequest: (
-    type: 'deposit' | 'withdraw',
-    amount: number,
-    reference: string
-  ) => Promise<void> | void;
+  onSubmitRequest: (payload: PaymentSubmitPayload) => Promise<boolean>;
   onCopy: (text: string, label: string) => void;
 }
 
-const PRESETS = [100, 500, 1000, 2000, 5000, 10000];
-const PLATFORM_UPI = 'ashoksurajgame.pay@okaxis';
+const DEPOSIT_PRESETS = [100, 300, 500, 1000, 2000, 5000];
+const WITHDRAW_PRESETS = [110, 300, 500, 1000, 2000, 5000];
 
 export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
   mode,
   balance,
+  siteConfig,
+  savedBankAccount,
+  savedUpiId,
   onClose,
   onSubmitRequest,
   onCopy,
 }) => {
-  const [amountStr, setAmountStr] = useState('1000');
-  const [reference, setReference] = useState('');
+  const [amountStr, setAmountStr] = useState('500');
+  const [utr, setUtr] = useState('');
+  const [withdrawMethod, setWithdrawMethod] = useState<'upi' | 'bank'>('upi');
+  const [upiId, setUpiId] = useState('');
+  const [holderName, setHolderName] = useState('');
+  const [accountNumber, setAccountNumber] = useState('');
+  const [ifsc, setIfsc] = useState('');
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [customQrFailed, setCustomQrFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  const isDeposit = mode === 'deposit';
+  const adminUpi = siteConfig.upiId || 'ashoksurajgame.pay@okaxis';
+  const adminUpiName = siteConfig.upiName || siteConfig.siteName || 'ASHOK SURAJ GAME';
+  const customQrUrl = (siteConfig.upiQrUrl ?? '').trim();
 
   useEffect(() => {
     if (mode) {
-      setAmountStr(mode === 'deposit' ? '1000' : '500');
-      setReference('');
+      setAmountStr(mode === 'deposit' ? '500' : '300');
+      setUtr('');
+      setUpiId(savedUpiId ?? '');
+      setHolderName(savedBankAccount?.holderName ?? '');
+      setAccountNumber(savedBankAccount?.accountNumber ?? '');
+      setIfsc(savedBankAccount?.ifsc ?? '');
+      setWithdrawMethod(savedBankAccount && !savedUpiId ? 'bank' : 'upi');
+      setCustomQrFailed(false);
       setSubmitting(false);
     }
-  }, [mode]);
+  }, [mode, savedBankAccount, savedUpiId]);
 
   const parsedRaw = Number(amountStr);
   const numericAmount =
@@ -50,26 +88,104 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
       ? Math.round((parsedRaw + Number.EPSILON) * 100) / 100
       : 0;
   const safeBalance = Number.isFinite(balance) ? Math.max(0, balance) : 0;
-  const isDeposit = mode === 'deposit';
-  const trimmedRef = reference.trim();
+
+  // Generate live scannable UPI QR code matching Admin UPI ID & selected deposit amount
+  useEffect(() => {
+    if (!isDeposit || !mode) return;
+    let cancelled = false;
+    const qrAmt = numericAmount >= MIN_DEPOSIT_AMOUNT ? numericAmount : MIN_DEPOSIT_AMOUNT;
+    const upiUri = `upi://pay?pa=${encodeURIComponent(adminUpi)}&pn=${encodeURIComponent(
+      adminUpiName
+    )}&am=${qrAmt}&cu=INR`;
+
+    QRCode.toDataURL(upiUri, {
+      width: 176,
+      margin: 1,
+      color: { dark: '#111827', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDeposit, mode, adminUpi, adminUpiName, numericAmount]);
+
+  const cleanUtr = utr.replace(/\D/g, '').slice(0, 12);
+  const cleanUpi = upiId.trim();
+  const cleanHolder = holderName.trim();
+  const cleanAcc = accountNumber.replace(/\D/g, '').slice(0, 18);
+  const cleanIfsc = ifsc.trim().toUpperCase().slice(0, 11);
+
+  const minAmount = isDeposit ? MIN_DEPOSIT_AMOUNT : MIN_WITHDRAW_AMOUNT;
+  const depositValid = cleanUtr.length === 12;
+  const withdrawUpiValid = cleanUpi.length >= 5 && cleanUpi.includes('@');
+  const withdrawBankValid =
+    cleanHolder.length >= 2 &&
+    cleanAcc.length >= 9 &&
+    /^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc);
+
+  const detailsValid = isDeposit
+    ? depositValid
+    : withdrawMethod === 'upi'
+    ? withdrawUpiValid
+    : withdrawBankValid;
+
   const invalid =
     submitting ||
-    numericAmount < 100 ||
+    numericAmount < minAmount ||
     numericAmount > 500000 ||
     (!isDeposit && numericAmount > safeBalance) ||
-    trimmedRef.length < 4;
+    !detailsValid;
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mode || invalid) return;
+
+    const payload: PaymentSubmitPayload = isDeposit
+      ? {
+          type: 'deposit',
+          amount: numericAmount,
+          reference: cleanUtr,
+          method: 'upi',
+        }
+      : withdrawMethod === 'upi'
+      ? {
+          type: 'withdraw',
+          amount: numericAmount,
+          reference: `UPI: ${cleanUpi}`,
+          method: 'upi',
+          upiId: cleanUpi,
+        }
+      : {
+          type: 'withdraw',
+          amount: numericAmount,
+          reference: `Bank: ${cleanHolder} | A/C ${cleanAcc} | IFSC ${cleanIfsc}`,
+          method: 'bank',
+          bankAccount: {
+            holderName: cleanHolder,
+            accountNumber: cleanAcc,
+            ifsc: cleanIfsc,
+          },
+        };
+
     setSubmitting(true);
     try {
-      await onSubmitRequest(mode, numericAmount, trimmedRef);
-      onClose();
+      const ok = await onSubmitRequest(payload);
+      if (ok) {
+        onClose();
+      }
     } finally {
       setSubmitting(false);
     }
   };
+
+  const presets = isDeposit ? DEPOSIT_PRESETS : WITHDRAW_PRESETS;
+  const showCustomQr = Boolean(customQrUrl) && !customQrFailed;
 
   return (
     <AnimatePresence>
@@ -79,7 +195,9 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={() => {
+              if (!submitting) onClose();
+            }}
             className="fixed inset-0 bg-black/55 backdrop-blur-[2px]"
           />
 
@@ -88,11 +206,11 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
             animate={{ y: 0 }}
             exit={{ y: '100%' }}
             transition={{ type: 'spring', damping: 28, stiffness: 320 }}
-            className="relative z-10 w-full max-w-md bg-white rounded-t-3xl overflow-hidden shadow-2xl"
+            className="relative z-10 w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-t-3xl overflow-hidden shadow-2xl"
           >
             {/* Header */}
             <div
-              className={`px-5 py-4 text-white flex items-center justify-between ${
+              className={`px-5 py-4 text-white flex items-center justify-between shrink-0 ${
                 isDeposit
                   ? 'bg-gradient-to-r from-[#17B15E] to-[#23C96E]'
                   : 'bg-gradient-to-r from-[#F95959] to-[#FA7B3F]'
@@ -105,20 +223,24 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                   <ArrowUpFromLine className="w-5 h-5" />
                 )}
                 <span>
-                  {isDeposit ? 'Deposit Request (UPI)' : 'Withdraw Request (UPI)'}
+                  {isDeposit ? 'Deposit via UPI / QR' : 'Withdraw Funds'}
                 </span>
               </div>
               <button
                 type="button"
+                disabled={submitting}
                 onClick={onClose}
-                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer disabled:opacity-50"
                 aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleConfirm} className="p-5 space-y-3.5">
+            <form
+              onSubmit={handleConfirm}
+              className="p-5 space-y-3.5 overflow-y-auto"
+            >
               <div className="flex items-center justify-between text-xs text-slate-500">
                 <span>Wallet Balance</span>
                 <span className="font-mono-num font-bold text-slate-900">
@@ -126,31 +248,89 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                 </span>
               </div>
 
-              {/* Platform UPI Box for Deposits */}
+              {/* Admin UPI ID & Scannable QR Code for Deposits */}
               {isDeposit && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-bold text-emerald-700">
-                      Pay to Official Demo UPI ID
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-emerald-700 flex items-center gap-1">
+                        <QrCode className="w-3 h-3" />
+                        <span>Pay to Official UPI ID ({adminUpiName})</span>
+                      </div>
+                      <div className="font-mono-num text-xs font-extrabold text-emerald-950 truncate mt-0.5">
+                        {adminUpi}
+                      </div>
                     </div>
-                    <div className="font-mono-num text-xs font-extrabold text-emerald-950 truncate">
-                      {PLATFORM_UPI}
+                    <button
+                      type="button"
+                      onClick={() => onCopy(adminUpi, 'UPI ID')}
+                      className="shrink-0 h-8 px-2.5 rounded-lg bg-white border border-emerald-200 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer active:scale-95"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+
+                  {/* Live Scannable UPI QR */}
+                  <div className="flex flex-col items-center bg-white rounded-xl p-2.5 border border-emerald-100">
+                    {showCustomQr ? (
+                      <img
+                        src={customQrUrl}
+                        alt="Admin Deposit QR"
+                        onError={() => setCustomQrFailed(true)}
+                        className="w-36 h-36 object-contain rounded-lg"
+                      />
+                    ) : qrDataUrl ? (
+                      <img
+                        src={qrDataUrl}
+                        alt="UPI Payment QR Code"
+                        className="w-36 h-36 object-contain"
+                      />
+                    ) : (
+                      <div className="w-36 h-36 rounded-lg bg-slate-100 flex items-center justify-center text-[11px] text-slate-400">
+                        Generating QR...
+                      </div>
+                    )}
+                    <div className="text-[10px] font-semibold text-slate-500 mt-1.5 text-center">
+                      Scan with PhonePe, GPay, Paytm or BHIM · Enter 12-digit UTR below
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* Withdraw Method Toggle: UPI vs Bank Account */}
+              {!isDeposit && (
+                <div className="grid grid-cols-2 gap-2 p-1 bg-[#F5F6FA] rounded-xl border border-slate-200">
                   <button
                     type="button"
-                    onClick={() => onCopy(PLATFORM_UPI, 'UPI ID')}
-                    className="shrink-0 h-8 px-2.5 rounded-lg bg-white border border-emerald-200 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer active:scale-95"
+                    onClick={() => setWithdrawMethod('upi')}
+                    className={`h-9 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                      withdrawMethod === 'upi'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500'
+                    }`}
                   >
-                    <Copy className="w-3 h-3" />
-                    <span>Copy</span>
+                    <Smartphone className="w-3.5 h-3.5 text-red-500" />
+                    <span>UPI ID</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWithdrawMethod('bank')}
+                    className={`h-9 rounded-lg text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                      withdrawMethod === 'bank'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    <Landmark className="w-3.5 h-3.5 text-red-500" />
+                    <span>Bank Account</span>
                   </button>
                 </div>
               )}
 
               {/* Preset Amounts Grid */}
               <div className="grid grid-cols-3 gap-2">
-                {PRESETS.map((amt) => {
+                {presets.map((amt) => {
                   const selected = numericAmount === amt;
                   return (
                     <button
@@ -173,16 +353,27 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
 
               {/* Amount Input */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Amount (Min ₹100)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-bold text-slate-700">
+                    Amount (Min ₹{minAmount})
+                  </label>
+                  {!isDeposit && safeBalance >= MIN_WITHDRAW_AMOUNT && (
+                    <button
+                      type="button"
+                      onClick={() => setAmountStr(String(Math.floor(safeBalance)))}
+                      className="text-[11px] font-extrabold text-red-600 hover:underline cursor-pointer"
+                    >
+                      Withdraw All
+                    </button>
+                  )}
+                </div>
                 <div className="relative">
                   <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-mono-num font-bold text-slate-500">
                     ₹
                   </span>
                   <input
                     type="number"
-                    min={100}
+                    min={minAmount}
                     max={isDeposit ? 500000 : safeBalance}
                     value={amountStr}
                     onChange={(e) => setAmountStr(e.target.value)}
@@ -191,30 +382,117 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                 </div>
               </div>
 
-              {/* UTR / UPI Reference Input */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  {isDeposit ? '12-Digit UTR / Transaction ID' : 'Your UPI ID'}
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder={
-                    isDeposit ? 'e.g. 432198765432' : 'e.g. player@okhdfcbank'
-                  }
-                  value={reference}
-                  onChange={(e) => setReference(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-400"
-                />
-              </div>
+              {/* Deposit: 12-Digit UTR Input */}
+              {isDeposit && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-bold text-slate-700">
+                      12-Digit UTR / Reference Number
+                    </label>
+                    <span
+                      className={`font-mono-num text-[11px] font-extrabold ${
+                        cleanUtr.length === 12 ? 'text-emerald-600' : 'text-slate-400'
+                      }`}
+                    >
+                      {cleanUtr.length} / 12
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={12}
+                    required
+                    placeholder="Enter 12-digit UTR e.g. 432198765432"
+                    value={cleanUtr}
+                    onChange={(e) =>
+                      setUtr(e.target.value.replace(/\D/g, '').slice(0, 12))
+                    }
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-bold tracking-wider text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                  />
+                </div>
+              )}
+
+              {/* Withdraw: UPI ID Fields */}
+              {!isDeposit && withdrawMethod === 'upi' && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Your UPI ID
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. playername@okhdfcbank"
+                    value={upiId}
+                    onChange={(e) => setUpiId(e.target.value)}
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-400"
+                  />
+                </div>
+              )}
+
+              {/* Withdraw: Bank Account Fields */}
+              {!isDeposit && withdrawMethod === 'bank' && (
+                <div className="space-y-2.5 bg-[#F8F9FC] p-3 rounded-xl border border-slate-200/80">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Account Holder Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Full name as on bank passbook"
+                      value={holderName}
+                      onChange={(e) => setHolderName(e.target.value)}
+                      className="w-full h-10 px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Bank Account Number
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={18}
+                      required
+                      placeholder="9 to 18 digit account number"
+                      value={cleanAcc}
+                      onChange={(e) =>
+                        setAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18))
+                      }
+                      className="w-full h-10 px-3 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      IFSC Code (11 characters)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={11}
+                      required
+                      placeholder="e.g. SBIN0001234"
+                      value={cleanIfsc}
+                      onChange={(e) =>
+                        setIfsc(
+                          e.target.value
+                            .toUpperCase()
+                            .replace(/[^A-Z0-9]/g, '')
+                            .slice(0, 11)
+                        )
+                      }
+                      className="w-full h-10 px-3 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-400"
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Status Info Notice */}
               <div className="flex items-start gap-2 text-[11px] text-slate-500 bg-[#F8F9FC] border border-slate-100 rounded-xl px-3 py-2">
                 <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
                 <span>
                   {isDeposit
-                    ? 'Request will be submitted as Pending. Wallet is credited once approved by Admin.'
-                    : 'Withdrawal amount is held immediately. If rejected by Admin, it is automatically refunded.'}
+                    ? 'Request is saved as Pending. Your wallet is credited immediately once Admin verifies your UTR.'
+                    : 'Amount is held immediately from your wallet. If rejected by Admin, it is automatically refunded.'}
                 </span>
               </div>
 
@@ -222,6 +500,15 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                 <div className="flex items-center gap-2 text-xs font-semibold text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>Withdraw amount exceeds your wallet balance.</span>
+                </div>
+              )}
+
+              {numericAmount > 0 && numericAmount < minAmount && (
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    Minimum {isDeposit ? 'deposit' : 'withdrawal'} amount is ₹{minAmount}.
+                  </span>
                 </div>
               )}
 
@@ -234,7 +521,9 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
                     : 'bg-gradient-to-r from-[#F95959] to-[#FA7B3F]'
                 }`}
               >
-                {isDeposit
+                {submitting
+                  ? 'Submitting to Firestore...'
+                  : isDeposit
                   ? `Submit Deposit ${formatINR(numericAmount)}`
                   : `Submit Withdraw ${formatINR(numericAmount)}`}
               </button>

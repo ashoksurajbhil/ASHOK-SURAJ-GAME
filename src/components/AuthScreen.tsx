@@ -50,7 +50,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onLogin,
   onRegister,
 }) => {
-  const [tab, setTab] = useState<'login' | 'register'>('login');
+  const initialInviteCode =
+    typeof window !== 'undefined'
+      ? (new URLSearchParams(window.location.search).get('invite') ?? '')
+          .trim()
+          .toUpperCase()
+          .slice(0, 16)
+      : '';
+
+  const [tab, setTab] = useState<'login' | 'register'>(
+    initialInviteCode ? 'register' : 'login'
+  );
 
   // Login fields (never pre-populate plaintext passwords from localStorage)
   const [loginMobile, setLoginMobile] = useState(rememberedMobile);
@@ -70,7 +80,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [regMobile, setRegMobile] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirm, setRegConfirm] = useState('');
-  const [regInvite, setRegInvite] = useState('');
+  const [regInvite, setRegInvite] = useState(initialInviteCode);
   const [showRegPass, setShowRegPass] = useState(false);
   const [showRegConfirm, setShowRegConfirm] = useState(false);
   const [agreePrivacy, setAgreePrivacy] = useState(true);

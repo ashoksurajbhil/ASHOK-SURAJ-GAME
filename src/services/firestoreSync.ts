@@ -15,7 +15,9 @@ import {
 } from 'firebase/firestore';
 import { db, OperationType, reportFirestoreError } from '../firebase';
 import {
+  BankAccountDetails,
   BetSelection,
+  CommissionEntry,
   ForcedResultsMap,
   GameModeId,
   PaymentRequest,
@@ -29,15 +31,22 @@ import {
 } from '../types/game';
 import {
   buildContinuousHistory,
+  DAILY_CHECKIN_REWARDS,
   evaluateBet,
   GAME_MODES,
   generateRoundResult,
   getColorsForNumber,
+  getIstDateKey,
   getPeriodInfoForTime,
   getSizeForNumber,
+  getYesterdayIstDateKey,
   INITIAL_BALANCE,
+  MIN_DEPOSIT_AMOUNT,
+  MIN_WITHDRAW_AMOUNT,
   MODE_MAP,
   PLATFORM_FEE_RATE,
+  REFERRAL_COMMISSION_RATE,
+  REFERRAL_SIGNUP_BONUS,
   roundCurrency,
   seedInitialHistory,
 } from '../utils/gameLogic';
@@ -54,6 +63,7 @@ export interface FirestoreTransactionDoc extends WalletTransaction {
   requestType?: PaymentRequestType;
   requestStatus?: PaymentRequestStatus;
   reference?: string;
+  method?: 'upi' | 'bank';
   userUid?: string;
   userMobile?: string;
   processedAt?: number;
@@ -72,6 +82,9 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   announcement:
     'Welcome to ASHOK SURAJ GAME! Enjoy instant 30s, 1Min, 3Min & 5Min color prediction rounds.',
   welcomeBonus: 100,
+  upiId: 'ashoksurajgame.pay@okaxis',
+  upiName: 'ASHOK SURAJ GAME',
+  upiQrUrl: '',
 };
 
 function normalizeUserDoc(
@@ -87,6 +100,28 @@ function normalizeUserDoc(
     lastCheckInDate: null,
     claimedMissions: [],
   };
+  const rawCommBal =
+    typeof activityRaw.commissionBalance === 'number' &&
+    Number.isFinite(activityRaw.commissionBalance)
+      ? Math.max(0, roundCurrency(activityRaw.commissionBalance))
+      : 0;
+  const rawTotalComm =
+    typeof activityRaw.totalCommissionEarned === 'number' &&
+    Number.isFinite(activityRaw.totalCommissionEarned)
+      ? Math.max(0, roundCurrency(activityRaw.totalCommissionEarned))
+      : 0;
+  const rawBank = activityRaw.bankAccount;
+  const bankAccount =
+    rawBank &&
+    typeof rawBank.holderName === 'string' &&
+    typeof rawBank.accountNumber === 'string' &&
+    typeof rawBank.ifsc === 'string'
+      ? {
+          holderName: rawBank.holderName,
+          accountNumber: rawBank.accountNumber,
+          ifsc: rawBank.ifsc,
+        }
+      : undefined;
 
   return {
     id: mobile,
@@ -103,6 +138,8 @@ function normalizeUserDoc(
         ? data.inviteCode
         : `WG${mobile.slice(-6)}`,
     referredBy: typeof data.referredBy === 'string' ? data.referredBy : undefined,
+    referredByCode:
+      typeof data.referredByCode === 'string' ? data.referredByCode : undefined,
     role: data.role === 'admin' ? 'admin' : 'user',
     status: blocked ? 'blocked' : 'active',
     balance: roundCurrency(Math.max(0, Number.isFinite(rawBal) ? rawBal : 0)),
@@ -117,6 +154,15 @@ function normalizeUserDoc(
       claimedMissions: Array.isArray(activityRaw.claimedMissions)
         ? activityRaw.claimedMissions
         : [],
+      commissionBalance: rawCommBal,
+      totalCommissionEarned: rawTotalComm,
+      commissionHistory: Array.isArray(activityRaw.commissionHistory)
+        ? activityRaw.commissionHistory.slice(0, 30)
+        : [],
+      ...(bankAccount ? { bankAccount } : {}),
+      ...(typeof activityRaw.upiId === 'string' && activityRaw.upiId.trim()
+        ? { upiId: activityRaw.upiId.trim() }
+        : {}),
     },
   };
 }
@@ -393,6 +439,7 @@ export function subscribeToTransactions(
             type: raw.requestType === 'withdraw' ? 'withdraw' : 'deposit',
             amount: roundCurrency(Math.abs(raw.amount)),
             reference: raw.reference || '',
+            method: raw.method === 'bank' ? 'bank' : 'upi',
             status: raw.requestStatus || 'pending',
             createdAt: raw.timestamp,
             processedAt: raw.processedAt,
@@ -443,6 +490,15 @@ export function subscribeToSettings(
           typeof d.welcomeBonus === 'number' && Number.isFinite(d.welcomeBonus)
             ? Math.max(0, roundCurrency(d.welcomeBonus))
             : DEFAULT_SITE_CONFIG.welcomeBonus,
+        upiId:
+          typeof d.upiId === 'string' && d.upiId.trim()
+            ? d.upiId.trim()
+            : DEFAULT_SITE_CONFIG.upiId,
+        upiName:
+          typeof d.upiName === 'string' && d.upiName.trim()
+            ? d.upiName.trim()
+            : DEFAULT_SITE_CONFIG.upiName,
+        upiQrUrl: typeof d.upiQrUrl === 'string' ? d.upiQrUrl.trim() : '',
       });
     },
     (err) => {
@@ -612,14 +668,26 @@ export async function registerUserInFirestore(params: {
   existingUsers: UserAccount[];
   welcomeBonus: number;
 }): Promise<{ user?: UserAccount; error?: string }> {
-  const { password, inviteCode, existingUsers, welcomeBonus } = params;
+  const { password, existingUsers, welcomeBonus } = params;
   const mobile = params.mobile.replace(/\D/g, '').slice(0, 10);
+  const cleanInvite = params.inviteCode.trim().toUpperCase();
   if (mobile.length !== 10) {
     return { error: 'Please enter a valid 10-digit mobile number.' };
   }
   if (password.length < 6) {
     return { error: 'Password must be at least 6 characters long.' };
   }
+
+  // Resolve referrer by matching inviteCode (or UID / mobile)
+  const matchedReferrer = cleanInvite
+    ? existingUsers.find(
+        (u) =>
+          u.mobile !== mobile &&
+          (u.inviteCode.toUpperCase() === cleanInvite ||
+            u.uid === cleanInvite ||
+            u.mobile === cleanInvite)
+      )
+    : undefined;
 
   const now = Date.now();
   const uid = generateUniqueUidFromList(existingUsers);
@@ -630,11 +698,25 @@ export async function registerUserInFirestore(params: {
   try {
     const hashedPassword = await hashPasswordSHA256(password);
     const userRef = doc(db, 'users', mobile);
+    const referrerRef = matchedReferrer
+      ? doc(db, 'users', matchedReferrer.mobile)
+      : null;
+
     const newUser = await runTransaction(db, async (tx) => {
+      // All reads MUST execute before writes in a Firestore transaction
       const existing = await tx.get(userRef);
       if (existing.exists()) {
         throw new Error('MOBILE_EXISTS');
       }
+      const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
+      const validReferrer =
+        referrerSnap && referrerSnap.exists()
+          ? normalizeUserDoc(
+              referrerSnap.id,
+              referrerSnap.data() as Record<string, unknown>
+            )
+          : null;
+
       const userObj: UserAccount & { blocked: boolean } = {
         id: mobile,
         uid,
@@ -642,7 +724,14 @@ export async function registerUserInFirestore(params: {
         password: hashedPassword,
         nickname: `Player_${uid.slice(-4)}`,
         inviteCode: `WG${uid}`,
-        ...(inviteCode ? { referredBy: inviteCode } : {}),
+        ...(validReferrer
+          ? {
+              referredBy: validReferrer.mobile,
+              referredByCode: validReferrer.inviteCode,
+            }
+          : cleanInvite
+          ? { referredByCode: cleanInvite }
+          : {}),
         role: 'user',
         status: 'active',
         blocked: false,
@@ -652,6 +741,9 @@ export async function registerUserInFirestore(params: {
           checkInStreak: 0,
           lastCheckInDate: null,
           claimedMissions: [],
+          commissionBalance: 0,
+          totalCommissionEarned: 0,
+          commissionHistory: [],
         },
       };
       tx.set(userRef, userObj);
@@ -668,6 +760,33 @@ export async function registerUserInFirestore(params: {
         timestamp: now,
       };
       tx.set(doc(db, 'transactions', txId), txDoc);
+
+      // Instant signup referral commission credited to referrer's promotion wallet
+      if (validReferrer && referrerRef && validReferrer.status !== 'blocked') {
+        const entry: CommissionEntry = {
+          id: `comm-signup-${uid}-${now}`,
+          fromUid: uid,
+          source: 'signup',
+          baseAmount: safeBonus,
+          commission: REFERRAL_SIGNUP_BONUS,
+          timestamp: now,
+        };
+        const prevCommBal = validReferrer.activity.commissionBalance ?? 0;
+        const prevTotalComm = validReferrer.activity.totalCommissionEarned ?? 0;
+        const prevHistory = validReferrer.activity.commissionHistory ?? [];
+
+        tx.update(referrerRef, {
+          activity: {
+            ...validReferrer.activity,
+            commissionBalance: roundCurrency(prevCommBal + REFERRAL_SIGNUP_BONUS),
+            totalCommissionEarned: roundCurrency(
+              prevTotalComm + REFERRAL_SIGNUP_BONUS
+            ),
+            commissionHistory: [entry, ...prevHistory].slice(0, 30),
+          },
+        });
+      }
+
       return userObj;
     });
 
@@ -740,6 +859,14 @@ export async function placeBetInFirestore(params: {
         throw new Error('INSUFFICIENT_BALANCE');
       }
 
+      // Check referrer before performing writes (all tx.get before tx.update/set)
+      const referrerMobile =
+        user.referredBy && /^\d{10}$/.test(user.referredBy) && user.referredBy !== mobile
+          ? user.referredBy
+          : null;
+      const referrerRef = referrerMobile ? doc(db, 'users', referrerMobile) : null;
+      const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
+
       const nextBalance = roundCurrency(Math.max(0, user.balance - totalAmount));
       const newBet: UserBet = {
         id: betId,
@@ -774,6 +901,41 @@ export async function placeBetInFirestore(params: {
       tx.update(userRef, { balance: nextBalance });
       tx.set(betRef, newBet);
       tx.set(txRef, txDoc);
+
+      // Credit 5% subordinate bet commission directly to referrer's promotion wallet
+      if (referrerRef && referrerSnap && referrerSnap.exists()) {
+        const refUser = normalizeUserDoc(
+          referrerSnap.id,
+          referrerSnap.data() as Record<string, unknown>
+        );
+        const commAmt = roundCurrency(totalAmount * REFERRAL_COMMISSION_RATE);
+        if (refUser.status !== 'blocked' && commAmt >= 0.01) {
+          const entry: CommissionEntry = {
+            id: `comm-bet-${betId}`,
+            fromUid: user.uid,
+            source: 'bet',
+            baseAmount: totalAmount,
+            commission: commAmt,
+            timestamp: now,
+          };
+          tx.update(referrerRef, {
+            activity: {
+              ...refUser.activity,
+              commissionBalance: roundCurrency(
+                (refUser.activity.commissionBalance ?? 0) + commAmt
+              ),
+              totalCommissionEarned: roundCurrency(
+                (refUser.activity.totalCommissionEarned ?? 0) + commAmt
+              ),
+              commissionHistory: [
+                entry,
+                ...(refUser.activity.commissionHistory ?? []),
+              ].slice(0, 30),
+            },
+          });
+        }
+      }
+
       return newBet;
     });
 
@@ -1118,11 +1280,28 @@ export async function submitPaymentRequestInFirestore(params: {
   type: PaymentRequestType;
   amount: number;
   reference: string;
+  method?: 'upi' | 'bank';
+  bankAccount?: BankAccountDetails;
+  upiId?: string;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { mobile, type, reference } = params;
+  const { mobile, type, method = 'upi', bankAccount, upiId } = params;
+  const reference = params.reference.trim();
   const amount = roundCurrency(params.amount);
-  if (!Number.isFinite(amount) || amount < 100) {
-    return { ok: false, error: 'Minimum request amount is ₹100.' };
+
+  if (type === 'deposit') {
+    if (!Number.isFinite(amount) || amount < MIN_DEPOSIT_AMOUNT) {
+      return { ok: false, error: `Minimum deposit amount is ₹${MIN_DEPOSIT_AMOUNT}.` };
+    }
+    if (!/^\d{12}$/.test(reference)) {
+      return { ok: false, error: 'Please enter a valid 12-digit UTR / Reference number.' };
+    }
+  } else {
+    if (!Number.isFinite(amount) || amount < MIN_WITHDRAW_AMOUNT) {
+      return { ok: false, error: `Minimum withdrawal amount is ₹${MIN_WITHDRAW_AMOUNT}.` };
+    }
+    if (reference.length < 4) {
+      return { ok: false, error: 'Please enter valid UPI ID or Bank Account details.' };
+    }
   }
 
   const now = Date.now();
@@ -1140,7 +1319,16 @@ export async function submitPaymentRequestInFirestore(params: {
       if (type === 'withdraw') {
         if (amount > user.balance) throw new Error('INSUFFICIENT_BALANCE');
         balanceAfter = roundCurrency(Math.max(0, user.balance - amount));
-        tx.update(userRef, { balance: balanceAfter });
+
+        const nextActivity = {
+          ...user.activity,
+          ...(method === 'bank' && bankAccount ? { bankAccount } : {}),
+          ...(method === 'upi' && upiId ? { upiId: upiId.trim() } : {}),
+        };
+        tx.update(userRef, {
+          balance: balanceAfter,
+          activity: nextActivity,
+        });
 
         const holdTxId = `tx-wreq-${now}-${Math.random().toString(36).slice(2, 5)}`;
         const holdTx: FirestoreTransactionDoc = {
@@ -1149,8 +1337,8 @@ export async function submitPaymentRequestInFirestore(params: {
           type: 'withdraw',
           amount: -amount,
           balanceAfter,
-          title: 'Withdraw Request (Pending)',
-          subtitle: `UPI: ${reference.trim()}`,
+          title: 'Withdraw Request (Pending Hold)',
+          subtitle: reference,
           timestamp: now,
         };
         tx.set(doc(db, 'transactions', holdTxId), holdTx);
@@ -1165,12 +1353,13 @@ export async function submitPaymentRequestInFirestore(params: {
         amount,
         balanceAfter,
         title: type === 'deposit' ? 'Deposit Request' : 'Withdraw Request',
-        subtitle: reference.trim(),
+        subtitle: reference,
         timestamp: now,
         isPaymentRequest: true,
         requestType: type,
         requestStatus: 'pending',
-        reference: reference.trim(),
+        method: type === 'deposit' ? 'upi' : method,
+        reference,
       };
       tx.set(doc(db, 'transactions', reqId), reqDoc);
     });
@@ -1208,11 +1397,19 @@ export async function processPaymentRequestInFirestore(
 
       if (req.requestType === 'deposit' && action === 'approve') {
         const userSnap = await tx.get(userRef);
-        if (userSnap.exists()) {
-          const u = normalizeUserDoc(
-            userSnap.id,
-            userSnap.data() as Record<string, unknown>
-          );
+        const u = userSnap.exists()
+          ? normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>)
+          : null;
+
+        // Read referrer BEFORE writes to honor Firestore transaction ordering
+        const referrerMobile =
+          u && u.referredBy && /^\d{10}$/.test(u.referredBy) && u.referredBy !== req.userId
+            ? u.referredBy
+            : null;
+        const referrerRef = referrerMobile ? doc(db, 'users', referrerMobile) : null;
+        const referrerSnap = referrerRef ? await tx.get(referrerRef) : null;
+
+        if (u) {
           const nextBal = roundCurrency(u.balance + amt);
           tx.update(userRef, { balance: nextBal });
 
@@ -1228,6 +1425,40 @@ export async function processPaymentRequestInFirestore(
             timestamp: now,
           };
           tx.set(doc(db, 'transactions', creditTxId), creditTx);
+
+          // Credit 5% deposit referral commission to referrer's promotion wallet
+          if (referrerRef && referrerSnap && referrerSnap.exists()) {
+            const refUser = normalizeUserDoc(
+              referrerSnap.id,
+              referrerSnap.data() as Record<string, unknown>
+            );
+            const commAmt = roundCurrency(amt * REFERRAL_COMMISSION_RATE);
+            if (refUser.status !== 'blocked' && commAmt >= 0.01) {
+              const entry: CommissionEntry = {
+                id: `comm-dep-${requestId}`,
+                fromUid: u.uid,
+                source: 'deposit',
+                baseAmount: amt,
+                commission: commAmt,
+                timestamp: now,
+              };
+              tx.update(referrerRef, {
+                activity: {
+                  ...refUser.activity,
+                  commissionBalance: roundCurrency(
+                    (refUser.activity.commissionBalance ?? 0) + commAmt
+                  ),
+                  totalCommissionEarned: roundCurrency(
+                    (refUser.activity.totalCommissionEarned ?? 0) + commAmt
+                  ),
+                  commissionHistory: [
+                    entry,
+                    ...(refUser.activity.commissionHistory ?? []),
+                  ].slice(0, 30),
+                },
+              });
+            }
+          }
         }
         tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
         return `Approved deposit of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`;
@@ -1251,7 +1482,7 @@ export async function processPaymentRequestInFirestore(
             amount: amt,
             balanceAfter: nextBal,
             title: 'Withdrawal Rejected — Refunded',
-            subtitle: `UPI: ${req.reference || ''}`,
+            subtitle: req.reference || '',
             timestamp: now,
           };
           tx.set(doc(db, 'transactions', refundTxId), refundTx);
@@ -1366,23 +1597,33 @@ export async function resetUserDemoBalanceInFirestore(
 }
 
 export async function claimCheckInInFirestore(
-  mobile: string,
-  reward: number
-): Promise<boolean> {
-  const todayStr = new Date().toISOString().slice(0, 10);
+  mobile: string
+): Promise<{ ok: boolean; reward?: number; day?: number; error?: string }> {
   const now = Date.now();
+  const todayStr = getIstDateKey(now);
+  const yesterdayStr = getYesterdayIstDateKey(now);
+
   try {
     return await runTransaction(db, async (tx) => {
       const userRef = doc(db, 'users', mobile);
       const snap = await tx.get(userRef);
-      if (!snap.exists()) return false;
+      if (!snap.exists()) return { ok: false, error: 'Account not found.' };
       const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (u.status === 'blocked') return false;
-      if (u.activity.lastCheckInDate === todayStr) return false;
+      if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
+      if (u.activity.lastCheckInDate === todayStr) {
+        return { ok: false, error: 'Already checked in today.' };
+      }
 
-      const nextStreak =
-        u.activity.checkInStreak >= 7 ? 1 : u.activity.checkInStreak + 1;
+      // Consecutive IST daily streak: continue if yesterday, otherwise restart at Day 1
+      const isConsecutive = u.activity.lastCheckInDate === yesterdayStr;
+      const nextStreak = isConsecutive
+        ? u.activity.checkInStreak >= 7
+          ? 1
+          : u.activity.checkInStreak + 1
+        : 1;
+      const reward = DAILY_CHECKIN_REWARDS[nextStreak - 1];
       const nextBal = roundCurrency(u.balance + reward);
+
       tx.update(userRef, {
         balance: nextBal,
         activity: {
@@ -1391,7 +1632,7 @@ export async function claimCheckInInFirestore(
           lastCheckInDate: todayStr,
         },
       });
-      const txId = `tx-checkin-${mobile}-${now}`;
+      const txId = `tx-checkin-${mobile}-${todayStr}-${now}`;
       const txDoc: FirestoreTransactionDoc = {
         id: txId,
         userId: mobile,
@@ -1399,15 +1640,15 @@ export async function claimCheckInInFirestore(
         amount: reward,
         balanceAfter: nextBal,
         title: `Day ${nextStreak} Attendance Bonus`,
-        subtitle: 'Daily check-in reward',
+        subtitle: `Daily check-in (${todayStr})`,
         timestamp: now,
       };
       tx.set(doc(db, 'transactions', txId), txDoc);
-      return true;
+      return { ok: true, reward, day: nextStreak };
     });
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return false;
+    return { ok: false, error: 'Could not claim check-in. Please retry.' };
   }
 }
 
@@ -1416,23 +1657,33 @@ export async function claimMissionInFirestore(
   missionId: string,
   reward: number,
   title: string
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   const now = Date.now();
+  const todayStr = getIstDateKey(now);
+  const dailyKey = `${todayStr}:${missionId}`;
+  const safeReward = roundCurrency(Math.max(0, reward));
+  if (!Number.isFinite(safeReward) || safeReward <= 0) {
+    return { ok: false, error: 'Invalid mission reward.' };
+  }
+
   try {
     return await runTransaction(db, async (tx) => {
       const userRef = doc(db, 'users', mobile);
       const snap = await tx.get(userRef);
-      if (!snap.exists()) return false;
+      if (!snap.exists()) return { ok: false, error: 'Account not found.' };
       const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (u.status === 'blocked') return false;
-      if (u.activity.claimedMissions.includes(missionId)) return false;
+      if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
+      if (u.activity.claimedMissions.includes(dailyKey)) {
+        return { ok: false, error: 'Mission already claimed today.' };
+      }
 
-      const nextBal = roundCurrency(u.balance + reward);
+      const nextBal = roundCurrency(u.balance + safeReward);
+      const nextClaimed = [...u.activity.claimedMissions, dailyKey].slice(-40);
       tx.update(userRef, {
         balance: nextBal,
         activity: {
           ...u.activity,
-          claimedMissions: [...u.activity.claimedMissions, missionId],
+          claimedMissions: nextClaimed,
         },
       });
       const txId = `tx-mission-${mobile}-${missionId}-${now}`;
@@ -1440,18 +1691,64 @@ export async function claimMissionInFirestore(
         id: txId,
         userId: mobile,
         type: 'bonus',
-        amount: reward,
+        amount: safeReward,
         balanceAfter: nextBal,
-        title: `Mission: ${title}`,
-        subtitle: 'Activity milestone reward',
+        title: `Daily Mission: ${title}`,
+        subtitle: `Milestone reward (${todayStr})`,
         timestamp: now,
       };
       tx.set(doc(db, 'transactions', txId), txDoc);
-      return true;
+      return { ok: true };
     });
   } catch (error) {
     reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
-    return false;
+    return { ok: false, error: 'Could not claim mission reward.' };
+  }
+}
+
+export async function claimPromotionCommissionInFirestore(
+  mobile: string
+): Promise<{ ok: boolean; amount?: number; error?: string }> {
+  const now = Date.now();
+  try {
+    return await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', mobile);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return { ok: false, error: 'Account not found.' };
+      const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
+      if (u.status === 'blocked') return { ok: false, error: 'Account is blocked.' };
+
+      const claimable = roundCurrency(u.activity.commissionBalance ?? 0);
+      if (!Number.isFinite(claimable) || claimable < 1) {
+        return { ok: false, error: 'Minimum ₹1.00 commission required to transfer.' };
+      }
+
+      const nextBal = roundCurrency(u.balance + claimable);
+      tx.update(userRef, {
+        balance: nextBal,
+        activity: {
+          ...u.activity,
+          commissionBalance: 0,
+        },
+      });
+
+      const txId = `tx-promo-${mobile}-${now}`;
+      const txDoc: FirestoreTransactionDoc = {
+        id: txId,
+        userId: mobile,
+        type: 'bonus',
+        amount: claimable,
+        balanceAfter: nextBal,
+        title: 'Promotion Commission Transfer',
+        subtitle: 'Transferred from Referral Wallet to Main Wallet',
+        timestamp: now,
+      };
+      tx.set(doc(db, 'transactions', txId), txDoc);
+      return { ok: true, amount: claimable };
+    });
+  } catch (error) {
+    reportFirestoreError(error, OperationType.UPDATE, `users/${mobile}`);
+    return { ok: false, error: 'Could not transfer commission right now.' };
   }
 }
 
@@ -1473,9 +1770,12 @@ export async function saveGlobalSettingsInFirestore(
     await setDoc(
       doc(db, 'settings', 'global'),
       {
-        siteName: config.siteName,
+        siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
         announcement: config.announcement,
         welcomeBonus: roundCurrency(Math.max(0, config.welcomeBonus)),
+        upiId: config.upiId.trim() || DEFAULT_SITE_CONFIG.upiId,
+        upiName: config.upiName.trim() || DEFAULT_SITE_CONFIG.upiName,
+        upiQrUrl: (config.upiQrUrl ?? '').trim(),
         updatedAt: Date.now(),
       },
       { merge: true }

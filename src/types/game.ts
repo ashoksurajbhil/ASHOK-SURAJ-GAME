@@ -72,10 +72,30 @@ export interface WalletTransaction {
   timestamp: number;
 }
 
+export interface BankAccountDetails {
+  holderName: string;
+  accountNumber: string;
+  ifsc: string;
+}
+
+export interface CommissionEntry {
+  id: string;
+  fromUid: string;
+  source: 'signup' | 'deposit' | 'bet';
+  baseAmount: number;
+  commission: number;
+  timestamp: number;
+}
+
 export interface ActivityState {
   checkInStreak: number; // 0 to 7
-  lastCheckInDate: string | null; // YYYY-MM-DD
-  claimedMissions: string[];
+  lastCheckInDate: string | null; // YYYY-MM-DD (IST)
+  claimedMissions: string[]; // e.g., "2026-12-06:first-bet"
+  commissionBalance?: number; // Claimable referral commission wallet
+  totalCommissionEarned?: number; // Lifetime referral commission earned
+  commissionHistory?: CommissionEntry[]; // Recent referral commission entries
+  bankAccount?: BankAccountDetails;
+  upiId?: string;
 }
 
 export type Language = 'en' | 'hi';
@@ -90,7 +110,8 @@ export interface UserAccount {
   password: string;
   nickname: string;
   inviteCode: string;
-  referredBy?: string;
+  referredBy?: string; // Referrer's mobile (or legacy invite code)
+  referredByCode?: string; // Referrer's invite code
   role: UserRole;
   status: UserStatus;
   balance: number;
@@ -108,7 +129,8 @@ export interface PaymentRequest {
   userMobile: string;
   type: PaymentRequestType;
   amount: number;
-  reference: string; // UTR number (deposit) or UPI ID (withdraw)
+  reference: string; // 12-digit UTR (deposit) or UPI / Bank Account details (withdraw)
+  method?: 'upi' | 'bank';
   status: PaymentRequestStatus;
   createdAt: number;
   processedAt?: number;
@@ -118,6 +140,9 @@ export interface SiteConfig {
   siteName: string;
   announcement: string;
   welcomeBonus: number;
+  upiId: string;
+  upiName: string;
+  upiQrUrl?: string;
 }
 
 export type ForcedResultsMap = Record<GameModeId, number | null>;

@@ -26,6 +26,25 @@ export const PLATFORM_FEE_RATE = 0.02; // Standard 2% WinGo platform fee
 export const INITIAL_BALANCE = 10000;
 export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // UTC+05:30 (IST)
 
+export const MIN_DEPOSIT_AMOUNT = 100;
+export const MIN_WITHDRAW_AMOUNT = 110;
+export const DAILY_CHECKIN_REWARDS = [50, 100, 150, 250, 400, 600, 1200] as const;
+export const REFERRAL_SIGNUP_BONUS = 25;
+export const REFERRAL_COMMISSION_RATE = 0.05; // 5% subordinate bet & deposit commission
+
+/** Returns YYYY-MM-DD in IST (UTC+05:30) for consistent daily check-ins & missions */
+export function getIstDateKey(nowMs: number = Date.now()): string {
+  const ist = new Date(nowMs + IST_OFFSET_MS);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(ist.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function getYesterdayIstDateKey(nowMs: number = Date.now()): string {
+  return getIstDateKey(nowMs - 24 * 60 * 60 * 1000);
+}
+
 export function getColorsForNumber(num: number): BetColor[] {
   if (num === 0) return ['red', 'violet'];
   if (num === 5) return ['green', 'violet'];

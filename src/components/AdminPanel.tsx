@@ -120,6 +120,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftSiteName, setDraftSiteName] = useState(siteConfig.siteName);
   const [draftAnnouncement, setDraftAnnouncement] = useState(siteConfig.announcement);
   const [draftWelcomeBonus, setDraftWelcomeBonus] = useState(String(siteConfig.welcomeBonus));
+  const [draftUpiId, setDraftUpiId] = useState(siteConfig.upiId);
+  const [draftUpiName, setDraftUpiName] = useState(siteConfig.upiName);
+  const [draftUpiQrUrl, setDraftUpiQrUrl] = useState(siteConfig.upiQrUrl ?? '');
 
   // Change Admin Password form state
   const [currentAdminPass, setCurrentAdminPass] = useState('');
@@ -172,6 +175,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftSiteName(siteConfig.siteName);
     setDraftAnnouncement(siteConfig.announcement);
     setDraftWelcomeBonus(String(siteConfig.welcomeBonus));
+    setDraftUpiId(siteConfig.upiId);
+    setDraftUpiName(siteConfig.upiName);
+    setDraftUpiQrUrl(siteConfig.upiQrUrl ?? '');
   }, [siteConfig]);
 
   // Period info for controlMode
@@ -280,6 +286,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       siteName: cleanedName,
       announcement: draftAnnouncement.trim(),
       welcomeBonus: cleanedBonus,
+      upiId: draftUpiId.trim() || 'ashoksurajgame.pay@okaxis',
+      upiName: draftUpiName.trim() || cleanedName,
+      upiQrUrl: draftUpiQrUrl.trim(),
     });
   };
 
@@ -892,6 +901,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="space-y-2.5">
                 {displayedRequests.map((req) => {
                   const isDep = req.type === 'deposit';
+                  const reqUser = users.find((u) => u.mobile === req.userId);
                   return (
                     <div
                       key={req.id}
@@ -899,7 +909,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span
                               className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md ${
                                 isDep
@@ -909,12 +919,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             >
                               {isDep ? 'DEPOSIT' : 'WITHDRAW'}
                             </span>
+                            {!isDep && req.method && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 uppercase">
+                                {req.method}
+                              </span>
+                            )}
                             <span className="font-mono-num text-[11px] text-slate-500">
                               UID {req.userUid}
                             </span>
                           </div>
                           <div className="mt-1 font-mono-num text-xs font-bold text-slate-800">
-                            +91 {req.userMobile}
+                            {reqUser ? `${reqUser.nickname} · ` : ''}+91 {req.userMobile}
                           </div>
                         </div>
 
@@ -931,12 +946,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </div>
                       </div>
 
-                      {/* UTR / UPI Reference */}
-                      <div className="bg-[#F5F6FA] rounded-xl px-3 py-2 flex items-center justify-between text-xs">
-                        <span className="text-slate-500 font-medium">
-                          {isDep ? 'UTR / Ref:' : 'UPI ID:'}
+                      {/* UTR / UPI / Bank Details */}
+                      <div className="bg-[#F5F6FA] rounded-xl px-3 py-2 flex items-start justify-between gap-2 text-xs">
+                        <span className="text-slate-500 font-medium shrink-0">
+                          {isDep ? '12-Digit UTR:' : req.method === 'bank' ? 'Bank:' : 'Payout:'}
                         </span>
-                        <span className="font-mono-num font-bold text-slate-800 truncate ml-2">
+                        <span className="font-mono-num font-bold text-slate-800 break-all text-right">
                           {req.reference}
                         </span>
                       </div>
@@ -1044,6 +1059,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <p className="text-[11px] text-slate-400 mt-1">
                   Automatically credited to newly registered users.
                 </p>
+              </div>
+
+              {/* Admin Deposit UPI & QR Configuration */}
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <div className="text-xs font-extrabold text-slate-900">
+                  Deposit UPI & QR Configuration
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Admin Deposit UPI ID
+                  </label>
+                  <input
+                    type="text"
+                    value={draftUpiId}
+                    onChange={(e) => setDraftUpiId(e.target.value)}
+                    placeholder="e.g. yourname@okaxis"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    UPI Payee Display Name
+                  </label>
+                  <input
+                    type="text"
+                    value={draftUpiName}
+                    onChange={(e) => setDraftUpiName(e.target.value)}
+                    placeholder="ASHOK SURAJ GAME"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Custom QR Code Image URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={draftUpiQrUrl}
+                    onChange={(e) => setDraftUpiQrUrl(e.target.value)}
+                    placeholder="Leave blank to auto-generate scannable UPI QR"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                </div>
               </div>
 
               <button

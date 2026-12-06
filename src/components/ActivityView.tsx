@@ -1,17 +1,25 @@
-import React from 'react';
+import React, { useState, useMemo } from 'react';
 import { Gift, CalendarCheck, Trophy, CheckCircle2, Sparkles } from 'lucide-react';
 import { ActivityState, Language, UserBet } from '../types/game';
-import { formatINR } from '../utils/gameLogic';
+import {
+  DAILY_CHECKIN_REWARDS,
+  formatINR,
+  getIstDateKey,
+  getYesterdayIstDateKey,
+  roundCurrency,
+} from '../utils/gameLogic';
 
 interface ActivityViewProps {
   activity: ActivityState;
   userBets: UserBet[];
   language: Language;
-  onClaimCheckIn: (reward: number) => void;
-  onClaimMission: (missionId: string, reward: number, title: string) => void;
+  onClaimCheckIn: () => Promise<void> | void;
+  onClaimMission: (
+    missionId: string,
+    reward: number,
+    title: string
+  ) => Promise<void> | void;
 }
-
-const DAILY_REWARDS = [50, 100, 150, 250, 400, 600, 1200];
 
 export const ActivityView: React.FC<ActivityViewProps> = ({
   activity,
@@ -19,49 +27,110 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
   onClaimCheckIn,
   onClaimMission,
 }) => {
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const alreadyCheckedIn = activity.lastCheckInDate === todayStr;
-  const nextDayIndex = Math.min(activity.checkInStreak, 6);
-  const nextReward = DAILY_REWARDS[nextDayIndex];
+  const [claimingCheckIn, setClaimingCheckIn] = useState(false);
+  const [claimingMissionId, setClaimingMissionId] = useState<string | null>(null);
 
-  const totalBets = userBets.length;
-  const totalWins = userBets.filter((b) => b.status === 'win').length;
-  const totalWagered = userBets.reduce((s, b) => s + b.totalAmount, 0);
+  const todayStr = getIstDateKey();
+  const yesterdayStr = getYesterdayIstDateKey();
+
+  const alreadyCheckedIn = activity.lastCheckInDate === todayStr;
+  const streakIsActive =
+    activity.lastCheckInDate === todayStr || activity.lastCheckInDate === yesterdayStr;
+  const effectiveStreak = streakIsActive ? Math.min(Math.max(activity.checkInStreak, 0), 7) : 0;
+
+  // Next reward index: if already checked in today, highlight next upcoming day; if 7 completed, cycles back to D1
+  const nextDayIndex = alreadyCheckedIn
+    ? effectiveStreak >= 7
+      ? 0
+      : effectiveStreak
+    : effectiveStreak >= 7
+    ? 0
+    : effectiveStreak;
+  const nextReward = DAILY_CHECKIN_REWARDS[nextDayIndex];
+
+  // Auto-track TODAY's (IST) real-time bet count, win count, and wager volume
+  const { todayBets, todayWins, todayWager } = useMemo(() => {
+    let betsCount = 0;
+    let winsCount = 0;
+    let wager = 0;
+    for (const b of userBets) {
+      if (getIstDateKey(b.createdAt) === todayStr) {
+        betsCount += 1;
+        wager += b.totalAmount;
+        if (b.status === 'win') {
+          winsCount += 1;
+        }
+      }
+    }
+    return {
+      todayBets: betsCount,
+      todayWins: winsCount,
+      todayWager: roundCurrency(wager),
+    };
+  }, [userBets, todayStr]);
 
   const missions = [
     {
       id: 'first-bet',
-      title: 'Place Your First Bet',
-      desc: 'Complete 1 round bet in any WinGo timer',
-      progress: Math.min(totalBets, 1),
+      title: 'Daily First Bet',
+      desc: 'Place at least 1 bet today in any WinGo timer',
+      progress: Math.min(todayBets, 1),
       target: 1,
       reward: 100,
+      unit: 'bets',
     },
     {
       id: 'bet-5',
       title: 'Active Predictor',
-      desc: 'Place 5 total bets across WinGo rounds',
-      progress: Math.min(totalBets, 5),
+      desc: 'Place 5 bets today across WinGo rounds',
+      progress: Math.min(todayBets, 5),
       target: 5,
       reward: 250,
+      unit: 'bets',
     },
     {
       id: 'first-win',
-      title: 'First Victory Bonus',
-      desc: 'Win at least 1 WinGo round',
-      progress: Math.min(totalWins, 1),
+      title: 'Daily Victory Bonus',
+      desc: 'Win at least 1 WinGo round today',
+      progress: Math.min(todayWins, 1),
       target: 1,
       reward: 300,
+      unit: 'wins',
     },
     {
       id: 'wager-1000',
       title: 'High Roller Milestone',
-      desc: 'Reach ₹1,000 cumulative demo wager volume',
-      progress: Math.min(totalWagered, 1000),
+      desc: 'Reach ₹1,000 total wager volume today',
+      progress: Math.min(todayWager, 1000),
       target: 1000,
       reward: 500,
+      unit: '₹',
     },
   ];
+
+  const handleCheckInClick = async () => {
+    if (alreadyCheckedIn || claimingCheckIn) return;
+    setClaimingCheckIn(true);
+    try {
+      await onClaimCheckIn();
+    } finally {
+      setClaimingCheckIn(false);
+    }
+  };
+
+  const handleMissionClaimClick = async (
+    missionId: string,
+    reward: number,
+    title: string
+  ) => {
+    if (claimingMissionId) return;
+    setClaimingMissionId(missionId);
+    try {
+      await onClaimMission(missionId, reward, title);
+    } finally {
+      setClaimingMissionId(null);
+    }
+  };
 
   return (
     <div className="pb-6">
@@ -72,13 +141,13 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
           <h1 className="text-lg font-extrabold tracking-tight">Activity & Rewards</h1>
         </div>
         <p className="text-xs text-white/85 mt-1">
-          Claim daily check-in bonuses and complete WinGo milestones to grow your virtual
-          wallet.
+          Claim consecutive 7-day attendance bonuses and complete daily WinGo missions
+          to grow your wallet balance.
         </p>
       </div>
 
       <div className="px-3.5 -mt-6 space-y-4">
-        {/* 7-Day Attendance Card */}
+        {/* 7-Day Daily Attendance Card */}
         <div className="bg-white rounded-2xl p-4 shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
@@ -90,15 +159,21 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                   Daily Attendance Bonus
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  Current streak: <span className="font-bold text-red-600">{activity.checkInStreak} / 7 days</span>
+                  Consecutive streak:{' '}
+                  <span className="font-bold text-red-600">
+                    {effectiveStreak} / 7 days
+                  </span>
                 </div>
               </div>
             </div>
+            <span className="font-mono-num text-[10px] font-bold text-slate-400">
+              {todayStr}
+            </span>
           </div>
 
           <div className="grid grid-cols-7 gap-1.5">
-            {DAILY_REWARDS.map((reward, idx) => {
-              const claimed = idx < activity.checkInStreak;
+            {DAILY_CHECKIN_REWARDS.map((reward, idx) => {
+              const claimed = idx < effectiveStreak;
               const isToday = idx === nextDayIndex && !alreadyCheckedIn;
               return (
                 <div
@@ -107,7 +182,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                     claimed
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
                       : isToday
-                      ? 'bg-red-50 border-red-400 text-red-700'
+                      ? 'bg-red-50 border-red-400 text-red-700 ring-1 ring-red-200'
                       : 'bg-[#F5F6FA] border-slate-100 text-slate-500'
                   }`}
                 >
@@ -123,28 +198,59 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
 
           <button
             type="button"
-            disabled={alreadyCheckedIn}
-            onClick={() => onClaimCheckIn(nextReward)}
+            disabled={alreadyCheckedIn || claimingCheckIn}
+            onClick={handleCheckInClick}
             className="mt-3.5 w-full h-11 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:from-slate-300 disabled:to-slate-300 text-white font-bold text-sm shadow-sm transition cursor-pointer disabled:cursor-not-allowed"
           >
-            {alreadyCheckedIn
+            {claimingCheckIn
+              ? 'Crediting Bonus...'
+              : alreadyCheckedIn
               ? 'Checked In Today — Come Back Tomorrow'
-              : `Check In & Claim ${formatINR(nextReward)}`}
+              : `Check In (Day ${nextDayIndex + 1}) & Claim ${formatINR(nextReward)}`}
           </button>
         </div>
 
-        {/* Wagering Missions */}
+        {/* Daily Missions (Auto-Tracked Live per IST Day) */}
         <div className="bg-white rounded-2xl p-4 shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100">
-          <div className="flex items-center gap-2 mb-3">
-            <Trophy className="w-4 h-4 text-amber-500" />
-            <h2 className="text-sm font-extrabold text-slate-900">Daily Missions</h2>
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <Trophy className="w-4 h-4 text-amber-500" />
+              <h2 className="text-sm font-extrabold text-slate-900">Daily Missions</h2>
+            </div>
+            <span className="text-[10px] font-bold text-slate-400">
+              Resets daily (IST)
+            </span>
+          </div>
+
+          {/* Live Today's Stats Strip */}
+          <div className="grid grid-cols-3 gap-2 mb-3.5">
+            <div className="bg-[#F8F9FC] rounded-xl py-2 px-2.5 text-center border border-slate-100">
+              <div className="font-mono-num text-sm font-black text-slate-900">
+                {todayBets}
+              </div>
+              <div className="text-[10px] font-semibold text-slate-500">Today Bets</div>
+            </div>
+            <div className="bg-[#F8F9FC] rounded-xl py-2 px-2.5 text-center border border-slate-100">
+              <div className="font-mono-num text-sm font-black text-emerald-600">
+                {todayWins}
+              </div>
+              <div className="text-[10px] font-semibold text-slate-500">Today Wins</div>
+            </div>
+            <div className="bg-[#F8F9FC] rounded-xl py-2 px-2.5 text-center border border-slate-100">
+              <div className="font-mono-num text-sm font-black text-red-600">
+                ₹{todayWager.toLocaleString('en-IN')}
+              </div>
+              <div className="text-[10px] font-semibold text-slate-500">Today Wager</div>
+            </div>
           </div>
 
           <div className="space-y-3">
             {missions.map((m) => {
-              const claimed = activity.claimedMissions.includes(m.id);
+              const dailyKey = `${todayStr}:${m.id}`;
+              const claimed = activity.claimedMissions.includes(dailyKey);
               const completed = m.progress >= m.target;
               const pct = Math.min(100, Math.round((m.progress / m.target) * 100));
+              const isClaiming = claimingMissionId === m.id;
 
               return (
                 <div
@@ -167,19 +273,27 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                     <div className="flex-1">
                       <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
                         <div
-                          className="h-full bg-gradient-to-r from-[#F95959] to-[#FA7B3F] rounded-full transition-all duration-300"
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            completed
+                              ? 'bg-gradient-to-r from-[#17B15E] to-[#23C96E]'
+                              : 'bg-gradient-to-r from-[#F95959] to-[#FA7B3F]'
+                          }`}
                           style={{ width: `${pct}%` }}
                         />
                       </div>
                       <div className="mt-1 font-mono-num text-[10px] text-slate-500 font-semibold">
-                        {m.progress} / {m.target}
+                        {m.unit === '₹'
+                          ? `₹${m.progress.toLocaleString('en-IN')} / ₹${m.target.toLocaleString('en-IN')}`
+                          : `${m.progress} / ${m.target}`}
                       </div>
                     </div>
 
                     <button
                       type="button"
-                      disabled={!completed || claimed}
-                      onClick={() => onClaimMission(m.id, m.reward, m.title)}
+                      disabled={!completed || claimed || Boolean(claimingMissionId)}
+                      onClick={() =>
+                        handleMissionClaimClick(m.id, m.reward, m.title)
+                      }
                       className={`h-8 px-3.5 rounded-full text-xs font-bold transition cursor-pointer shrink-0 ${
                         claimed
                           ? 'bg-emerald-100 text-emerald-700 cursor-default'
@@ -188,7 +302,13 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                           : 'bg-slate-200 text-slate-400 cursor-not-allowed'
                       }`}
                     >
-                      {claimed ? 'Claimed' : completed ? 'Claim' : 'In Progress'}
+                      {isClaiming
+                        ? 'Claiming...'
+                        : claimed
+                        ? 'Claimed'
+                        : completed
+                        ? 'Claim'
+                        : 'In Progress'}
                     </button>
                   </div>
                 </div>
@@ -205,8 +325,8 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
               <span>WinGo Streak Tip</span>
             </div>
             <p className="text-[11px] text-slate-300 mt-1">
-              Check the SVG Trend Chart before placing a bet to inspect Missing counts
-              and recent Big/Small patterns.
+              Check in every day without missing a calendar day (IST) to unlock the ₹1,200
+              Day 7 jackpot bonus!
             </p>
           </div>
         </div>

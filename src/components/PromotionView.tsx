@@ -1,39 +1,148 @@
-import React from 'react';
-import { Copy, Users, Share2, Award, TrendingUp } from 'lucide-react';
-import { UserSettings } from '../types/game';
-import { formatINR } from '../utils/gameLogic';
+import React, { useMemo, useState } from 'react';
+import {
+  Copy,
+  Users,
+  Share2,
+  Award,
+  TrendingUp,
+  ArrowRightLeft,
+  Coins,
+} from 'lucide-react';
+import { UserAccount, UserBet } from '../types/game';
+import {
+  formatINR,
+  REFERRAL_COMMISSION_RATE,
+  REFERRAL_SIGNUP_BONUS,
+  roundCurrency,
+} from '../utils/gameLogic';
 
 interface PromotionViewProps {
-  settings: UserSettings;
+  currentUser: UserAccount;
+  allUsers: UserAccount[];
+  allBets: UserBet[];
+  onClaimCommission: () => Promise<void> | void;
   onCopy: (text: string, label: string) => void;
 }
 
-export const PromotionView: React.FC<PromotionViewProps> = ({ settings, onCopy }) => {
+function maskMobile(mobile: string): string {
+  if (mobile.length < 10) return mobile;
+  return `${mobile.slice(0, 2)}****${mobile.slice(-4)}`;
+}
+
+export const PromotionView: React.FC<PromotionViewProps> = ({
+  currentUser,
+  allUsers,
+  allBets,
+  onClaimCommission,
+  onCopy,
+}) => {
+  const [claiming, setClaiming] = useState(false);
+
   const inviteLink = `${
     typeof window !== 'undefined' ? window.location.origin : 'https://ashoksurajgame.app'
-  }/?invite=${settings.inviteCode}`;
+  }/?invite=${currentUser.inviteCode}`;
 
-  const tiers = [
-    { level: 'Level 1 (Direct)', rate: '0.60%', members: 14, volume: 42800 },
-    { level: 'Level 2 (Team)', rate: '0.25%', members: 38, volume: 96500 },
-    { level: 'Level 3 (Network)', rate: '0.10%', members: 82, volume: 154200 },
-  ];
+  const commissionBalance = roundCurrency(
+    currentUser.activity.commissionBalance ?? 0
+  );
+  const totalCommissionEarned = roundCurrency(
+    currentUser.activity.totalCommissionEarned ?? 0
+  );
+  const commissionHistory = currentUser.activity.commissionHistory ?? [];
+
+  // Real-time Firestore subordinate network computation
+  const {
+    directSubordinates,
+    teamSubordinates,
+    directVolume,
+    teamVolume,
+    wagerByUser,
+  } = useMemo(() => {
+    const myCodeUpper = currentUser.inviteCode.toUpperCase();
+    const direct = allUsers.filter(
+      (u) =>
+        u.mobile !== currentUser.mobile &&
+        (u.referredBy === currentUser.mobile ||
+          u.referredBy?.toUpperCase() === myCodeUpper ||
+          u.referredByCode?.toUpperCase() === myCodeUpper)
+    );
+    const directMobiles = new Set(direct.map((u) => u.mobile));
+    const directCodes = new Set(direct.map((u) => u.inviteCode.toUpperCase()));
+
+    const level2 = allUsers.filter(
+      (u) =>
+        u.mobile !== currentUser.mobile &&
+        !directMobiles.has(u.mobile) &&
+        ((u.referredBy && directMobiles.has(u.referredBy)) ||
+          (u.referredByCode && directCodes.has(u.referredByCode.toUpperCase())))
+    );
+    const level2Mobiles = new Set(level2.map((u) => u.mobile));
+
+    const wagerMap = new Map<string, number>();
+    let dirVol = 0;
+    let l2Vol = 0;
+    for (const bet of allBets) {
+      const prev = wagerMap.get(bet.userId) ?? 0;
+      wagerMap.set(bet.userId, roundCurrency(prev + bet.totalAmount));
+      if (directMobiles.has(bet.userId)) {
+        dirVol += bet.totalAmount;
+      } else if (level2Mobiles.has(bet.userId)) {
+        l2Vol += bet.totalAmount;
+      }
+    }
+
+    return {
+      directSubordinates: direct,
+      teamSubordinates: [...direct, ...level2],
+      directVolume: roundCurrency(dirVol),
+      teamVolume: roundCurrency(dirVol + l2Vol),
+      wagerByUser: wagerMap,
+    };
+  }, [allUsers, allBets, currentUser]);
+
+  const handleTransfer = async () => {
+    if (claiming || commissionBalance < 1) return;
+    setClaiming(true);
+    try {
+      await onClaimCommission();
+    } finally {
+      setClaiming(false);
+    }
+  };
 
   return (
     <div className="pb-6">
-      {/* Top Crimson Hero */}
+      {/* Top Crimson Promotion Wallet Hero */}
       <div className="bg-gradient-to-b from-[#DF2626] via-[#EC3A35] to-[#F95959] px-4 pt-5 pb-14 rounded-b-[28px] text-white text-center">
-        <div className="text-sm font-bold text-white/90">Agency Promotion</div>
+        <div className="text-sm font-bold text-white/90">Promotion Wallet</div>
         <div className="mt-2 font-mono-num text-3xl font-black tracking-tight">
-          {formatINR(2485.5)}
+          {formatINR(commissionBalance)}
         </div>
         <div className="mt-1 inline-block text-[11px] font-semibold bg-white/15 px-3 py-1 rounded-full">
-          Estimated Demo Team Commission
+          Lifetime Earned: {formatINR(totalCommissionEarned)}
+        </div>
+
+        <div className="mt-3.5 max-w-[260px] mx-auto">
+          <button
+            type="button"
+            disabled={claiming || commissionBalance < 1}
+            onClick={handleTransfer}
+            className="w-full h-10 rounded-full bg-white text-[#E52B2B] hover:bg-red-50 disabled:bg-white/40 disabled:text-white/80 font-extrabold text-xs shadow-md inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-[0.98] disabled:cursor-not-allowed"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            <span>
+              {claiming
+                ? 'Transferring...'
+                : commissionBalance >= 1
+                ? `Transfer ${formatINR(commissionBalance)} to Main Wallet`
+                : 'Min ₹1.00 to Transfer'}
+            </span>
+          </button>
         </div>
       </div>
 
-      <div className="px-3.5 -mt-9 space-y-3.5">
-        {/* Direct vs Team Summary Card */}
+      <div className="px-3.5 -mt-8 space-y-3.5">
+        {/* Direct vs Team Summary Card (100% Live Firestore Counts) */}
         <div className="bg-white rounded-2xl shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100 overflow-hidden">
           <div className="grid grid-cols-2 divide-x divide-slate-100">
             <div className="p-3.5 text-center">
@@ -43,14 +152,16 @@ export const PromotionView: React.FC<PromotionViewProps> = ({ settings, onCopy }
               </div>
               <div className="space-y-1.5">
                 <div>
-                  <div className="font-mono-num text-base font-extrabold text-slate-900">14</div>
-                  <div className="text-[10px] text-slate-400">Active invites</div>
+                  <div className="font-mono-num text-base font-extrabold text-slate-900">
+                    {directSubordinates.length}
+                  </div>
+                  <div className="text-[10px] text-slate-400">Direct invites</div>
                 </div>
                 <div>
                   <div className="font-mono-num text-sm font-bold text-emerald-600">
-                    ₹42,800
+                    {formatINR(directVolume)}
                   </div>
-                  <div className="text-[10px] text-slate-400">Weekly volume</div>
+                  <div className="text-[10px] text-slate-400">Total bet volume</div>
                 </div>
               </div>
             </div>
@@ -62,14 +173,16 @@ export const PromotionView: React.FC<PromotionViewProps> = ({ settings, onCopy }
               </div>
               <div className="space-y-1.5">
                 <div>
-                  <div className="font-mono-num text-base font-extrabold text-slate-900">120</div>
+                  <div className="font-mono-num text-base font-extrabold text-slate-900">
+                    {teamSubordinates.length}
+                  </div>
                   <div className="text-[10px] text-slate-400">Total network</div>
                 </div>
                 <div>
                   <div className="font-mono-num text-sm font-bold text-emerald-600">
-                    ₹2,50,700
+                    {formatINR(teamVolume)}
                   </div>
-                  <div className="text-[10px] text-slate-400">Weekly volume</div>
+                  <div className="text-[10px] text-slate-400">Network bet volume</div>
                 </div>
               </div>
             </div>
@@ -93,12 +206,12 @@ export const PromotionView: React.FC<PromotionViewProps> = ({ settings, onCopy }
                 Your Referral Code
               </div>
               <div className="font-mono-num text-sm font-extrabold text-slate-900 tracking-wider">
-                {settings.inviteCode}
+                {currentUser.inviteCode}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => onCopy(settings.inviteCode, 'Referral code')}
+              onClick={() => onCopy(currentUser.inviteCode, 'Referral code')}
               className="h-9 px-3 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 transition cursor-pointer active:scale-95"
             >
               <Copy className="w-3.5 h-3.5 text-red-500" />
@@ -107,34 +220,143 @@ export const PromotionView: React.FC<PromotionViewProps> = ({ settings, onCopy }
           </div>
         </div>
 
-        {/* Commission Tier Table */}
+        {/* Commission Rates Card */}
         <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100">
           <div className="flex items-center gap-2 mb-3">
             <Award className="w-4 h-4 text-red-500" />
             <h2 className="text-sm font-extrabold text-slate-900">
-              Rebate Commission Tiers
+              Instant Referral Rewards
             </h2>
           </div>
 
           <div className="divide-y divide-slate-100 text-xs">
-            {tiers.map((tier) => (
-              <div
-                key={tier.level}
-                className="py-2.5 flex items-center justify-between"
-              >
-                <div>
-                  <div className="font-bold text-slate-800">{tier.level}</div>
-                  <div className="text-[11px] text-slate-400">
-                    {tier.members} members · ₹{tier.volume.toLocaleString('en-IN')} vol
-                  </div>
+            <div className="py-2.5 flex items-center justify-between">
+              <div>
+                <div className="font-bold text-slate-800">Subordinate Signup Bonus</div>
+                <div className="text-[11px] text-slate-400">
+                  Credited instantly when an invited friend registers
                 </div>
-                <span className="font-mono-num font-extrabold text-red-600 bg-red-50 px-2.5 py-1 rounded-lg">
-                  {tier.rate}
-                </span>
               </div>
-            ))}
+              <span className="font-mono-num font-extrabold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-lg">
+                +₹{REFERRAL_SIGNUP_BONUS}
+              </span>
+            </div>
+            <div className="py-2.5 flex items-center justify-between">
+              <div>
+                <div className="font-bold text-slate-800">Subordinate Deposit Commission</div>
+                <div className="text-[11px] text-slate-400">
+                  Paid on every Admin-approved subordinate deposit
+                </div>
+              </div>
+              <span className="font-mono-num font-extrabold text-red-600 bg-red-50 px-2.5 py-1 rounded-lg">
+                {Math.round(REFERRAL_COMMISSION_RATE * 100)}%
+              </span>
+            </div>
+            <div className="py-2.5 flex items-center justify-between">
+              <div>
+                <div className="font-bold text-slate-800">Subordinate Bet Rebate</div>
+                <div className="text-[11px] text-slate-400">
+                  Auto-credited on every WinGo round your referral plays
+                </div>
+              </div>
+              <span className="font-mono-num font-extrabold text-red-600 bg-red-50 px-2.5 py-1 rounded-lg">
+                {Math.round(REFERRAL_COMMISSION_RATE * 100)}%
+              </span>
+            </div>
           </div>
         </div>
+
+        {/* Direct Subordinates List */}
+        <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100">
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-red-500" />
+              <h2 className="text-sm font-extrabold text-slate-900">
+                My Subordinates ({directSubordinates.length})
+              </h2>
+            </div>
+          </div>
+
+          {directSubordinates.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-400">
+              Share your invite link or code{' '}
+              <span className="font-mono-num font-bold text-slate-600">
+                {currentUser.inviteCode}
+              </span>{' '}
+              to earn instant ₹{REFERRAL_SIGNUP_BONUS} signup + 5% bet & deposit
+              commissions!
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {directSubordinates.slice(0, 20).map((sub) => (
+                <div
+                  key={sub.mobile}
+                  className="py-2.5 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-800 truncate">
+                      {sub.nickname}{' '}
+                      <span className="font-mono-num text-[10px] text-slate-400">
+                        UID {sub.uid}
+                      </span>
+                    </div>
+                    <div className="font-mono-num text-[10px] text-slate-400">
+                      +91 {maskMobile(sub.mobile)} · Joined{' '}
+                      {new Date(sub.createdAt).toLocaleDateString()}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="font-mono-num font-extrabold text-slate-900">
+                      {formatINR(wagerByUser.get(sub.mobile) ?? 0)}
+                    </div>
+                    <div className="text-[10px] text-slate-400">Wagered</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Recent Commission Log */}
+        {commissionHistory.length > 0 && (
+          <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100">
+            <div className="flex items-center gap-2 mb-3">
+              <Coins className="w-4 h-4 text-amber-500" />
+              <h2 className="text-sm font-extrabold text-slate-900">
+                Recent Commissions
+              </h2>
+            </div>
+
+            <div className="divide-y divide-slate-100 text-xs">
+              {commissionHistory.slice(0, 15).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="py-2 flex items-center justify-between gap-2"
+                >
+                  <div>
+                    <div className="font-bold text-slate-800 capitalize">
+                      {entry.source === 'signup'
+                        ? 'Signup Bonus'
+                        : entry.source === 'deposit'
+                        ? '5% Deposit Commission'
+                        : '5% Bet Commission'}
+                    </div>
+                    <div className="font-mono-num text-[10px] text-slate-400">
+                      From UID {entry.fromUid} ·{' '}
+                      {new Date(entry.timestamp).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </div>
+                  </div>
+                  <span className="font-mono-num font-extrabold text-emerald-600">
+                    +{formatINR(entry.commission)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
