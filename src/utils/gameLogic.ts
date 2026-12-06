@@ -23,7 +23,7 @@ export const MODE_MAP: Record<GameModeId, GameModeConfig> = {
 };
 
 export const PLATFORM_FEE_RATE = 0.02; // Standard 2% WinGo platform fee
-export const INITIAL_BALANCE = 10000;
+export const INITIAL_BALANCE = 0;
 export const IST_OFFSET_SEC = 5 * 3600 + 30 * 60; // Exact UTC+05:30 offset (19800s)
 export const IST_OFFSET_MS = 19800000; // Exact UTC+05:30 offset in ms (5.5 hours)
 
