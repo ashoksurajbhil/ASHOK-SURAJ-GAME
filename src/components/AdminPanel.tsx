@@ -1344,6 +1344,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </span>
                       </div>
 
+                      {req.status === 'pending' && !isDep && (
+                        <div className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-2.5 py-1.5">
+                          Balance already held from user wallet. Approve marks paid; Reject refunds automatically.
+                        </div>
+                      )}
+
                       {req.status === 'pending' ? (
                         <div className="grid grid-cols-2 gap-2 pt-0.5">
                           <button

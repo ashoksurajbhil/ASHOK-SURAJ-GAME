@@ -90,6 +90,7 @@ export interface FirestoreTransactionDoc extends WalletTransaction {
   requestType?: PaymentRequestType;
   requestStatus?: PaymentRequestStatus;
   reference?: string;
+  utr?: string;
   method?: 'upi' | 'bank';
   userUid?: string;
   userMobile?: string;
@@ -1884,9 +1885,16 @@ export async function rollRoundAndSettleInFirestore(params: {
   const { mode, finishedPeriod, nextPeriod, nowMs, currentUserMobile } = params;
   const modeRef = doc(db, 'gameState', mode);
   const roundRef = doc(db, 'rounds', finishedPeriod);
+  const presetRef = doc(db, 'admin_presets', finishedPeriod);
 
-  // Step 1a: Always check `admin_presets/{finishedPeriod}` FIRST before transaction
-  const dedicatedAdminPreset = await readAdminPresetDoc(finishedPeriod, mode);
+  // Step 1a: Pre-read Admin preset (including `settings/global` fallback) before transaction
+  const preReadAdminPreset = await readAdminPresetDoc(finishedPeriod, mode);
+
+  const extractValidPresetNumber = (raw: unknown): number | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const n = (raw as { number?: unknown }).number;
+    return typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 9 ? n : null;
+  };
 
   // Helper to compute next `gameState/{mode}` payload given current doc data + resolved round
   const buildNextModePayload = (
@@ -1932,115 +1940,63 @@ export async function rollRoundAndSettleInFirestore(params: {
     };
   };
 
-  // Step 1b: Single atomic transaction creating `rounds/{finishedPeriod}` (STRICT CREATE-ONLY)
-  // AND updating `gameState/{mode}` together so no second device can ever overwrite or race.
+  // Step 1b: Single atomic transaction reading `rounds/{finishedPeriod}`, `admin_presets/{finishedPeriod}`,
+  // AND `gameState/{mode}` together so all connected devices agree 100% with zero conflicting numbers.
   let roundResult: RoundResult;
   let canonicalHistorySnapshot: RoundResult[] = [];
 
   try {
-    const txOutcome = await runTransaction(db, async (tx) => {
-      // ALL reads first (Firestore transaction requirement)
-      const roundSnap = await tx.get(roundRef);
-      const modeSnap = await tx.get(modeRef);
-      const modeData = modeSnap.exists() ? (modeSnap.data() as Partial<GameStateDoc>) : {};
-      const existingHistory = Array.isArray(modeData.history) ? modeData.history : [];
-
-      // Case 1: Official immutable `rounds/{finishedPeriod}` already exists -> NEVER overwrite!
-      if (roundSnap.exists()) {
-        const locked = normalizeStoredRound(
-          mode,
-          finishedPeriod,
-          roundSnap.data() as Partial<RoundResult>,
-          nowMs
-        );
-        if (locked) {
-          const { payload, history } = buildNextModePayload(modeData, locked, false);
-          if (
-            modeData.periodId !== nextPeriod ||
-            !existingHistory.some((r) => r.period === finishedPeriod && r.number === locked.number)
-          ) {
-            tx.set(modeRef, payload);
-          }
-          return { resolved: locked, history };
-        }
-      }
-
-      // Case 2: Check if `gameState/{mode}.history` already recorded this period
-      const existingInHistory = existingHistory.find((r) => r.period === finishedPeriod);
-      const normalizedFromHistory = existingInHistory
-        ? normalizeStoredRound(mode, finishedPeriod, existingInHistory, nowMs)
-        : null;
-      if (normalizedFromHistory) {
-        // Persist write-once `rounds/{finishedPeriod}` doc (strict CREATE only)
-        if (!roundSnap.exists()) {
-          tx.set(roundRef, normalizedFromHistory);
-        }
-        const { payload, history } = buildNextModePayload(modeData, normalizedFromHistory, false);
-        if (modeData.periodId !== nextPeriod) {
-          tx.set(modeRef, payload);
-        }
-        return { resolved: normalizedFromHistory, history };
-      }
-
-      // Case 3: Fresh settlement -> ALWAYS check Admin preset FIRST!
-      const mapPresets = sanitizePeriodPresets(modeData.periodPresets);
-      const presetFromMap =
-        typeof mapPresets[finishedPeriod] === 'number' ? mapPresets[finishedPeriod] : null;
-      const legacyForced =
-        typeof modeData.forcedNextNumber === 'number' &&
-        Number.isInteger(modeData.forcedNextNumber) &&
-        modeData.forcedNextNumber >= 0 &&
-        modeData.forcedNextNumber <= 9
-          ? modeData.forcedNextNumber
-          : null;
-
-      const adminChosenNumber =
-        dedicatedAdminPreset !== null
-          ? dedicatedAdminPreset
-          : presetFromMap !== null
-          ? presetFromMap
-          : legacyForced;
-
-      const consumedForcedFallback =
-        dedicatedAdminPreset === null && presetFromMap === null && legacyForced !== null;
-
-      const generated = generateRoundResult(mode, finishedPeriod, nowMs, adminChosenNumber);
-
-      // STRICT CREATE-ONLY write on `rounds/{finishedPeriod}` (never updates an existing doc!)
-      tx.set(roundRef, generated);
-
-      const { payload, history } = buildNextModePayload(
-        modeData,
-        generated,
-        consumedForcedFallback || presetFromMap !== null || dedicatedAdminPreset !== null
-      );
-      tx.set(modeRef, payload);
-
-      return { resolved: generated, history };
-    });
-
-    roundResult = txOutcome.resolved;
-    canonicalHistorySnapshot = txOutcome.history;
-  } catch (combinedErr) {
-    // Graceful fallback ONLY if `rounds` collection is not yet permitted in Firebase Console rules:
-    // fall back to atomic write-once transaction on `gameState/{mode}` so app keeps working 100%!
-    try {
-      const fallbackOutcome = await runTransaction(db, async (tx) => {
+    const txOutcome = await withTimeout(
+      runTransaction(db, async (tx) => {
+        // ALL reads strictly before any writes
+        const roundSnap = await tx.get(roundRef);
+        const presetSnap = await tx.get(presetRef);
         const modeSnap = await tx.get(modeRef);
         const modeData = modeSnap.exists() ? (modeSnap.data() as Partial<GameStateDoc>) : {};
         const existingHistory = Array.isArray(modeData.history) ? modeData.history : [];
 
+        // Case 1: Official immutable `rounds/{finishedPeriod}` already exists -> NEVER overwrite!
+        if (roundSnap.exists()) {
+          const locked = normalizeStoredRound(
+            mode,
+            finishedPeriod,
+            roundSnap.data() as Partial<RoundResult>,
+            nowMs
+          );
+          if (locked) {
+            const { payload, history } = buildNextModePayload(modeData, locked, false);
+            if (
+              modeData.periodId !== nextPeriod ||
+              !existingHistory.some((r) => r.period === finishedPeriod && r.number === locked.number)
+            ) {
+              tx.set(modeRef, payload);
+            }
+            return { resolved: locked, history };
+          }
+        }
+
+        // Case 2: Check if `gameState/{mode}.history` already recorded this period
         const existingInHistory = existingHistory.find((r) => r.period === finishedPeriod);
         const normalizedFromHistory = existingInHistory
           ? normalizeStoredRound(mode, finishedPeriod, existingInHistory, nowMs)
           : null;
         if (normalizedFromHistory) {
+          if (!roundSnap.exists()) {
+            tx.set(roundRef, normalizedFromHistory);
+          }
           const { payload, history } = buildNextModePayload(modeData, normalizedFromHistory, false);
           if (modeData.periodId !== nextPeriod) {
             tx.set(modeRef, payload);
           }
           return { resolved: normalizedFromHistory, history };
         }
+
+        // Case 3: Fresh settlement -> ALWAYS check `admin_presets/{finishedPeriod}` FIRST inside tx!
+        const txPresetNumber = presetSnap.exists()
+          ? extractValidPresetNumber(presetSnap.data())
+          : null;
+        const effectiveDedicatedPreset =
+          txPresetNumber !== null ? txPresetNumber : preReadAdminPreset;
 
         const mapPresets = sanitizePeriodPresets(modeData.periodPresets);
         const presetFromMap =
@@ -2054,27 +2010,157 @@ export async function rollRoundAndSettleInFirestore(params: {
             : null;
 
         const adminChosenNumber =
-          dedicatedAdminPreset !== null
-            ? dedicatedAdminPreset
+          effectiveDedicatedPreset !== null
+            ? effectiveDedicatedPreset
             : presetFromMap !== null
             ? presetFromMap
             : legacyForced;
 
+        const consumedForcedFallback =
+          effectiveDedicatedPreset === null && presetFromMap === null && legacyForced !== null;
+
+        // Uses exact Admin locked number if present, else deterministic hash of Period ID (never random)
         const generated = generateRoundResult(mode, finishedPeriod, nowMs, adminChosenNumber);
+
+        // STRICT CREATE-ONLY write on `rounds/{finishedPeriod}` (never updates an existing doc!)
+        tx.set(roundRef, {
+          ...generated,
+          source: adminChosenNumber !== null ? 'admin' : 'deterministic',
+        });
+
         const { payload, history } = buildNextModePayload(
           modeData,
           generated,
-          adminChosenNumber !== null
+          consumedForcedFallback || presetFromMap !== null || effectiveDedicatedPreset !== null
         );
         tx.set(modeRef, payload);
-        return { resolved: generated, history };
-      });
 
-      roundResult = fallbackOutcome.resolved;
-      canonicalHistorySnapshot = fallbackOutcome.history;
-    } catch (fallbackErr) {
-      reportFirestoreError(fallbackErr ?? combinedErr, OperationType.WRITE, `gameState/${mode}`);
-      throw fallbackErr;
+        return { resolved: generated, history };
+      }),
+      12000
+    );
+
+    roundResult = txOutcome.resolved;
+    canonicalHistorySnapshot = txOutcome.history;
+  } catch (combinedErr) {
+    // Recovery Path A: Dedicated atomic `rounds/{finishedPeriod}`-only transaction (avoids `gameState` contention)
+    let roundsOnlyResolved: RoundResult | null = null;
+    try {
+      roundsOnlyResolved = await withTimeout(
+        runTransaction(db, async (tx) => {
+          const roundSnap = await tx.get(roundRef);
+          if (roundSnap.exists()) {
+            const existing = normalizeStoredRound(
+              mode,
+              finishedPeriod,
+              roundSnap.data() as Partial<RoundResult>,
+              nowMs
+            );
+            if (existing) return existing;
+          }
+          let txPreset: number | null = preReadAdminPreset;
+          try {
+            const presetSnap = await tx.get(presetRef);
+            const fromDoc = presetSnap.exists()
+              ? extractValidPresetNumber(presetSnap.data())
+              : null;
+            if (fromDoc !== null) txPreset = fromDoc;
+          } catch {
+            // Use preReadAdminPreset if admin_presets read is restricted
+          }
+          const generated = generateRoundResult(mode, finishedPeriod, nowMs, txPreset);
+          tx.set(roundRef, {
+            ...generated,
+            source: txPreset !== null ? 'admin' : 'deterministic',
+          });
+          return generated;
+        }),
+        10000
+      );
+    } catch {
+      roundsOnlyResolved = null;
+    }
+
+    if (roundsOnlyResolved) {
+      roundResult = roundsOnlyResolved;
+      canonicalHistorySnapshot = [roundsOnlyResolved];
+      // Best-effort mirror into `gameState/{mode}` so history list stays synchronized
+      try {
+        await withTimeout(
+          runTransaction(db, async (tx) => {
+            const modeSnap = await tx.get(modeRef);
+            const modeData = modeSnap.exists() ? (modeSnap.data() as Partial<GameStateDoc>) : {};
+            const { payload, history } = buildNextModePayload(
+              modeData,
+              roundsOnlyResolved!,
+              preReadAdminPreset !== null
+            );
+            tx.set(modeRef, payload);
+            canonicalHistorySnapshot = history;
+          }),
+          8000
+        );
+      } catch {
+        // `rounds/{finishedPeriod}` is already canonically locked
+      }
+    } else {
+      // Recovery Path B: Fallback to atomic write-once transaction on `gameState/{mode}`
+      // ONLY if `rounds` collection is not yet permitted in Firebase Console rules
+      try {
+        const fallbackOutcome = await withTimeout(
+          runTransaction(db, async (tx) => {
+            const modeSnap = await tx.get(modeRef);
+            const modeData = modeSnap.exists() ? (modeSnap.data() as Partial<GameStateDoc>) : {};
+            const existingHistory = Array.isArray(modeData.history) ? modeData.history : [];
+
+            const existingInHistory = existingHistory.find((r) => r.period === finishedPeriod);
+            const normalizedFromHistory = existingInHistory
+              ? normalizeStoredRound(mode, finishedPeriod, existingInHistory, nowMs)
+              : null;
+            if (normalizedFromHistory) {
+              const { payload, history } = buildNextModePayload(modeData, normalizedFromHistory, false);
+              if (modeData.periodId !== nextPeriod) {
+                tx.set(modeRef, payload);
+              }
+              return { resolved: normalizedFromHistory, history };
+            }
+
+            const mapPresets = sanitizePeriodPresets(modeData.periodPresets);
+            const presetFromMap =
+              typeof mapPresets[finishedPeriod] === 'number' ? mapPresets[finishedPeriod] : null;
+            const legacyForced =
+              typeof modeData.forcedNextNumber === 'number' &&
+              Number.isInteger(modeData.forcedNextNumber) &&
+              modeData.forcedNextNumber >= 0 &&
+              modeData.forcedNextNumber <= 9
+                ? modeData.forcedNextNumber
+                : null;
+
+            const adminChosenNumber =
+              preReadAdminPreset !== null
+                ? preReadAdminPreset
+                : presetFromMap !== null
+                ? presetFromMap
+                : legacyForced;
+
+            const generated = generateRoundResult(mode, finishedPeriod, nowMs, adminChosenNumber);
+            const { payload, history } = buildNextModePayload(
+              modeData,
+              generated,
+              adminChosenNumber !== null
+            );
+            tx.set(modeRef, payload);
+            return { resolved: generated, history };
+          }),
+          10000
+        );
+
+        roundResult = fallbackOutcome.resolved;
+        canonicalHistorySnapshot = fallbackOutcome.history;
+      } catch (fallbackErr) {
+        reportFirestoreError(fallbackErr ?? combinedErr, OperationType.WRITE, `gameState/${mode}`);
+        throw fallbackErr;
+      }
     }
   }
 
@@ -2438,7 +2524,7 @@ export async function settleOverduePendingBetsInFirestore(
 
           if (!resolved) {
             // 3. Check Admin preset strictly before deterministic fallback
-            const dedicatedPreset = await readAdminPresetDoc(bet.period);
+            const dedicatedPreset = await readAdminPresetDoc(bet.period, mode);
             if (dedicatedPreset !== null) {
               adminPreset = dedicatedPreset;
             } else if (modeState) {
@@ -2461,6 +2547,7 @@ export async function settleOverduePendingBetsInFirestore(
             // 4. Atomically persist `rounds/{period}` create-only so all devices stay identical
             try {
               const roundRef = doc(db, 'rounds', bet.period);
+              const presetRef = doc(db, 'admin_presets', bet.period);
               resolved = await withTimeout(
                 runTransaction(db, async (tx) => {
                   const existingSnap = await tx.get(roundRef);
@@ -2473,11 +2560,29 @@ export async function settleOverduePendingBetsInFirestore(
                     );
                     if (existing) return existing;
                   }
+                  let txPreset = adminPreset;
+                  try {
+                    const pSnap = await tx.get(presetRef);
+                    const pNum = pSnap.exists()
+                      ? (pSnap.data() as { number?: unknown }).number
+                      : null;
+                    if (
+                      typeof pNum === 'number' &&
+                      Number.isInteger(pNum) &&
+                      pNum >= 0 &&
+                      pNum <= 9
+                    ) {
+                      txPreset = pNum;
+                    }
+                  } catch {
+                    // Use pre-read preset
+                  }
+                  const finalRound = generateRoundResult(mode, bet.period, nowMs, txPreset);
                   tx.set(roundRef, {
-                    ...candidate,
-                    source: adminPreset !== null ? 'admin' : 'auto',
+                    ...finalRound,
+                    source: txPreset !== null ? 'admin' : 'deterministic',
                   });
-                  return candidate;
+                  return finalRound;
                 }),
                 8000
               );
@@ -2736,27 +2841,70 @@ export async function submitPaymentRequestInFirestore(params: {
     if (!Number.isFinite(amount) || amount < MIN_WITHDRAW_AMOUNT) {
       return { ok: false, error: `Minimum withdrawal amount is ₹${MIN_WITHDRAW_AMOUNT}.` };
     }
-    if (reference.length < 4) {
+    if (method === 'upi') {
+      const cleanUpi = (upiId ?? '').trim();
+      if (cleanUpi.length < 5 || !cleanUpi.includes('@')) {
+        return { ok: false, error: 'Please enter a valid UPI ID (e.g. name@okaxis).' };
+      }
+    } else if (method === 'bank') {
+      if (
+        !bankAccount ||
+        bankAccount.holderName.trim().length < 2 ||
+        !/^\d{9,18}$/.test(bankAccount.accountNumber.trim()) ||
+        !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(bankAccount.ifsc.trim().toUpperCase())
+      ) {
+        return {
+          ok: false,
+          error: 'Please enter valid Bank Account Holder Name, Account Number, and IFSC code.',
+        };
+      }
+    } else if (reference.length < 4) {
       return { ok: false, error: 'Please enter valid UPI ID or Bank Account details.' };
     }
   }
 
   const now = getServerNowMs();
 
-  // Duplicate 12-Digit UTR Prevention (Layer 1: query existing `transactions` + optional `used_utrs/{utr}`)
+  // Duplicate 12-Digit UTR Prevention (Layer 1: query existing `transactions` by BOTH `utr` and `reference` + `used_utrs/{utr}`)
   if (type === 'deposit') {
     try {
-      const dupQ = query(
-        collection(db, 'transactions'),
-        where('reference', '==', reference),
-        limit(15)
+      const [utrSnap, refSnap] = await withTimeout(
+        Promise.all([
+          getDocs(
+            query(
+              collection(db, 'transactions'),
+              where('utr', '==', reference),
+              limit(15)
+            )
+          ),
+          getDocs(
+            query(
+              collection(db, 'transactions'),
+              where('reference', '==', reference),
+              limit(15)
+            )
+          ),
+        ]),
+        8000
       );
-      const dupSnap = await withTimeout(getDocs(dupQ), 8000);
-      const hasExistingDeposit = dupSnap.docs.some((d) => {
-        const raw = d.data() as FirestoreTransactionDoc;
+
+      const isActiveDuplicateDeposit = (raw: FirestoreTransactionDoc) => {
         if (!raw.isPaymentRequest || raw.requestType === 'withdraw') return false;
-        return raw.requestStatus === 'pending' || raw.requestStatus === 'approved';
-      });
+        return (
+          raw.requestStatus === 'pending' ||
+          raw.requestStatus === 'approved' ||
+          !raw.requestStatus
+        );
+      };
+
+      const hasExistingDeposit =
+        utrSnap.docs.some((d) =>
+          isActiveDuplicateDeposit(d.data() as FirestoreTransactionDoc)
+        ) ||
+        refSnap.docs.some((d) =>
+          isActiveDuplicateDeposit(d.data() as FirestoreTransactionDoc)
+        );
+
       if (hasExistingDeposit) {
         return { ok: false, error: 'This UTR number has already been submitted.' };
       }
@@ -2868,6 +3016,7 @@ export async function submitPaymentRequestInFirestore(params: {
           requestStatus: 'pending',
           method: type === 'deposit' ? 'upi' : method,
           reference,
+          ...(type === 'deposit' ? { utr: reference } : {}),
         };
         tx.set(reqRef, reqDoc);
       }),
