@@ -22,6 +22,8 @@ import {
   Eye,
   EyeOff,
   AlertCircle,
+  ImagePlus,
+  Trash2,
 } from 'lucide-react';
 import {
   ForcedResultsMap,
@@ -44,7 +46,7 @@ import {
   MODE_MAP,
 } from '../utils/gameLogic';
 import { NumberBall } from './NumberBall';
-import { isConfiguredAdminMobile } from '../utils/security';
+import { isConfiguredAdminMobile, sanitizeSafeQrImageUrl } from '../utils/security';
 
 type AdminTab = 'overview' | 'control' | 'users' | 'requests' | 'settings';
 
@@ -82,6 +84,72 @@ interface AdminPanelProps {
 
 const NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 const QUICK_ADJUST = [100, 500, 1000, 5000];
+const MAX_QR_DIMENSION = 300;
+const MAX_QR_FILE_BYTES = 15 * 1024 * 1024;
+
+function compressQrImageToBase64Jpeg(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!file.type || !file.type.startsWith('image/')) {
+      reject(new Error('Please select a valid image file (JPG, PNG, or WebP).'));
+      return;
+    }
+    if (file.size > MAX_QR_FILE_BYTES) {
+      reject(new Error('Image is too large. Please choose a photo under 15 MB.'));
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        if (!srcW || !srcH) {
+          throw new Error('Could not read image dimensions.');
+        }
+
+        const scale = Math.min(1, MAX_QR_DIMENSION / Math.max(srcW, srcH));
+        const targetW = Math.max(1, Math.round(srcW * scale));
+        const targetH = Math.max(1, Math.round(srcH * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Image processing is not supported in this browser.');
+        }
+
+        // Fill white background so transparent PNG QR codes stay crisp & scannable as JPEG
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        if (dataUrl.length > 95_000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.68);
+        }
+
+        const safeUrl = sanitizeSafeQrImageUrl(dataUrl);
+        if (!safeUrl) {
+          throw new Error('Could not compress QR image safely. Please try another photo.');
+        }
+        resolve(safeUrl);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Failed to process QR image.'));
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Could not load the selected photo. Please try another image.'));
+    };
+    img.src = objectUrl;
+  });
+}
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   currentAdminId,
@@ -145,7 +213,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftWelcomeBonus, setDraftWelcomeBonus] = useState(String(siteConfig.welcomeBonus));
   const [draftUpiId, setDraftUpiId] = useState(siteConfig.upiId);
   const [draftUpiName, setDraftUpiName] = useState(siteConfig.upiName);
-  const [draftUpiQrUrl, setDraftUpiQrUrl] = useState(siteConfig.upiQrUrl ?? '');
+  const [draftUpiQrUrl, setDraftUpiQrUrl] = useState(
+    siteConfig.qrUrl ?? siteConfig.upiQrUrl ?? ''
+  );
+  const [uploadingQr, setUploadingQr] = useState(false);
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{
     type: 'success' | 'error';
@@ -205,7 +277,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftWelcomeBonus(String(siteConfig.welcomeBonus));
     setDraftUpiId(siteConfig.upiId);
     setDraftUpiName(siteConfig.upiName);
-    setDraftUpiQrUrl(siteConfig.upiQrUrl ?? '');
+    setDraftUpiQrUrl(siteConfig.qrUrl ?? siteConfig.upiQrUrl ?? '');
   }, [siteConfig]);
 
   // Period info for controlMode (Current + Next)
@@ -417,16 +489,98 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setAdjustTarget(null);
   };
 
-  const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (savingSettings) return;
-    setSettingsFeedback(null);
+  const buildNormalizedDraftConfig = (qrOverride?: string): SiteConfig => {
     const cleanedName = draftSiteName.trim() || 'ASHOK SURAJ GAME';
     const rawBonus = Number(draftWelcomeBonus);
     const cleanedBonus =
       Number.isFinite(rawBonus) && rawBonus >= 0
         ? Math.min(100000, Math.round((rawBonus + Number.EPSILON) * 100) / 100)
         : 0;
+    const cleanedUpi = draftUpiId.trim() || 'ashoksurajgame.pay@okaxis';
+    const cleanedQr = sanitizeSafeQrImageUrl(
+      qrOverride !== undefined ? qrOverride : draftUpiQrUrl
+    );
+    return {
+      siteName: cleanedName,
+      announcement: draftAnnouncement.trim(),
+      welcomeBonus: cleanedBonus,
+      upiId: cleanedUpi,
+      upiName: draftUpiName.trim() || cleanedName,
+      upiQrUrl: cleanedQr,
+      qrUrl: cleanedQr,
+    };
+  };
+
+  const handleQrGalleryFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    // Reset input so choosing the same file again still triggers onChange
+    e.target.value = '';
+    if (!file || uploadingQr || savingSettings) return;
+
+    setUploadingQr(true);
+    setSettingsFeedback(null);
+    try {
+      const compressedBase64 = await compressQrImageToBase64Jpeg(file);
+      setDraftUpiQrUrl(compressedBase64);
+
+      const nextConfig = buildNormalizedDraftConfig(compressedBase64);
+      const res = await onSaveSiteConfig(nextConfig);
+      const approxKb = Math.max(1, Math.round((compressedBase64.length * 0.75) / 1024));
+      if (res.ok) {
+        setSettingsFeedback({
+          type: 'success',
+          text: `QR photo compressed (${approxKb} KB JPEG) and saved directly to Firestore!`,
+        });
+      } else {
+        setSettingsFeedback({
+          type: 'error',
+          text:
+            res.error ||
+            'QR photo compressed locally, but could not save to Firestore. Tap Save Platform Settings to retry.',
+        });
+      }
+    } catch (err) {
+      setSettingsFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not process the selected QR photo.',
+      });
+    } finally {
+      setUploadingQr(false);
+    }
+  };
+
+  const handleClearQrImage = async () => {
+    if (uploadingQr || savingSettings) return;
+    setDraftUpiQrUrl('');
+    setSavingSettings(true);
+    setSettingsFeedback(null);
+    try {
+      const res = await onSaveSiteConfig(buildNormalizedDraftConfig(''));
+      if (res.ok) {
+        setSettingsFeedback({
+          type: 'success',
+          text: 'Custom QR removed. Deposit screen will now auto-generate a scannable UPI QR.',
+        });
+      } else {
+        setSettingsFeedback({
+          type: 'error',
+          text: res.error || 'Could not clear QR in Firestore. Please retry.',
+        });
+      }
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingSettings || uploadingQr) return;
+    setSettingsFeedback(null);
     const cleanedUpi = draftUpiId.trim() || 'ashoksurajgame.pay@okaxis';
     if (!cleanedUpi.includes('@')) {
       setSettingsFeedback({
@@ -436,16 +590,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
 
+    const rawQrInput = draftUpiQrUrl.trim();
+    if (rawQrInput && !sanitizeSafeQrImageUrl(rawQrInput)) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Please enter a valid HTTPS image URL or choose a QR photo from your gallery.',
+      });
+      return;
+    }
+
     setSavingSettings(true);
     try {
-      const res = await onSaveSiteConfig({
-        siteName: cleanedName,
-        announcement: draftAnnouncement.trim(),
-        welcomeBonus: cleanedBonus,
-        upiId: cleanedUpi,
-        upiName: draftUpiName.trim() || cleanedName,
-        upiQrUrl: draftUpiQrUrl.trim(),
-      });
+      const nextConfig = buildNormalizedDraftConfig();
+      const res = await onSaveSiteConfig(nextConfig);
       if (res.ok) {
         setSettingsFeedback({
           type: 'success',
@@ -1107,13 +1264,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-sm font-extrabold text-slate-900 truncate">
                             {user.nickname}
                           </span>
                           {user.role === 'admin' && (
                             <span className="text-[10px] font-extrabold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
                               ADMIN
+                            </span>
+                          )}
+                          {user.referralCommissionDisabled && (
+                            <span className="text-[10px] font-extrabold text-orange-700 bg-orange-100 px-1.5 py-0.5 rounded">
+                              MULTI-DEVICE
                             </span>
                           )}
                         </div>
@@ -1489,15 +1651,86 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Custom QR Code Image URL (Optional)
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Custom QR Code Photo or Image URL (Optional)
                   </label>
+
+                  {/* Direct Gallery Upload Button (auto-compresses to max 300x300 JPEG Base64) */}
                   <input
-                    type="url"
-                    value={draftUpiQrUrl}
+                    ref={qrFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleQrGalleryFileChange}
+                    className="hidden"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingQr || savingSettings}
+                      onClick={() => qrFileInputRef.current?.click()}
+                      className="flex-1 h-10 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-[0.98]"
+                    >
+                      <ImagePlus className="w-4 h-4 text-amber-300" />
+                      <span>
+                        {uploadingQr
+                          ? 'Compressing & Saving QR...'
+                          : 'Choose QR Photo from Gallery'}
+                      </span>
+                    </button>
+
+                    {draftUpiQrUrl.trim() && (
+                      <button
+                        type="button"
+                        disabled={uploadingQr || savingSettings}
+                        onClick={handleClearQrImage}
+                        className="h-10 px-3 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 text-xs font-extrabold inline-flex items-center gap-1 transition cursor-pointer shrink-0 disabled:opacity-50"
+                        title="Remove custom QR and use auto-generated UPI QR"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Live Preview when a Gallery Photo or Custom QR URL is active */}
+                  {sanitizeSafeQrImageUrl(draftUpiQrUrl) && (
+                    <div className="flex items-center gap-3 p-2.5 rounded-xl bg-[#F8F9FC] border border-slate-200">
+                      <img
+                        src={sanitizeSafeQrImageUrl(draftUpiQrUrl)}
+                        alt="Saved Deposit QR Preview"
+                        className="w-16 h-16 rounded-lg object-contain bg-white border border-slate-200 p-1 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-extrabold text-emerald-700">
+                          {draftUpiQrUrl.startsWith('data:image/')
+                            ? 'Gallery QR Photo Active'
+                            : 'Custom QR URL Active'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {draftUpiQrUrl.startsWith('data:image/')
+                            ? `Compressed JPEG (~${Math.max(
+                                1,
+                                Math.round((draftUpiQrUrl.length * 0.75) / 1024)
+                              )} KB, max 300×300px)`
+                            : 'Loaded from external image link'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Optional External QR URL Input */}
+                  <input
+                    type="text"
+                    value={
+                      draftUpiQrUrl.startsWith('data:image/') ? '' : draftUpiQrUrl
+                    }
                     onChange={(e) => setDraftUpiQrUrl(e.target.value)}
-                    placeholder="Leave blank to auto-generate scannable UPI QR"
+                    placeholder={
+                      draftUpiQrUrl.startsWith('data:image/')
+                        ? 'Gallery QR photo saved (or paste HTTPS URL to replace)'
+                        : 'Or paste custom QR image URL (leave blank for auto UPI QR)'
+                    }
                     className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
                   />
                 </div>

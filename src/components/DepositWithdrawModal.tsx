@@ -19,6 +19,7 @@ import {
   MIN_DEPOSIT_AMOUNT,
   MIN_WITHDRAW_AMOUNT,
 } from '../utils/gameLogic';
+import { sanitizeSafeQrImageUrl } from '../utils/security';
 
 export interface PaymentSubmitPayload {
   type: 'deposit' | 'withdraw';
@@ -77,20 +78,9 @@ export const DepositWithdrawModal: React.FC<DepositWithdrawModalProps> = ({
     'ASHOK SURAJ GAME'
   ).trim();
 
-  // Only allow safe http(s) or relative image URLs for Admin custom QR
-  const rawQrUrl = (siteConfig.upiQrUrl ?? '').trim();
-  const customQrUrl = (() => {
-    if (!rawQrUrl) return '';
-    if (rawQrUrl.startsWith('/') && !rawQrUrl.startsWith('//')) return rawQrUrl;
-    try {
-      const parsed = new URL(rawQrUrl);
-      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
-        ? parsed.toString()
-        : '';
-    } catch {
-      return '';
-    }
-  })();
+  // Only allow safe http(s), relative /, or compressed raster Base64 JPEG/PNG/WebP QR images
+  const rawQrUrl = (siteConfig.qrUrl || siteConfig.upiQrUrl || '').trim();
+  const customQrUrl = sanitizeSafeQrImageUrl(rawQrUrl);
 
   useEffect(() => {
     setCustomQrFailed(false);

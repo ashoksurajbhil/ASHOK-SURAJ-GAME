@@ -78,11 +78,14 @@ import {
   constantTimeEqual,
   DEFAULT_ADMIN_MOBILE,
   DEFAULT_ADMIN_PASSWORD_HASH,
+  getOrCreateDeviceId,
   hashPasswordSHA256,
   isConfiguredAdminMobile,
   isSha256Hash,
   LEGACY_ADMIN_PASSWORD_HASH,
   matchesConfiguredAdminPasswordHash,
+  sanitizeDeviceId,
+  sanitizeSafeQrImageUrl,
 } from '../utils/security';
 
 export interface FirestoreTransactionDoc extends WalletTransaction {
@@ -134,6 +137,7 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   upiId: 'ashoksurajgame.pay@okaxis',
   upiName: 'ASHOK SURAJ GAME',
   upiQrUrl: '',
+  qrUrl: '',
 };
 
 function normalizeUserDoc(
@@ -193,6 +197,12 @@ function normalizeUserDoc(
     referredBy: typeof data.referredBy === 'string' ? data.referredBy : undefined,
     referredByCode:
       typeof data.referredByCode === 'string' ? data.referredByCode : undefined,
+    ...(typeof data.deviceId === 'string' && data.deviceId.trim()
+      ? { deviceId: data.deviceId.trim() }
+      : {}),
+    ...(data.referralCommissionDisabled === true
+      ? { referralCommissionDisabled: true }
+      : {}),
     role: data.role === 'admin' ? 'admin' : 'user',
     status: blocked ? 'blocked' : 'active',
     balance: roundCurrency(Math.max(0, Number.isFinite(rawBal) ? rawBal : 0)),
@@ -859,7 +869,20 @@ export function subscribeToSettings(
             typeof d.upiName === 'string' && d.upiName.trim()
               ? d.upiName.trim()
               : DEFAULT_SITE_CONFIG.upiName,
-          upiQrUrl: typeof d.upiQrUrl === 'string' ? d.upiQrUrl.trim() : '',
+          upiQrUrl: sanitizeSafeQrImageUrl(
+            typeof d.qrUrl === 'string' && d.qrUrl.trim()
+              ? d.qrUrl
+              : typeof d.upiQrUrl === 'string'
+              ? d.upiQrUrl
+              : ''
+          ),
+          qrUrl: sanitizeSafeQrImageUrl(
+            typeof d.qrUrl === 'string' && d.qrUrl.trim()
+              ? d.qrUrl
+              : typeof d.upiQrUrl === 'string'
+              ? d.upiQrUrl
+              : ''
+          ),
         },
         settingsPresets
       );
@@ -1119,7 +1142,10 @@ export async function loginUserFromFirestore(
       }
     }
 
-    if (shouldMigrateToHash || syncedAuthUid || shouldPromoteAdmin) {
+    const currentDeviceId = getOrCreateDeviceId();
+    const shouldStampDeviceId = !userWithPass.deviceId && Boolean(currentDeviceId);
+
+    if (shouldMigrateToHash || syncedAuthUid || shouldPromoteAdmin || shouldStampDeviceId) {
       try {
         await withTimeout(
           updateDoc(userRef, {
@@ -1130,6 +1156,7 @@ export async function loginUserFromFirestore(
             ...(syncedAuthUid
               ? { authEmail: mobileToAuthEmail(cleanMobile), authUid: syncedAuthUid }
               : {}),
+            ...(shouldStampDeviceId ? { deviceId: currentDeviceId } : {}),
           }),
           8000
         );
@@ -1405,7 +1432,12 @@ export async function registerUserInFirestore(params: {
   inviteCode: string;
   existingUsers: UserAccount[];
   welcomeBonus: number;
-}): Promise<{ user?: UserAccount; error?: string }> {
+  deviceId?: string;
+}): Promise<{
+  user?: UserAccount;
+  error?: string;
+  duplicateDeviceRestricted?: boolean;
+}> {
   const { password, existingUsers, welcomeBonus } = params;
   const mobile = params.mobile.replace(/\D/g, '').slice(0, 10);
   const cleanInvite = params.inviteCode.trim().toUpperCase();
@@ -1425,6 +1457,34 @@ export async function registerUserInFirestore(params: {
   if (!authRes.ok) {
     await ensureFirebaseAuthSession();
   }
+
+  // Device Anti-Fraud: resolve persistent deviceId and check how many accounts already share it
+  const resolvedDeviceId = sanitizeDeviceId(params.deviceId) || getOrCreateDeviceId();
+  const sameDeviceMobiles = new Set<string>();
+  for (const u of existingUsers) {
+    if (u.mobile !== mobile && u.deviceId && u.deviceId === resolvedDeviceId) {
+      sameDeviceMobiles.add(u.mobile);
+    }
+  }
+  try {
+    const qDevice = query(
+      collection(db, 'users'),
+      where('deviceId', '==', resolvedDeviceId),
+      limit(5)
+    );
+    const deviceSnap = await withTimeout(getDocs(qDevice), 5000);
+    for (const d of deviceSnap.docs) {
+      if (d.id !== mobile) {
+        sameDeviceMobiles.add(d.id);
+      }
+    }
+  } catch {
+    // Non-fatal if collection query is restricted before auth; local check still applies
+  }
+
+  // If more than 2 accounts already exist on this deviceId, allow registration with ₹0 welcome bonus
+  // and disable referral commission payouts to prevent bonus farming.
+  const duplicateDeviceRestricted = sameDeviceMobiles.size > 2;
 
   // Resolve referrer by matching inviteCode (or UID / mobile), querying Firestore
   // safely if `existingUsers` hasn't loaded yet on the pre-login screen
@@ -1473,9 +1533,9 @@ export async function registerUserInFirestore(params: {
 
   const now = getServerNowMs();
   const uid = generateUniqueUidFromList(existingUsers);
-  const safeBonus = roundCurrency(
-    Number.isFinite(welcomeBonus) ? Math.max(0, welcomeBonus) : 0
-  );
+  const safeBonus = duplicateDeviceRestricted
+    ? 0
+    : roundCurrency(Number.isFinite(welcomeBonus) ? Math.max(0, welcomeBonus) : 0);
   const assignedRole: 'admin' | 'user' = isConfiguredAdminMobile(mobile) ? 'admin' : 'user';
 
   const hashedPassword = await hashPasswordSHA256(password);
@@ -1497,6 +1557,8 @@ export async function registerUserInFirestore(params: {
     password: hashedPassword,
     nickname: assignedRole === 'admin' ? 'Admin Master' : `Player_${uid.slice(-4)}`,
     inviteCode: `WG${uid}`,
+    deviceId: resolvedDeviceId,
+    ...(duplicateDeviceRestricted ? { referralCommissionDisabled: true } : {}),
     ...(authRes.uid
       ? { authEmail: mobileToAuthEmail(mobile), authUid: authRes.uid }
       : {}),
@@ -1544,21 +1606,28 @@ export async function registerUserInFirestore(params: {
         const userObj = buildNewUserDoc(validReferrer);
         tx.set(userRef, userObj);
 
-        const txId = `tx-welcome-${mobile}-${now}`;
-        const txDoc: FirestoreTransactionDoc = {
-          id: txId,
-          userId: mobile,
-          type: 'bonus',
-          amount: safeBonus,
-          balanceAfter: safeBonus,
-          title: 'Welcome Registration Bonus',
-          subtitle: `UID ${uid}`,
-          timestamp: now,
-        };
-        tx.set(doc(db, 'transactions', txId), txDoc);
+        if (safeBonus > 0) {
+          const txId = `tx-welcome-${mobile}-${now}`;
+          const txDoc: FirestoreTransactionDoc = {
+            id: txId,
+            userId: mobile,
+            type: 'bonus',
+            amount: safeBonus,
+            balanceAfter: safeBonus,
+            title: 'Welcome Registration Bonus',
+            subtitle: `UID ${uid}`,
+            timestamp: now,
+          };
+          tx.set(doc(db, 'transactions', txId), txDoc);
+        }
 
-        // Instant signup referral commission credited to referrer's promotion wallet
-        if (validReferrer && referrerRef && validReferrer.status !== 'blocked') {
+        // Instant signup referral commission credited only when device is NOT flagged as duplicate
+        if (
+          !duplicateDeviceRestricted &&
+          validReferrer &&
+          referrerRef &&
+          validReferrer.status !== 'blocked'
+        ) {
           const entry: CommissionEntry = {
             id: `comm-signup-${uid}-${now}`,
             fromUid: uid,
@@ -1588,7 +1657,10 @@ export async function registerUserInFirestore(params: {
       12000
     );
 
-    return { user: { ...newUser, password: '' } };
+    return {
+      user: { ...newUser, password: '' },
+      duplicateDeviceRestricted,
+    };
   } catch (error) {
     if (error instanceof Error && error.message === 'MOBILE_EXISTS') {
       return {
@@ -1606,7 +1678,10 @@ export async function registerUserInFirestore(params: {
       }
       const fallbackUser = buildNewUserDoc(null);
       await withTimeout(setDoc(userRef, fallbackUser), 8000);
-      return { user: { ...fallbackUser, password: '' } };
+      return {
+        user: { ...fallbackUser, password: '' },
+        duplicateDeviceRestricted,
+      };
     } catch (fallbackErr) {
       reportFirestoreError(fallbackErr, OperationType.CREATE, `users/${mobile}`);
       return {
@@ -1649,11 +1724,27 @@ export async function placeBetInFirestore(params: {
     return { error: 'Minimum bet amount is ₹1.' };
   }
 
-  // Enforce strict 5-second lock using server-synced IST clock
-  const serverNow = getServerNowMs();
-  const livePeriodInfo = getPeriodInfoForTime(mode, serverNow);
-  if (livePeriodInfo.timeLeft <= 5 || livePeriodInfo.period !== period) {
-    return { error: 'Betting is locked during the final 5 seconds before 00:00.' };
+  // Enforce strict 5-second cutoff & clock-drift safety using server-synced IST clock
+  let serverNow = getServerNowMs();
+  let livePeriodInfo = getPeriodInfoForTime(mode, serverNow);
+  if (livePeriodInfo.periodEndMs - serverNow <= 7000) {
+    // Borderline near cutoff: quickly recalibrate clock drift against server Date header
+    try {
+      await withTimeout(syncServerTimeFromHttpHeader(), 1200);
+    } catch {
+      // Keep existing calibrated offset if header check times out
+    }
+    serverNow = getServerNowMs();
+    livePeriodInfo = getPeriodInfoForTime(mode, serverNow);
+  }
+  if (
+    livePeriodInfo.timeLeft <= 5 ||
+    livePeriodInfo.periodEndMs - serverNow <= 5000 ||
+    livePeriodInfo.period !== period
+  ) {
+    return {
+      error: 'Betting Closed — Calculating Result. Please wait for the next period.',
+    };
   }
 
   const fee = roundCurrency(totalAmount * PLATFORM_FEE_RATE);
@@ -1670,6 +1761,17 @@ export async function placeBetInFirestore(params: {
 
     const createdBet = await withTimeout(
       runTransaction(db, async (tx) => {
+        // Re-verify strict 5-second cutoff inside the transaction to block in-flight late bets
+        const txNow = getServerNowMs();
+        const txPeriodInfo = getPeriodInfoForTime(mode, txNow);
+        if (
+          txPeriodInfo.period !== period ||
+          txPeriodInfo.timeLeft <= 5 ||
+          txPeriodInfo.periodEndMs - txNow <= 5000
+        ) {
+          throw new Error('BETTING_CLOSED');
+        }
+
         const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) throw new Error('USER_NOT_FOUND');
         const user = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
@@ -1678,9 +1780,13 @@ export async function placeBetInFirestore(params: {
           throw new Error('INSUFFICIENT_BALANCE');
         }
 
-      // Check referrer before performing writes (all tx.get before tx.update/set)
+      // Check referrer before performing writes (all tx.get before tx.update/set).
+      // Skip referral commission payout if this user's device was flagged as duplicate (>2 existing accounts).
       const referrerMobile =
-        user.referredBy && /^\d{10}$/.test(user.referredBy) && user.referredBy !== mobile
+        !user.referralCommissionDisabled &&
+        user.referredBy &&
+        /^\d{10}$/.test(user.referredBy) &&
+        user.referredBy !== mobile
           ? user.referredBy
           : null;
       const referrerRef = referrerMobile ? doc(db, 'users', referrerMobile) : null;
@@ -1703,7 +1809,7 @@ export async function placeBetInFirestore(params: {
         status: 'pending',
         payout: 0,
         netProfit: 0,
-        createdAt: now,
+        createdAt: txNow,
       };
 
       const txDoc: FirestoreTransactionDoc = {
@@ -1714,7 +1820,7 @@ export async function placeBetInFirestore(params: {
         balanceAfter: nextBalance,
         title: `Bet on ${selection.label}`,
         subtitle: `${MODE_MAP[mode].label} · ${period}`,
-        timestamp: now,
+        timestamp: txNow,
       };
 
       tx.update(userRef, { balance: nextBalance });
@@ -1735,7 +1841,7 @@ export async function placeBetInFirestore(params: {
             source: 'bet',
             baseAmount: totalAmount,
             commission: commAmt,
-            timestamp: now,
+            timestamp: txNow,
           };
           tx.update(referrerRef, {
             activity: {
@@ -1763,6 +1869,11 @@ export async function placeBetInFirestore(params: {
     return { bet: createdBet };
   } catch (error) {
     if (error instanceof Error) {
+      if (error.message === 'BETTING_CLOSED') {
+        return {
+          error: 'Betting Closed — Calculating Result. Please wait for the next period.',
+        };
+      }
       if (error.message === 'USER_BLOCKED') {
         return { error: 'Your account is blocked and cannot place bets.' };
       }
@@ -3136,8 +3247,13 @@ export async function processPaymentRequestInFirestore(
             };
             tx.set(creditTxRef, creditTx);
 
-            // Credit 5% deposit referral commission to referrer's promotion wallet
-            if (referrerRef && referrerSnap && referrerSnap.exists()) {
+            // Credit 5% deposit referral commission only when user's device is not duplicate-flagged
+            if (
+              !u.referralCommissionDisabled &&
+              referrerRef &&
+              referrerSnap &&
+              referrerSnap.exists()
+            ) {
               const refUser = normalizeUserDoc(
                 referrerSnap.id,
                 referrerSnap.data() as Record<string, unknown>
@@ -3659,13 +3775,15 @@ export async function saveGlobalSettingsInFirestore(
   adminMobile?: string
 ): Promise<{ ok: boolean; error?: string }> {
   const now = getServerNowMs();
+  const safeQrUrl = sanitizeSafeQrImageUrl(config.qrUrl ?? config.upiQrUrl ?? '');
   const payload = {
     siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
     announcement: config.announcement,
     welcomeBonus: roundCurrency(Math.max(0, config.welcomeBonus)),
     upiId: config.upiId.trim() || DEFAULT_SITE_CONFIG.upiId,
     upiName: config.upiName.trim() || DEFAULT_SITE_CONFIG.upiName,
-    upiQrUrl: (config.upiQrUrl ?? '').trim(),
+    upiQrUrl: safeQrUrl,
+    qrUrl: safeQrUrl,
     updatedAt: now,
   };
 

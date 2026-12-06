@@ -112,6 +112,8 @@ export interface UserAccount {
   inviteCode: string;
   referredBy?: string; // Referrer's mobile (or legacy invite code)
   referredByCode?: string; // Referrer's invite code
+  deviceId?: string; // Persistent device fingerprint ID for anti-fraud
+  referralCommissionDisabled?: boolean; // Disabled when >2 accounts already exist on same device
   role: UserRole;
   status: UserStatus;
   balance: number;
@@ -144,6 +146,7 @@ export interface SiteConfig {
   upiId: string;
   upiName: string;
   upiQrUrl?: string;
+  qrUrl?: string;
 }
 
 export type ForcedResultsMap = Record<GameModeId, number | null>;

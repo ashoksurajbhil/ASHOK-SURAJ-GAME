@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Loader2, Shuffle } from 'lucide-react';
+import { Loader2, Lock, Shuffle } from 'lucide-react';
 import { BetSelection, Language, UserBet } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
@@ -87,7 +87,15 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
   };
 
   const totalRoundStake = activeRoundBets.reduce((sum, b) => sum + b.totalAmount, 0);
-  const lockDigit = String(Math.max(1, Math.min(5, timeLeft)));
+  const lockDigit = String(Math.max(0, Math.min(5, timeLeft)));
+
+  const handleSelectBet = (selection: BetSelection) => {
+    if (isLockedRef.current) {
+      onLockedAttempt?.(isWaitingResult ? 'waiting' : 'countdown');
+      return;
+    }
+    onOpenBetSlip(selection);
+  };
 
   return (
     <div className="px-3.5 mt-3">
@@ -98,13 +106,13 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
             type="button"
             disabled={isLocked}
             onClick={() =>
-              onOpenBetSlip({
+              handleSelectBet({
                 category: 'color',
                 value: 'green',
                 label: t(language, 'joinGreen'),
               })
             }
-            className="relative h-12 rounded-tr-xl rounded-bl-xl rounded-tl-md rounded-br-md bg-gradient-to-b from-[#23C96E] to-[#139B50] hover:brightness-105 active:scale-[0.97] text-white shadow-[0_4px_10px_rgba(23,177,94,0.3)] flex flex-col items-center justify-center transition cursor-pointer disabled:opacity-60"
+            className="relative h-12 rounded-tr-xl rounded-bl-xl rounded-tl-md rounded-br-md bg-gradient-to-b from-[#23C96E] to-[#139B50] hover:brightness-105 active:scale-[0.97] text-white shadow-[0_4px_10px_rgba(23,177,94,0.3)] flex flex-col items-center justify-center transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <span className="text-sm font-extrabold leading-none">
               {t(language, 'joinGreen')}
@@ -116,13 +124,13 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
             type="button"
             disabled={isLocked}
             onClick={() =>
-              onOpenBetSlip({
+              handleSelectBet({
                 category: 'color',
                 value: 'violet',
                 label: t(language, 'joinViolet'),
               })
             }
-            className="relative h-12 rounded-xl bg-gradient-to-b from-[#AB5BFF] to-[#7E22CE] hover:brightness-105 active:scale-[0.97] text-white shadow-[0_4px_10px_rgba(147,51,234,0.3)] flex flex-col items-center justify-center transition cursor-pointer disabled:opacity-60"
+            className="relative h-12 rounded-xl bg-gradient-to-b from-[#AB5BFF] to-[#7E22CE] hover:brightness-105 active:scale-[0.97] text-white shadow-[0_4px_10px_rgba(147,51,234,0.3)] flex flex-col items-center justify-center transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <span className="text-sm font-extrabold leading-none">
               {t(language, 'joinViolet')}
@@ -134,13 +142,13 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
             type="button"
             disabled={isLocked}
             onClick={() =>
-              onOpenBetSlip({
+              handleSelectBet({
                 category: 'color',
                 value: 'red',
                 label: t(language, 'joinRed'),
               })
             }
-            className="relative h-12 rounded-tl-xl rounded-br-xl rounded-tr-md rounded-bl-md bg-gradient-to-b from-[#FF5555] to-[#D92626] hover:brightness-105 active:scale-[0.97] text-white shadow-[0_4px_10px_rgba(238,62,62,0.3)] flex flex-col items-center justify-center transition cursor-pointer disabled:opacity-60"
+            className="relative h-12 rounded-tl-xl rounded-br-xl rounded-tr-md rounded-bl-md bg-gradient-to-b from-[#FF5555] to-[#D92626] hover:brightness-105 active:scale-[0.97] text-white shadow-[0_4px_10px_rgba(238,62,62,0.3)] flex flex-col items-center justify-center transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <span className="text-sm font-extrabold leading-none">
               {t(language, 'joinRed')}
@@ -166,13 +174,13 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
                 type="button"
                 disabled={isLocked}
                 onClick={() =>
-                  onOpenBetSlip({
+                  handleSelectBet({
                     category: 'number',
                     value: num,
                     label: `${t(language, 'number')} ${num}`,
                   })
                 }
-                className="group relative flex items-center justify-center rounded-full active:scale-90 hover:scale-105 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+                className="group relative flex items-center justify-center rounded-full active:scale-90 hover:scale-105 transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 aria-label={`Bet on number ${num}`}
               >
                 <NumberBall
@@ -223,13 +231,13 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
             type="button"
             disabled={isLocked}
             onClick={() =>
-              onOpenBetSlip({
+              handleSelectBet({
                 category: 'size',
                 value: 'big',
                 label: t(language, 'big'),
               })
             }
-            className="h-11 bg-gradient-to-r from-[#FFA82E] to-[#F5820D] hover:brightness-105 active:brightness-95 text-white flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+            className="h-11 bg-gradient-to-r from-[#FFA82E] to-[#F5820D] hover:brightness-105 active:brightness-95 text-white flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <span className="text-[15px] font-extrabold">{t(language, 'big')}</span>
             <span className="text-[11px] font-semibold text-white/90">5–9 · 2x</span>
@@ -239,13 +247,13 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
             type="button"
             disabled={isLocked}
             onClick={() =>
-              onOpenBetSlip({
+              handleSelectBet({
                 category: 'size',
                 value: 'small',
                 label: t(language, 'small'),
               })
             }
-            className="h-11 bg-gradient-to-r from-[#5EA2FA] to-[#3B79F6] hover:brightness-105 active:brightness-95 text-white flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+            className="h-11 bg-gradient-to-r from-[#5EA2FA] to-[#3B79F6] hover:brightness-105 active:brightness-95 text-white flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <span className="text-[15px] font-extrabold">{t(language, 'small')}</span>
             <span className="text-[11px] font-semibold text-white/90">0–4 · 2x</span>
@@ -286,7 +294,7 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
         {!isWaitingResult && isCountdownLocked && (
           <div
             onClick={() => onLockedAttempt?.('countdown')}
-            className="absolute inset-0 z-20 bg-[#12141C]/70 backdrop-blur-[2px] flex flex-col items-center justify-center cursor-not-allowed"
+            className="absolute inset-0 z-20 bg-[#12141C]/78 backdrop-blur-[2.5px] flex flex-col items-center justify-center px-4 text-center cursor-not-allowed select-none"
           >
             <div
               key={timeLeft}
@@ -305,9 +313,10 @@ export const BettingBoard: React.FC<BettingBoardProps> = ({
                 <div className="absolute inset-x-0 top-1/2 h-[2px] bg-black/10" />
               </div>
             </div>
-            <p className="mt-4 text-xs font-bold tracking-wide text-white/90 bg-black/40 px-3.5 py-1 rounded-full">
-              {t(language, 'lockedBetting')}
-            </p>
+            <div className="mt-4 inline-flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-white bg-black/65 border border-white/15 px-4 py-1.5 rounded-full shadow-lg">
+              <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>{t(language, 'lockedBetting')}</span>
+            </div>
           </div>
         )}
       </div>

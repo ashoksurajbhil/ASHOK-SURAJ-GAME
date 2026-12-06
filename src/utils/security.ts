@@ -132,3 +132,104 @@ export function recordFailedLoginAttempt(nowMs = Date.now()): LoginRateLimitStat
 export function resetLoginRateLimit(): void {
   saveStoredRateLimit(0, 0);
 }
+
+// ============================================================================
+// PERSISTENT DEVICE ID (ANTI-FRAUD & MULTI-ACCOUNT BONUS PROTECTION)
+// ============================================================================
+const DEVICE_ID_STORAGE_KEY = 'asg_device_id_v1';
+const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+
+export function sanitizeDeviceId(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return SAFE_DEVICE_ID_RE.test(trimmed) ? trimmed : '';
+}
+
+function generateFreshDeviceId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `dev_${crypto.randomUUID().replace(/-/g, '')}`;
+    }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      let hex = '';
+      for (let i = 0; i < bytes.length; i++) {
+        hex += bytes[i].toString(16).padStart(2, '0');
+      }
+      return `dev_${hex}`;
+    }
+  } catch {
+    // Fallback below if Web Crypto is unavailable
+  }
+  return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+let inMemoryDeviceId = '';
+
+/**
+ * Generates and persists a unique `deviceId` in localStorage on first visit.
+ * Falls back cleanly to an in-memory ID if storage is restricted.
+ */
+export function getOrCreateDeviceId(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const stored = sanitizeDeviceId(window.localStorage.getItem(DEVICE_ID_STORAGE_KEY));
+      if (stored) {
+        inMemoryDeviceId = stored;
+        return stored;
+      }
+      const created = generateFreshDeviceId();
+      window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, created);
+      inMemoryDeviceId = created;
+      return created;
+    }
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+  if (!inMemoryDeviceId) {
+    inMemoryDeviceId = generateFreshDeviceId();
+  }
+  return inMemoryDeviceId;
+}
+
+// ============================================================================
+// SAFE QR IMAGE URL / BASE64 VALIDATION (BLOCKS XSS & SVG/SCRIPT SCHEMES)
+// ============================================================================
+const SAFE_RASTER_DATA_URI_RE =
+  /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const MAX_QR_DATA_URI_LENGTH = 200_000;
+
+export function sanitizeSafeQrImageUrl(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Allow compressed raster data URIs (JPEG/PNG/WebP only — never SVG or HTML)
+  if (trimmed.startsWith('data:')) {
+    if (
+      trimmed.length <= MAX_QR_DATA_URI_LENGTH &&
+      SAFE_RASTER_DATA_URI_RE.test(trimmed)
+    ) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  // Allow safe root-relative paths
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+
+  // Allow only http(s) URLs
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Invalid URL
+  }
+  return '';
+}
+

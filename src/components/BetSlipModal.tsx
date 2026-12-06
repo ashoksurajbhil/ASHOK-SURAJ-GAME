@@ -27,6 +27,8 @@ interface BetSlipModalProps {
     multiplier: number;
   }) => Promise<void> | void;
   isSubmitting?: boolean;
+  timeLeft?: number;
+  isBettingClosed?: boolean;
   onOpenRules: () => void;
 }
 
@@ -116,6 +118,8 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
   onClose,
   onConfirmBet,
   isSubmitting = false,
+  timeLeft,
+  isBettingClosed = false,
   onOpenRules,
 }) => {
   const [unitAmount, setUnitAmount] = useState<number>(10);
@@ -150,14 +154,16 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
       : null;
 
   const isBusy = submitting || isSubmitting;
+  const cutoffLocked =
+    isBettingClosed || (typeof timeLeft === 'number' && timeLeft <= 5);
   const insufficient = totalAmount > safeBalance;
   const invalidAmount = !Number.isFinite(totalAmount) || totalAmount < 1;
   const canConfirm = Boolean(
-    selection && agreed && !invalidAmount && !insufficient && !isBusy
+    selection && agreed && !invalidAmount && !insufficient && !isBusy && !cutoffLocked
   );
 
   const handleConfirm = async () => {
-    if (!canConfirm || !selection || isBusy || confirmLockRef.current) return;
+    if (!canConfirm || !selection || isBusy || cutoffLocked || confirmLockRef.current) return;
     confirmLockRef.current = true;
     setSubmitting(true);
     try {
@@ -333,6 +339,14 @@ export const BetSlipModal: React.FC<BetSlipModalProps> = ({
                   </span>
                 </div>
               </div>
+
+              {/* Betting Closed Cutoff Warning */}
+              {cutoffLocked && (
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                  <span>{t(language, 'lockedBetting')}</span>
+                </div>
+              )}
 
               {/* Insufficient Balance Warning */}
               {insufficient && (

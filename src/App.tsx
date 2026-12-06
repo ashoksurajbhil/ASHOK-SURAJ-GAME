@@ -30,7 +30,7 @@ import {
   syncServerTimeFromHttpHeader,
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
-import { isConfiguredAdminMobile } from './utils/security';
+import { getOrCreateDeviceId, isConfiguredAdminMobile } from './utils/security';
 import {
   auth,
   authEmailToMobile,
@@ -789,9 +789,18 @@ export default function App() {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
+    // Ensure persistent deviceId is initialized on first visit and keep clock drift calibrated every 60s
+    getOrCreateDeviceId();
+    const driftSyncInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncServerTimeFromHttpHeader();
+      }
+    }, 60_000);
+
     return () => {
       active = false;
       window.clearTimeout(hydrationFailsafe);
+      window.clearInterval(driftSyncInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -1256,12 +1265,14 @@ export default function App() {
       password: string;
       inviteCode: string;
     }): Promise<string | null> => {
+      const deviceId = getOrCreateDeviceId();
       const res = await registerUserInFirestore({
         mobile,
         password,
         inviteCode,
         existingUsers: usersRef.current,
         welcomeBonus: siteConfig.welcomeBonus,
+        deviceId,
       });
       if (res.error || !res.user) {
         return res.error || 'Registration failed.';
@@ -1286,9 +1297,11 @@ export default function App() {
       setAdminViewOpen(false);
       soundEngine.playWin();
       showToast(
-        `Registered! UID ${res.user.uid} created with ${formatINR(
-          res.user.balance
-        )} welcome bonus.`
+        res.duplicateDeviceRestricted || res.user.balance <= 0
+          ? `Registered! UID ${res.user.uid} created.`
+          : `Registered! UID ${res.user.uid} created with ${formatINR(
+              res.user.balance
+            )} welcome bonus.`
       );
       return null;
     },
@@ -1371,9 +1384,10 @@ export default function App() {
         return;
       }
 
-      const currentInfo = getPeriodInfoForTime(activeMode, getServerNowMs());
-      if (currentInfo.timeLeft <= 5) {
-        showToast('Betting is locked during the final 5 seconds before 00:00.', 'info');
+      const serverNow = getServerNowMs();
+      const currentInfo = getPeriodInfoForTime(activeMode, serverNow);
+      if (currentInfo.timeLeft <= 5 || currentInfo.periodEndMs - serverNow <= 5000) {
+        showToast('Betting Closed — Calculating Result', 'info');
         setBetSelection(null);
         return;
       }
@@ -2153,7 +2167,7 @@ export default function App() {
                 showToast(
                   reason === 'waiting'
                     ? 'Waiting for official result confirmation...'
-                    : 'Betting is locked during the final 5 seconds before 00:00.',
+                    : 'Betting Closed — Calculating Result',
                   'info'
                 );
               }}
@@ -2162,11 +2176,14 @@ export default function App() {
                   showToast('Waiting for official result confirmation...', 'info');
                   return;
                 }
-                if (activePeriodInfo.timeLeft <= 5) {
-                  showToast(
-                    'Betting is locked during the final 5 seconds before 00:00.',
-                    'info'
-                  );
+                const liveNow = getServerNowMs();
+                const liveInfo = getPeriodInfoForTime(activeMode, liveNow);
+                if (
+                  activePeriodInfo.timeLeft <= 5 ||
+                  liveInfo.timeLeft <= 5 ||
+                  liveInfo.periodEndMs - liveNow <= 5000
+                ) {
+                  showToast('Betting Closed — Calculating Result', 'info');
                   return;
                 }
                 if (currentUser.status === 'blocked') {
@@ -2272,6 +2289,10 @@ export default function App() {
           initialMultiplier={quickMultiplier}
           language={session.preferences.language}
           isSubmitting={betSubmitting}
+          timeLeft={activePeriodInfo.timeLeft}
+          isBettingClosed={
+            activePeriodInfo.timeLeft <= 5 || Boolean(activeWaitingPeriod)
+          }
           onClose={() => {
             if (!betSubmitting) setBetSelection(null);
           }}
