@@ -406,7 +406,35 @@ export function subscribeToUsers(
       onData(list);
     },
     (err) => {
-      reportFirestoreError(err, OperationType.LIST, 'users');
+      if (!isPermissionDeniedError(err)) {
+        reportFirestoreError(err, OperationType.LIST, 'users');
+      }
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Real-time listener on a single user's profile (`users/{mobile}`).
+ * Ensures the logged-in user's balance & role stay live-synced even if collection listing is restricted.
+ */
+export function subscribeToSingleUser(
+  mobile: string,
+  onData: (user: UserAccount) => void,
+  onError?: (err: unknown) => void
+) {
+  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const ref = doc(db, 'users', clean);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      onData(normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      if (!isPermissionDeniedError(err)) {
+        reportFirestoreError(err, OperationType.GET, `users/${clean}`);
+      }
       onError?.(err);
     }
   );

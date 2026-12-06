@@ -243,6 +243,73 @@ export async function ensureFirebaseEmailAccount(
 }
 
 /**
+ * Ensures `auth.currentUser` holds an active, non-anonymous Firebase Auth session
+ * matching `mobile` (`${mobile}@ashoksuraj.app`) whenever credentials are available in memory.
+ * Silently tries `signInWithEmailAndPassword`, then `createUserWithEmailAndPassword` if missing,
+ * and forces an ID token refresh so Firestore immediately sees a valid `request.auth`.
+ */
+export async function ensureActiveFirebaseAuthSession(params?: {
+  mobile?: string | null;
+  password?: string | null;
+}): Promise<{ ok: boolean; uid?: string }> {
+  const cleanMobile = params?.mobile ? params.mobile.replace(/\D/g, '').slice(0, 10) : '';
+  const expectedEmail = cleanMobile.length === 10 ? mobileToAuthEmail(cleanMobile) : '';
+  const password = params?.password ?? '';
+
+  // Already signed in as the expected non-anonymous user -> ensure token is fresh
+  if (
+    auth.currentUser &&
+    !auth.currentUser.isAnonymous &&
+    (!expectedEmail || auth.currentUser.email?.toLowerCase() === expectedEmail.toLowerCase())
+  ) {
+    try {
+      await withTimeout(auth.currentUser.getIdToken(false), 5000);
+    } catch {
+      // Non-fatal
+    }
+    return { ok: true, uid: auth.currentUser.uid };
+  }
+
+  // If we have in-memory credentials for the active user, silently sign in or create Auth user
+  if (cleanMobile.length === 10 && password) {
+    const signInRes = await attemptFirebaseEmailSignIn(cleanMobile, password);
+    if (signInRes.signedIn && signInRes.uid) {
+      try {
+        await withTimeout(auth.currentUser?.getIdToken(true) ?? Promise.resolve(''), 5000);
+      } catch {
+        // Non-fatal
+      }
+      return { ok: true, uid: signInRes.uid };
+    }
+
+    const createRes = await ensureFirebaseEmailAccount(cleanMobile, password);
+    if (createRes.ok && createRes.uid) {
+      try {
+        await withTimeout(auth.currentUser?.getIdToken(true) ?? Promise.resolve(''), 5000);
+      } catch {
+        // Non-fatal
+      }
+      return { ok: true, uid: createRes.uid };
+    }
+  }
+
+  // If any valid Firebase Auth user is already signed in, refresh token
+  if (auth.currentUser) {
+    try {
+      await withTimeout(auth.currentUser.getIdToken(false), 5000);
+    } catch {
+      // Non-fatal
+    }
+    return { ok: true, uid: auth.currentUser.uid };
+  }
+
+  // Last resort: try anonymous auth silently if enabled
+  const anonOk = await ensureFirebaseAuthSession();
+  const refreshedUser = getAuth(app).currentUser;
+  return { ok: anonOk, uid: refreshedUser?.uid };
+}
+
+/**
  * Updates the current user's Firebase Auth password using `updatePassword`
  * (re-authenticating seamlessly with their current password when required,
  * or migrating a legacy Firestore-only account into Firebase Auth).

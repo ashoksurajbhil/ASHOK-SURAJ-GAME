@@ -35,6 +35,7 @@ import { isConfiguredAdminMobile } from './utils/security';
 import {
   auth,
   authEmailToMobile,
+  ensureActiveFirebaseAuthSession,
   isPermissionDeniedError,
   signOutFirebaseAuth,
   subscribeToFirebaseAuthState,
@@ -68,6 +69,7 @@ import {
   subscribeToRoundDoc,
   subscribeToRounds,
   subscribeToSettings,
+  subscribeToSingleUser,
   subscribeToTransactions,
   subscribeToUsers,
   toggleUserBlockedInFirestore,
@@ -206,9 +208,13 @@ export default function App() {
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] = useState<
     'connecting' | 'online' | 'offline' | 'permission-denied'
-  >('connecting');
+  >('online');
+  const [retryingConnection, setRetryingConnection] = useState<boolean>(false);
 
   const firestoreConnectedRef = useRef<boolean>(false);
+  // Strictly in-memory session credentials for silent Firebase Auth handshake (never persisted to storage)
+  const sessionAuthCredRef = useRef<{ mobile: string; password: string } | null>(null);
+  const silentAuthRetriedRef = useRef<boolean>(false);
   const betTxLockRef = useRef<boolean>(false);
   const paymentTxLockRef = useRef<boolean>(false);
   const checkInTxLockRef = useRef<boolean>(false);
@@ -337,6 +343,52 @@ export default function App() {
   // ============================================================================
   const hasActiveSession = Boolean(session.currentUserMobile || authUid);
 
+  const reauthenticateActiveSession = useCallback(async (): Promise<boolean> => {
+    const mobile = currentUserMobileRef.current;
+    const memCred =
+      sessionAuthCredRef.current &&
+      (!mobile || sessionAuthCredRef.current.mobile === mobile)
+        ? sessionAuthCredRef.current
+        : null;
+    const res = await ensureActiveFirebaseAuthSession({
+      mobile: memCred?.mobile ?? mobile,
+      password: memCred?.password ?? null,
+    });
+    if (res.ok && res.uid) {
+      setAuthUid(res.uid);
+    }
+    return res.ok;
+  }, []);
+
+  const handleRetryConnection = useCallback(async () => {
+    if (retryingConnection) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setConnectionStatus('offline');
+      showToast('No internet connection detected. Please check your network.', 'info');
+      return;
+    }
+
+    setRetryingConnection(true);
+    try {
+      await reauthenticateActiveSession();
+      const conn = await testFirestoreConnection();
+      if (!conn.ok && conn.reason === 'offline') {
+        firestoreConnectedRef.current = false;
+        setConnectionStatus('offline');
+        showToast('Still offline — please check your internet connection.', 'info');
+        return;
+      }
+
+      firestoreConnectedRef.current = true;
+      silentAuthRetriedRef.current = false;
+      setConnectionStatus('online');
+      setFirestoreRetryKey((k) => k + 1);
+      showToast('Reconnected to live server!', 'success');
+    } finally {
+      setRetryingConnection(false);
+    }
+  }, [retryingConnection, reauthenticateActiveSession, showToast]);
+
   useEffect(() => {
     let active = true;
     const unsubs: Array<() => void> = [];
@@ -363,7 +415,9 @@ export default function App() {
     // or show permission error banners/toasts before the user has logged in.
     if (!hasActiveSession) {
       setUsersLoaded(true);
-      setConnectionStatus('online');
+      setConnectionStatus(
+        typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online'
+      );
       // Quietly read public brand/welcomeBonus settings if readable; suppress permission errors cleanly
       unsubs.push(
         subscribeToSettings(
@@ -389,25 +443,49 @@ export default function App() {
       }
     }, 5500);
 
+    const markLiveReadSucceeded = () => {
+      if (!active) return;
+      firestoreConnectedRef.current = true;
+      setConnectionStatus((prev) => (prev !== 'online' ? 'online' : prev));
+    };
+
     const handleSnapshotError = (err: unknown) => {
       if (!active) return;
-      if (isPermissionDeniedError(err)) {
-        // Suppress permission errors if Firebase Auth is not signed in yet
-        if (!auth.currentUser) {
-          setUsersLoaded(true);
-          return;
-        }
+      setUsersLoaded(true);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         firestoreConnectedRef.current = false;
-        setConnectionStatus('permission-denied');
-        setUsersLoaded(true);
-      } else {
         setConnectionStatus('offline');
-        setUsersLoaded(true);
+        return;
+      }
+      if (isPermissionDeniedError(err)) {
+        // Never stick a yellow restricted banner from an initial/passive listener race.
+        // Silently re-establish Firebase Auth once in the background and reconnect listeners.
+        if (!silentAuthRetriedRef.current) {
+          silentAuthRetriedRef.current = true;
+          void reauthenticateActiveSession().then((ok) => {
+            if (active && ok) {
+              setFirestoreRetryKey((k) => k + 1);
+            }
+          });
+        }
+        return;
       }
     };
 
     (async () => {
-      setConnectionStatus('connecting');
+      // 1. Check real device offline state first
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        firestoreConnectedRef.current = false;
+        setConnectionStatus('offline');
+        setUsersLoaded(true);
+        return;
+      }
+
+      // 2. Complete Firebase Auth handshake (`signInWithEmailAndPassword` / `createUserWithEmailAndPassword`
+      //    + token refresh) BEFORE attaching protected `onSnapshot` listeners so `request.auth` is valid.
+      await reauthenticateActiveSession();
+      if (!active) return;
+
       const conn = await testFirestoreConnection();
       if (!active) return;
 
@@ -422,13 +500,32 @@ export default function App() {
         return;
       }
 
-      // Even if `settings/global` had a permission hiccup, still attach live listeners cleanly
       firestoreConnectedRef.current = true;
       setConnectionStatus('online');
+
+      // Always subscribe to the active user's own document so balance/role sync cleanly
+      if (session.currentUserMobile) {
+        unsubs.push(
+          subscribeToSingleUser(
+            session.currentUserMobile,
+            (liveUser) => {
+              markLiveReadSucceeded();
+              setUsers((prev) =>
+                prev.some((u) => u.mobile === liveUser.mobile)
+                  ? prev.map((u) => (u.mobile === liveUser.mobile ? liveUser : u))
+                  : [liveUser, ...prev]
+              );
+              setUsersLoaded(true);
+            },
+            handleSnapshotError
+          )
+        );
+      }
 
       unsubs.push(
         subscribeToUsers(
           (list) => {
+            markLiveReadSucceeded();
             setUsers((prev) => {
               if (list.length === 0) return prev;
               const activeMobile = currentUserMobileRef.current;
@@ -443,65 +540,69 @@ export default function App() {
               return list;
             });
             setUsersLoaded(true);
-            setConnectionStatus('online');
           },
           handleSnapshotError
         )
       );
 
       unsubs.push(
-        subscribeToGameState((histUpdate, forcedUpdate, presetsUpdate) => {
-          const now = getServerNowMs();
+        subscribeToGameState(
+          (histUpdate, forcedUpdate, presetsUpdate) => {
+            markLiveReadSucceeded();
+            const now = getServerNowMs();
 
-          for (const cfg of GAME_MODES) {
-            const m = cfg.id;
-            const rows = histUpdate[m];
-            const waitingP = waitingPeriodRef.current[m];
-            if (rows && waitingP) {
-              const confirmedRow = rows.find((r) => r.period === waitingP);
-              if (confirmedRow) {
-                confirmOfficialRound(m, confirmedRow);
-              }
-            }
-          }
-
-          setHistoryByMode((prev) => {
-            const next = { ...prev };
             for (const cfg of GAME_MODES) {
               const m = cfg.id;
-              if (!histUpdate[m]) continue;
+              const rows = histUpdate[m];
               const waitingP = waitingPeriodRef.current[m];
-              const exclude = waitingP ? new Set([waitingP]) : undefined;
-              const immutableList = Object.values(immutableRoundsRef.current[m]);
-              next[m] = buildContinuousHistory(
-                m,
-                now,
-                [...immutableList, ...histUpdate[m]!, ...prev[m]],
-                60,
-                exclude
-              );
+              if (rows && waitingP) {
+                const confirmedRow = rows.find((r) => r.period === waitingP);
+                if (confirmedRow) {
+                  confirmOfficialRound(m, confirmedRow);
+                }
+              }
             }
-            return next;
-          });
 
-          setForcedResults((prev) => ({
-            '30s': forcedUpdate['30s'] !== undefined ? forcedUpdate['30s'] : prev['30s'],
-            '1m': forcedUpdate['1m'] !== undefined ? forcedUpdate['1m'] : prev['1m'],
-            '3m': forcedUpdate['3m'] !== undefined ? forcedUpdate['3m'] : prev['3m'],
-            '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
-          }));
+            setHistoryByMode((prev) => {
+              const next = { ...prev };
+              for (const cfg of GAME_MODES) {
+                const m = cfg.id;
+                if (!histUpdate[m]) continue;
+                const waitingP = waitingPeriodRef.current[m];
+                const exclude = waitingP ? new Set([waitingP]) : undefined;
+                const immutableList = Object.values(immutableRoundsRef.current[m]);
+                next[m] = buildContinuousHistory(
+                  m,
+                  now,
+                  [...immutableList, ...histUpdate[m]!, ...prev[m]],
+                  60,
+                  exclude
+                );
+              }
+              return next;
+            });
 
-          setPeriodPresets((prev) => ({
-            '30s': presetsUpdate['30s'] !== undefined ? presetsUpdate['30s'] : prev['30s'],
-            '1m': presetsUpdate['1m'] !== undefined ? presetsUpdate['1m'] : prev['1m'],
-            '3m': presetsUpdate['3m'] !== undefined ? presetsUpdate['3m'] : prev['3m'],
-            '5m': presetsUpdate['5m'] !== undefined ? presetsUpdate['5m'] : prev['5m'],
-          }));
-        })
+            setForcedResults((prev) => ({
+              '30s': forcedUpdate['30s'] !== undefined ? forcedUpdate['30s'] : prev['30s'],
+              '1m': forcedUpdate['1m'] !== undefined ? forcedUpdate['1m'] : prev['1m'],
+              '3m': forcedUpdate['3m'] !== undefined ? forcedUpdate['3m'] : prev['3m'],
+              '5m': forcedUpdate['5m'] !== undefined ? forcedUpdate['5m'] : prev['5m'],
+            }));
+
+            setPeriodPresets((prev) => ({
+              '30s': presetsUpdate['30s'] !== undefined ? presetsUpdate['30s'] : prev['30s'],
+              '1m': presetsUpdate['1m'] !== undefined ? presetsUpdate['1m'] : prev['1m'],
+              '3m': presetsUpdate['3m'] !== undefined ? presetsUpdate['3m'] : prev['3m'],
+              '5m': presetsUpdate['5m'] !== undefined ? presetsUpdate['5m'] : prev['5m'],
+            }));
+          },
+          handleSnapshotError
+        )
       );
 
       unsubs.push(
         subscribeToRounds((roundsByMode) => {
+          markLiveReadSucceeded();
           const now = Date.now();
           for (const cfg of GAME_MODES) {
             const m = cfg.id;
@@ -541,22 +642,35 @@ export default function App() {
       );
 
       unsubs.push(
-        subscribeToBets((list) => {
-          setAllBets(list);
-        })
+        subscribeToBets(
+          (list) => {
+            markLiveReadSucceeded();
+            setAllBets(list);
+          },
+          handleSnapshotError
+        )
       );
 
       unsubs.push(
-        subscribeToTransactions((ledger, reqs) => {
-          setTransactions(ledger);
-          setPaymentRequests(reqs);
-        })
+        subscribeToTransactions(
+          (ledger, reqs) => {
+            markLiveReadSucceeded();
+            setTransactions(ledger);
+            setPaymentRequests(reqs);
+          },
+          handleSnapshotError
+        )
       );
 
       unsubs.push(
-        subscribeToSettings((cfg) => {
-          setSiteConfig(cfg);
-        })
+        subscribeToSettings(
+          (cfg) => {
+            markLiveReadSucceeded();
+            setSiteConfig(cfg);
+          },
+          undefined,
+          true
+        )
       );
 
       await bootstrapFirestoreDefaults();
@@ -598,7 +712,15 @@ export default function App() {
         unsub();
       }
     };
-  }, [showToast, firestoreRetryKey, confirmOfficialRound, hasActiveSession, authReady]);
+  }, [
+    showToast,
+    firestoreRetryKey,
+    confirmOfficialRound,
+    hasActiveSession,
+    authReady,
+    session.currentUserMobile,
+    reauthenticateActiveSession,
+  ]);
 
   // Direct real-time listener on `rounds/{waitingPeriod}` for the active mode so
   // the moment Firestore confirms the official doc, the lock screen clears immediately.
@@ -969,6 +1091,8 @@ export default function App() {
       }
 
       firestoreConnectedRef.current = true;
+      silentAuthRetriedRef.current = false;
+      sessionAuthCredRef.current = { mobile: res.user.mobile, password };
       setConnectionStatus('online');
       setUsersLoaded(true);
       // Ensure user exists in local state immediately while live listeners mount with fresh Auth token
@@ -1011,6 +1135,8 @@ export default function App() {
       }
 
       firestoreConnectedRef.current = true;
+      silentAuthRetriedRef.current = false;
+      sessionAuthCredRef.current = { mobile: res.user.mobile, password };
       setConnectionStatus('online');
       setUsersLoaded(true);
       setUsers((prev) =>
@@ -1054,6 +1180,8 @@ export default function App() {
       }
 
       firestoreConnectedRef.current = true;
+      silentAuthRetriedRef.current = false;
+      sessionAuthCredRef.current = { mobile: res.user.mobile, password };
       setConnectionStatus('online');
       setUsersLoaded(true);
       setUsers((prev) =>
@@ -1080,6 +1208,8 @@ export default function App() {
   );
 
   const handleLogout = useCallback(() => {
+    sessionAuthCredRef.current = null;
+    silentAuthRetriedRef.current = false;
     void signOutFirebaseAuth();
     setSession((prev) => ({ ...prev, currentUserMobile: null }));
     setConnectionStatus('online');
@@ -1157,7 +1287,7 @@ export default function App() {
       betTxLockRef.current = true;
       setBetSubmitting(true);
       try {
-        const res = await placeBetInFirestore({
+        let res = await placeBetInFirestore({
           mobile,
           mode: activeMode,
           period: currentInfo.period,
@@ -1167,11 +1297,35 @@ export default function App() {
           multiplier,
         });
 
+        // If direct write failed due to auth/permission, silently refresh Firebase Auth & retry once
+        if ((res.error || !res.bet) && res.error?.toLowerCase().includes('unable to complete')) {
+          const reauthed = await reauthenticateActiveSession();
+          if (reauthed) {
+            res = await placeBetInFirestore({
+              mobile,
+              mode: activeMode,
+              period: currentInfo.period,
+              selection,
+              unitAmount,
+              quantity,
+              multiplier,
+            });
+          }
+          if (res.error || !res.bet) {
+            setConnectionStatus(
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'offline'
+                : 'permission-denied'
+            );
+          }
+        }
+
         if (res.error || !res.bet) {
           showToast(res.error || 'Could not place bet.', 'info');
           return;
         }
 
+        setConnectionStatus('online');
         soundEngine.playBetConfirm();
         setBetSelection(null);
         showToast(
@@ -1184,7 +1338,7 @@ export default function App() {
         setBetSubmitting(false);
       }
     },
-    [activeMode, showToast]
+    [activeMode, reauthenticateActiveSession, showToast]
   );
 
   const handleSubmitPaymentRequest = useCallback(
@@ -1202,7 +1356,7 @@ export default function App() {
 
       paymentTxLockRef.current = true;
       try {
-        const res = await submitPaymentRequestInFirestore({
+        let res = await submitPaymentRequestInFirestore({
           mobile,
           type: payload.type,
           amount: payload.amount,
@@ -1211,12 +1365,34 @@ export default function App() {
           bankAccount: payload.bankAccount,
           upiId: payload.upiId,
         });
+        if (!res.ok && res.error?.toLowerCase().includes('unable to complete')) {
+          const reauthed = await reauthenticateActiveSession();
+          if (reauthed) {
+            res = await submitPaymentRequestInFirestore({
+              mobile,
+              type: payload.type,
+              amount: payload.amount,
+              reference: payload.reference,
+              method: payload.method,
+              bankAccount: payload.bankAccount,
+              upiId: payload.upiId,
+            });
+          }
+          if (!res.ok) {
+            setConnectionStatus(
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'offline'
+                : 'permission-denied'
+            );
+          }
+        }
         if (!res.ok) {
           const errMsg = res.error || 'Request failed. Please try again.';
           showToast(errMsg, 'info');
           return { ok: false, error: errMsg };
         }
 
+        setConnectionStatus('online');
         soundEngine.playBetConfirm();
         showToast(
           payload.type === 'deposit'
@@ -1228,7 +1404,7 @@ export default function App() {
         paymentTxLockRef.current = false;
       }
     },
-    [showToast]
+    [reauthenticateActiveSession, showToast]
   );
 
   const handleResetDemoBalance = useCallback(async () => {
@@ -1353,7 +1529,7 @@ export default function App() {
     }): Promise<boolean> => {
       const adminMobile = getVerifiedAdminMobile();
       if (!adminMobile) return false;
-      const ok = await setPeriodPresetInFirestore({
+      let ok = await setPeriodPresetInFirestore({
         mode,
         periodId,
         number,
@@ -1361,9 +1537,27 @@ export default function App() {
         adminMobile,
       });
       if (!ok) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          ok = await setPeriodPresetInFirestore({
+            mode,
+            periodId,
+            number,
+            isCurrentPeriod,
+            adminMobile,
+          });
+        }
+      }
+      if (!ok) {
+        setConnectionStatus(
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? 'offline'
+            : 'permission-denied'
+        );
         showToast('Could not save result lock in Firebase. Please retry.', 'info');
         return false;
       }
+      setConnectionStatus('online');
       soundEngine.playBetConfirm();
       showToast(
         number !== null
@@ -1373,7 +1567,7 @@ export default function App() {
       );
       return true;
     },
-    [getVerifiedAdminMobile, showToast]
+    [getVerifiedAdminMobile, reauthenticateActiveSession, showToast]
   );
 
   const handleAdjustUserBalance = useCallback(
@@ -1628,28 +1822,32 @@ export default function App() {
     </AnimatePresence>
   );
 
-  // Non-blocking Offline / Permission Recovery Strip (never freezes the app)
+  // Non-blocking Offline / Write-Failure Recovery Strip
+  // Only shown if device is truly offline or if a direct Firestore write failed after auth retry
+  const isDeviceOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
   const connectionBanner =
-    connectionStatus === 'offline' || connectionStatus === 'permission-denied' ? (
+    isDeviceOffline ||
+    connectionStatus === 'offline' ||
+    connectionStatus === 'permission-denied' ? (
       <div className="bg-amber-500 text-slate-950 px-3.5 py-2 flex items-center justify-between gap-2 text-[11px] font-bold">
         <div className="flex items-center gap-1.5 min-w-0">
           <WifiOff className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">
-            {connectionStatus === 'permission-denied'
-              ? 'Connection restricted — tap Retry to reconnect'
-              : 'Offline — waiting to reconnect'}
+            {isDeviceOffline || connectionStatus === 'offline'
+              ? 'Offline — waiting to reconnect'
+              : 'Sync paused — tap Retry to reconnect'}
           </span>
         </div>
         <button
           type="button"
+          disabled={retryingConnection}
           onClick={() => {
-            showToast('Retrying live Firestore connection...', 'info');
-            setFirestoreRetryKey((k) => k + 1);
+            void handleRetryConnection();
           }}
-          className="shrink-0 px-2.5 py-1 rounded-md bg-slate-950 text-white text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer active:scale-95"
+          className="shrink-0 px-2.5 py-1 rounded-md bg-slate-950 text-white text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer active:scale-95 disabled:opacity-60"
         >
-          <RefreshCw className="w-3 h-3" />
-          <span>Retry</span>
+          <RefreshCw className={`w-3 h-3 ${retryingConnection ? 'animate-spin' : ''}`} />
+          <span>{retryingConnection ? 'Retrying...' : 'Retry'}</span>
         </button>
       </div>
     ) : null;
