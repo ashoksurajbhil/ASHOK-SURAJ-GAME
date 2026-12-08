@@ -18,6 +18,7 @@ import {
 import {
   attemptFirebaseEmailSignIn,
   auth,
+  authEmailToMobile,
   db,
   ensureFirebaseAuthSession,
   ensureFirebaseEmailAccount,
@@ -26,6 +27,7 @@ import {
   mobileToAuthEmail,
   OperationType,
   reportFirestoreError,
+  signOutFirebaseAuth,
   syncFirebaseAuthPassword,
   updateFirebaseUserPassword,
   withTimeout,
@@ -1082,6 +1084,12 @@ export async function loginUserFromFirestore(
   }
 
   try {
+    // Clear any leftover Firebase Auth session from a different account before signing in
+    const currentAuthMobile = authEmailToMobile(auth.currentUser?.email);
+    if (auth.currentUser && currentAuthMobile !== cleanMobile) {
+      await signOutFirebaseAuth();
+    }
+
     // Step A: Try Firebase Email/Password sign-in (`${mobile}@ashoksuraj.app`).
     // Any provider/config/network/not-found/invalid-credential error falls through cleanly to Firestore.
     const authAttempt = await attemptFirebaseEmailSignIn(cleanMobile, password);

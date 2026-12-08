@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ashok-suraj-game-v1';
+const CACHE_NAME = 'ashok-suraj-game-v2';
 const CORE_ASSETS = [
   '/',
   '/manifest.json',
@@ -41,9 +41,14 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
 
-  // Network-first strategy so live app updates always load fresh, with offline cache fallback
+  // Always fetch fresh HTML bypassing browser HTTP cache on app launches so published updates appear immediately
+  const networkFetch =
+    request.mode === 'navigate' || url.pathname === '/'
+      ? fetch(new Request(request, { cache: 'no-store' }))
+      : fetch(request);
+
   event.respondWith(
-    fetch(request)
+    networkFetch
       .then((response) => {
         if (response && response.ok && response.type === 'basic') {
           const clone = response.clone();

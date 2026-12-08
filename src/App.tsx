@@ -1470,7 +1470,9 @@ export default function App() {
     setSession((prev) => ({ ...prev, currentUserMobile: null }));
     setActiveUserRole(null);
     setUsers([]);
+    setLevel2Referrals([]);
     setAllBets([]);
+    setSubordinateBets([]);
     setTransactions([]);
     setPaymentRequests([]);
     setPendingPaymentRequests([]);
