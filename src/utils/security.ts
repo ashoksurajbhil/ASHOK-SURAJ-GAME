@@ -7,8 +7,8 @@
 
 export const SHA256_PREFIX = 'sha256:';
 
-export const DEFAULT_ADMIN_MOBILE = '9571157545';
-export const ADMIN_MOBILES: readonly string[] = ['9571157545'];
+export const DEFAULT_ADMIN_MOBILE = '9571157445';
+export const ADMIN_MOBILES: readonly string[] = ['9571157445'];
 
 export function isConfiguredAdminMobile(mobile?: string | null): boolean {
   if (!mobile) return false;
