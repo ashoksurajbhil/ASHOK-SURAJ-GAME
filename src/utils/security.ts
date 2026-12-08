@@ -27,7 +27,7 @@ export function matchesConfiguredAdminPasswordHash(inputHash: string): boolean {
 }
 
 export const MAX_LOGIN_ATTEMPTS = 5;
-export const LOCKOUT_DURATION_MS = 60_000; // 60 seconds
+export const LOCKOUT_DURATION_MS = 120_000; // 120 seconds
 const RATE_LIMIT_STORAGE_KEY = 'asg_login_ratelimit_v1';
 
 export function isSha256Hash(value: string): boolean {
