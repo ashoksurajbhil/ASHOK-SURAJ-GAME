@@ -595,7 +595,6 @@ export default function App() {
                 const activeMobile = currentUserMobileRef.current;
                 if (
                   activeMobile &&
-                  isConfiguredAdminMobile(activeMobile) &&
                   !list.some((u) => u.mobile === activeMobile)
                 ) {
                   const existingLocal = prev.find((u) => u.mobile === activeMobile);
@@ -956,18 +955,43 @@ export default function App() {
     return Array.from(merged.values());
   }, [shouldLoadAdminFeeds, allBets, subordinateBets]);
 
-  // Live current user derived from Firestore `users` snapshot
-  const currentUser = useMemo(
-    () =>
-      session.currentUserMobile
-        ? users.find((u) => u.mobile === session.currentUserMobile) ?? null
-        : null,
-    [users, session.currentUserMobile]
-  );
+  // Live current user derived from Firestore `users` snapshot (with safe fallback for configured Admin during hydration)
+  const currentUser = useMemo<UserAccount | null>(() => {
+    if (!session.currentUserMobile) return null;
+    const found = users.find((u) => u.mobile === session.currentUserMobile);
+    if (found) return found;
+    if (usersLoaded && isConfiguredAdminMobile(session.currentUserMobile)) {
+      const m = session.currentUserMobile;
+      const uid = m.slice(-6);
+      return {
+        id: m,
+        uid,
+        mobile: m,
+        password: '',
+        nickname: 'Admin Master',
+        inviteCode: `WG${uid}`,
+        role: 'admin',
+        status: 'active',
+        balance: 0,
+        createdAt: getServerNowMs(),
+        activity: {
+          checkInStreak: 0,
+          lastCheckInDate: null,
+          claimedMissions: {},
+          commissionBalance: 0,
+          totalCommissionEarned: 0,
+          commissionHistory: [],
+        },
+      };
+    }
+    return null;
+  }, [users, session.currentUserMobile, usersLoaded]);
 
   const isCurrentUserAdmin = Boolean(
     currentUser &&
-      (currentUser.role === 'admin' || isConfiguredAdminMobile(currentUser.mobile))
+      (currentUser.role === 'admin' ||
+        activeUserRole === 'admin' ||
+        isConfiguredAdminMobile(currentUser.mobile))
   );
 
   // Auto-Admin Role Safeguard: if the configured Admin mobile logs in / restores session
@@ -1317,6 +1341,9 @@ export default function App() {
       firestoreConnectedRef.current = true;
       silentAuthRetriedRef.current = false;
       sessionAuthCredRef.current = { mobile: res.user.mobile, password };
+      setActiveUserRole(
+        isConfiguredAdminMobile(res.user.mobile) ? 'admin' : res.user.role
+      );
       setConnectionStatus('online');
       setUsersLoaded(true);
       // Ensure user exists in local state immediately while live listeners mount with fresh Auth token
@@ -1361,6 +1388,7 @@ export default function App() {
       firestoreConnectedRef.current = true;
       silentAuthRetriedRef.current = false;
       sessionAuthCredRef.current = { mobile: res.user.mobile, password };
+      setActiveUserRole('admin');
       setConnectionStatus('online');
       setUsersLoaded(true);
       setUsers((prev) =>
@@ -1725,6 +1753,21 @@ export default function App() {
   const handleOpenAdminPanel = useCallback(async () => {
     const mobile = currentUserMobileRef.current;
     if (!mobile || adminOpenLockRef.current) return;
+
+    const liveUser = usersRef.current.find((u) => u.mobile === mobile);
+    const alreadyVerifiedAdmin =
+      isConfiguredAdminMobile(mobile) ||
+      (liveUser?.role === 'admin' && liveUser.status === 'active');
+
+    if (alreadyVerifiedAdmin) {
+      soundEngine.playClick();
+      setAdminViewOpen(true);
+      if (isConfiguredAdminMobile(mobile)) {
+        void ensureConfiguredAdminRoleInFirestore(mobile);
+      }
+      return;
+    }
+
     adminOpenLockRef.current = true;
     try {
       const isVerifiedAdmin = await verifyAdminRoleInFirestore(mobile);
@@ -1732,6 +1775,7 @@ export default function App() {
         showToast('Unauthorized: verified admin privileges required.', 'info');
         return;
       }
+      setActiveUserRole('admin');
       soundEngine.playClick();
       setAdminViewOpen(true);
     } finally {

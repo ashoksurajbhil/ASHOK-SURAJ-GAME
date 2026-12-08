@@ -419,7 +419,9 @@ export function subscribeToUsers(
   onData: (users: UserAccount[]) => void,
   onError?: (err: unknown) => void
 ) {
-  const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(500));
+  // Do NOT filter by orderBy('createdAt') in Firestore so manually-created or migrated
+  // user/admin documents missing `createdAt` are never silently excluded; sort client-side below.
+  const q = query(collection(db, 'users'), limit(500));
   return onSnapshot(
     q,
     (snap) => {
@@ -1211,8 +1213,16 @@ export async function loginUserFromFirestore(
     let shouldMigrateToHash: string | null = null;
     let shouldPromoteAdmin = false;
 
+    const trimmedPass = password.trim();
+    const trimmedHash =
+      trimmedPass && trimmedPass !== password
+        ? await hashPasswordSHA256(trimmedPass)
+        : null;
+
     if (isSha256Hash(stored)) {
-      passwordMatches = constantTimeEqual(stored, inputHash);
+      passwordMatches =
+        constantTimeEqual(stored, inputHash) ||
+        Boolean(trimmedHash && constantTimeEqual(stored, trimmedHash));
     } else if (stored) {
       // Legacy plaintext account in Firestore: verify & auto-migrate to SHA-256
       const storedHash = await hashPasswordSHA256(stored);
@@ -1220,25 +1230,42 @@ export async function loginUserFromFirestore(
         isAdminMobile &&
         constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
       ) {
-        if (matchesConfiguredAdminPasswordHash(inputHash)) {
+        if (
+          matchesConfiguredAdminPasswordHash(inputHash) ||
+          Boolean(trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash))
+        ) {
           passwordMatches = true;
-          shouldMigrateToHash = inputHash;
+          shouldMigrateToHash = trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)
+            ? trimmedHash
+            : inputHash;
         }
-      } else if (constantTimeEqual(storedHash, inputHash)) {
+      } else if (
+        constantTimeEqual(storedHash, inputHash) ||
+        Boolean(trimmedHash && constantTimeEqual(storedHash, trimmedHash))
+      ) {
         passwordMatches = true;
-        shouldMigrateToHash = inputHash;
+        shouldMigrateToHash = storedHash;
       }
     }
 
     // Only allow initial default Admin password when the Firestore doc has NO SHA-256 hash stored yet.
     // Once the Admin changes their password in Settings, the old default password can NEVER override it.
-    if (isPrimaryDefaultAdminLogin && !isSha256Hash(stored)) {
+    if (
+      (isPrimaryDefaultAdminLogin ||
+        (isAdminMobile &&
+          Boolean(trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)))) &&
+      !isSha256Hash(stored)
+    ) {
       passwordMatches = true;
       if (userWithPass.role !== 'admin' || userWithPass.status !== 'active') {
         shouldPromoteAdmin = true;
       }
-      if (stored !== inputHash) {
-        shouldMigrateToHash = inputHash;
+      const nextHash =
+        trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)
+          ? trimmedHash
+          : inputHash;
+      if (stored !== nextHash) {
+        shouldMigrateToHash = nextHash;
       }
     }
 
@@ -1356,13 +1383,9 @@ export async function adminDirectLoginInFirestore(
     };
   }
 
-  // Ensure Firestore profile is stamped with `role: 'admin'` & active status immediately on Admin login
+  // Sync `role: 'admin'` & active status in background so Admin Panel opens instantaneously
   if (isConfiguredAdminMobile(res.user.mobile)) {
-    try {
-      await ensureConfiguredAdminRoleInFirestore(res.user.mobile);
-    } catch {
-      // Non-fatal
-    }
+    void ensureConfiguredAdminRoleInFirestore(res.user.mobile);
   }
 
   return {
@@ -2617,13 +2640,16 @@ export async function ensureConfiguredAdminRoleInFirestore(
       );
       return true;
     }
-    const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-    if (u.role !== 'admin' || u.status !== 'active') {
+    const rawData = snap.data() as Record<string, unknown>;
+    const u = normalizeUserDoc(snap.id, rawData);
+    const missingCreatedAt = typeof rawData.createdAt !== 'number';
+    if (u.role !== 'admin' || u.status !== 'active' || missingCreatedAt) {
       await withTimeout(
         updateDoc(userRef, {
           role: 'admin',
           status: 'active',
           blocked: false,
+          ...(missingCreatedAt ? { createdAt: getServerNowMs() } : {}),
         }),
         8000
       );

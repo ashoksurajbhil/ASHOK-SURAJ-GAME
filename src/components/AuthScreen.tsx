@@ -215,6 +215,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const openAdminModal = () => {
     setAdminError(null);
+    if (!adminMobile) {
+      const candidate = sanitizeMobile(loginMobile || rememberedMobile);
+      if (candidate.length === 10) {
+        setAdminMobile(candidate);
+      }
+    }
     setAdminPassword('');
     setShowAdminPass(false);
     setAdminModalOpen(true);
