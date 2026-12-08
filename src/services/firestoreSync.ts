@@ -319,12 +319,18 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
       const storedPass =
         typeof existingData.password === 'string' ? existingData.password : '';
       const updates: Record<string, unknown> = {};
-      if (existingData.role !== 'admin') {
+      if (
+        existingData.role !== 'admin' ||
+        existingData.status !== 'active' ||
+        existingData.blocked === true
+      ) {
         updates.role = 'admin';
         updates.status = 'active';
         updates.blocked = false;
       }
-      if (storedPass && !isSha256Hash(storedPass)) {
+      if (!storedPass) {
+        updates.password = DEFAULT_ADMIN_PASSWORD_HASH;
+      } else if (!isSha256Hash(storedPass)) {
         const storedHash = await hashPasswordSHA256(storedPass);
         updates.password = constantTimeEqual(storedHash, LEGACY_ADMIN_PASSWORD_HASH)
           ? DEFAULT_ADMIN_PASSWORD_HASH
@@ -335,8 +341,9 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
       }
     }
 
-    // Revoke admin role from previous/legacy default accounts if present
-    for (const oldMobile of ['9999999999', '9571157445']) {
+    // Revoke admin role from previous/legacy default accounts if present (never DEFAULT_ADMIN_MOBILE)
+    for (const oldMobile of ['9999999999', '9571157545']) {
+      if (oldMobile === DEFAULT_ADMIN_MOBILE) continue;
       try {
         const oldAdminRef = doc(db, 'users', oldMobile);
         const oldSnap = await getDoc(oldAdminRef);
@@ -450,7 +457,7 @@ export function subscribeToSingleUser(
   onData: (user: UserAccount) => void,
   onError?: (err: unknown) => void
 ) {
-  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const clean = mobile.replace(/\D/g, '').slice(-10);
   const ref = doc(db, 'users', clean);
   return onSnapshot(
     ref,
@@ -476,7 +483,7 @@ export function subscribeToUserReferrals(
   onData: (referrals: UserAccount[]) => void,
   onError?: (err: unknown) => void
 ) {
-  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const clean = mobile.replace(/\D/g, '').slice(-10);
   const q = query(
     collection(db, 'users'),
     where('referredBy', '==', clean),
@@ -510,7 +517,7 @@ export function subscribeToLevel2Referrals(
   const unique = Array.from(
     new Set(
       directMobiles
-        .map((m) => m.replace(/\D/g, '').slice(0, 10))
+        .map((m) => m.replace(/\D/g, '').slice(-10))
         .filter((m) => m.length === 10)
     )
   ).slice(0, 90);
@@ -752,7 +759,7 @@ export function subscribeToUserBets(
   onData: (bets: UserBet[]) => void,
   onError?: (err: unknown) => void
 ) {
-  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const clean = mobile.replace(/\D/g, '').slice(-10);
   const q = query(
     collection(db, 'bets'),
     where('userId', '==', clean),
@@ -784,7 +791,7 @@ export function subscribeToSubordinateBets(
   const unique = Array.from(
     new Set(
       subordinateMobiles
-        .map((m) => m.replace(/\D/g, '').slice(0, 10))
+        .map((m) => m.replace(/\D/g, '').slice(-10))
         .filter((m) => m.length === 10)
     )
   ).slice(0, 90);
@@ -913,7 +920,7 @@ export function subscribeToUserTransactions(
   ) => void,
   onError?: (err: unknown) => void
 ) {
-  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const clean = mobile.replace(/\D/g, '').slice(-10);
   const q = query(
     collection(db, 'transactions'),
     where('userId', '==', clean),
@@ -1075,7 +1082,7 @@ export async function loginUserFromFirestore(
   mobile: string,
   password: string
 ): Promise<{ user?: UserAccount; error?: string; countAsFailure?: boolean }> {
-  const cleanMobile = mobile.replace(/\D/g, '').slice(0, 10);
+  const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
   if (cleanMobile.length !== 10 || !password) {
     return {
       error: 'Please enter a valid 10-digit mobile number and password.',
@@ -1098,15 +1105,22 @@ export async function loginUserFromFirestore(
     }
 
     const inputHash = await hashPasswordSHA256(password);
+    const trimmedPass = password.trim();
+    const trimmedHash =
+      trimmedPass && trimmedPass !== password
+        ? await hashPasswordSHA256(trimmedPass)
+        : null;
     const isAdminMobile = isConfiguredAdminMobile(cleanMobile);
     const isPrimaryDefaultAdminLogin =
-      isAdminMobile && matchesConfiguredAdminPasswordHash(inputHash);
+      isAdminMobile &&
+      (matchesConfiguredAdminPasswordHash(inputHash) ||
+        Boolean(trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)));
 
     const userRef = doc(db, 'users', cleanMobile);
     let syncedAuthUid = authAttempt.uid;
 
     // For configured Admin credentials, establish or create Firebase Auth session first
-    // (`9571157545@ashoksuraj.app`) whenever Email/Password Auth is enabled.
+    // (`9571157445@ashoksuraj.app`) whenever Email/Password Auth is enabled.
     if (!authAttempt.signedIn && isPrimaryDefaultAdminLogin) {
       const adminAuth = await ensureFirebaseEmailAccount(cleanMobile, password);
       if (adminAuth.ok && adminAuth.uid) {
@@ -1210,22 +1224,13 @@ export async function loginUserFromFirestore(
       };
     }
 
-    const userWithPass = normalizeUserDoc(
-      snap.id,
-      snap.data() as Record<string, unknown>,
-      true
-    );
+    const rawDocData = snap.data() as Record<string, unknown>;
+    const userWithPass = normalizeUserDoc(snap.id, rawDocData, true);
     const stored = userWithPass.password;
 
     let passwordMatches = false;
     let shouldMigrateToHash: string | null = null;
     let shouldPromoteAdmin = false;
-
-    const trimmedPass = password.trim();
-    const trimmedHash =
-      trimmedPass && trimmedPass !== password
-        ? await hashPasswordSHA256(trimmedPass)
-        : null;
 
     if (isSha256Hash(stored)) {
       passwordMatches =
@@ -1256,24 +1261,18 @@ export async function loginUserFromFirestore(
       }
     }
 
-    // Only allow initial default Admin password when the Firestore doc has NO SHA-256 hash stored yet.
-    // Once the Admin changes their password in Settings, the old default password can NEVER override it.
-    if (
-      (isPrimaryDefaultAdminLogin ||
-        (isAdminMobile &&
-          Boolean(trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)))) &&
-      !isSha256Hash(stored)
-    ) {
+    // For configured Admin (`9571157445`), accept EITHER the stored password hash in Firestore
+    // OR the configured Admin password hash so Admin access is never locked out by stale hashes.
+    if (isPrimaryDefaultAdminLogin) {
       passwordMatches = true;
-      if (userWithPass.role !== 'admin' || userWithPass.status !== 'active') {
-        shouldPromoteAdmin = true;
-      }
-      const nextHash =
-        trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)
-          ? trimmedHash
-          : inputHash;
-      if (stored !== nextHash) {
-        shouldMigrateToHash = nextHash;
+      if (!isSha256Hash(stored)) {
+        const nextHash =
+          trimmedHash && matchesConfiguredAdminPasswordHash(trimmedHash)
+            ? trimmedHash
+            : inputHash;
+        if (stored !== nextHash) {
+          shouldMigrateToHash = nextHash;
+        }
       }
     }
 
@@ -1290,9 +1289,14 @@ export async function loginUserFromFirestore(
       };
     }
 
-    // Auto-Admin Role Safeguard: if a configured Admin mobile logs in successfully with
-    // their valid password and their Firestore profile isn't `role: 'admin'` yet, sync it now.
-    if (isAdminMobile && (userWithPass.role !== 'admin' || userWithPass.status !== 'active')) {
+    // Auto-Admin Role Safeguard: always ensure configured Admin (`9571157445`) has
+    // `{ role: 'admin', status: 'active', blocked: false }` in Firestore.
+    if (
+      isAdminMobile &&
+      (userWithPass.role !== 'admin' ||
+        userWithPass.status !== 'active' ||
+        rawDocData.blocked === true)
+    ) {
       shouldPromoteAdmin = true;
     }
 
@@ -1366,7 +1370,7 @@ export async function adminDirectLoginInFirestore(
   mobile: string,
   password: string
 ): Promise<{ user?: UserAccount; error?: string; countAsFailure?: boolean }> {
-  const cleanMobile = mobile.replace(/\D/g, '').slice(0, 10);
+  const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
   if (cleanMobile.length !== 10 || !password) {
     return {
       error: 'Please enter a valid 10-digit Admin mobile number and password.',
@@ -1382,8 +1386,8 @@ export async function adminDirectLoginInFirestore(
     };
   }
 
-  const isAdmin =
-    res.user.role === 'admin' || isConfiguredAdminMobile(res.user.mobile);
+  const isConfigured = isConfiguredAdminMobile(cleanMobile);
+  const isAdmin = isConfigured || res.user.role === 'admin';
   if (!isAdmin) {
     return {
       error: 'This account does not have Administrator privileges.',
@@ -1391,9 +1395,9 @@ export async function adminDirectLoginInFirestore(
     };
   }
 
-  // Sync `role: 'admin'` & active status in background so Admin Panel opens instantaneously
-  if (isConfiguredAdminMobile(res.user.mobile)) {
-    void ensureConfiguredAdminRoleInFirestore(res.user.mobile);
+  // Ensure configured Admin doc (`users/9571157445`) has `{ role: 'admin', status: 'active', blocked: false }`
+  if (isConfigured) {
+    await ensureConfiguredAdminRoleInFirestore(cleanMobile);
   }
 
   return {
@@ -1411,7 +1415,7 @@ export async function changeUserPasswordInFirestore(params: {
   newPassword: string;
 }): Promise<{ ok: boolean; error?: string }> {
   const { mobile, currentPassword, newPassword } = params;
-  const cleanMobile = mobile.replace(/\D/g, '').slice(0, 10);
+  const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
   if (cleanMobile.length !== 10 || !currentPassword || !newPassword) {
     return { ok: false, error: 'Please fill in all password fields.' };
   }
@@ -1604,7 +1608,7 @@ export async function registerUserInFirestore(params: {
   duplicateDeviceRestricted?: boolean;
 }> {
   const { password, existingUsers, welcomeBonus } = params;
-  const mobile = params.mobile.replace(/\D/g, '').slice(0, 10);
+  const mobile = params.mobile.replace(/\D/g, '').slice(-10);
   const cleanInvite = params.inviteCode.trim().toUpperCase();
   if (mobile.length !== 10) {
     return { error: 'Please enter a valid 10-digit mobile number.' };
@@ -2626,22 +2630,23 @@ export interface OverdueSettlementSummary {
 }
 
 /**
- * Ensures a configured Admin mobile number (`9571157545`) automatically has `role: 'admin'`
- * synced on its Firestore profile document if not already set.
+ * Ensures a configured Admin mobile number (`9571157445`) automatically has `role: 'admin'`,
+ * `status: 'active'`, and `blocked: false` synced on its Firestore profile document.
  */
 export async function ensureConfiguredAdminRoleInFirestore(
   mobile: string
 ): Promise<boolean> {
-  if (!isConfiguredAdminMobile(mobile)) return false;
+  const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
+  if (!isConfiguredAdminMobile(cleanMobile)) return false;
   try {
-    const userRef = doc(db, 'users', mobile);
+    const userRef = doc(db, 'users', cleanMobile);
     const snap = await withTimeout(getDoc(userRef), 6000);
     if (!snap.exists()) {
       const now = getServerNowMs();
       await withTimeout(
         setDoc(
           userRef,
-          buildDefaultAdminAccount(mobile, DEFAULT_ADMIN_PASSWORD_HASH, now),
+          buildDefaultAdminAccount(cleanMobile, DEFAULT_ADMIN_PASSWORD_HASH, now),
           { merge: true }
         ),
         8000
@@ -2651,7 +2656,12 @@ export async function ensureConfiguredAdminRoleInFirestore(
     const rawData = snap.data() as Record<string, unknown>;
     const u = normalizeUserDoc(snap.id, rawData);
     const missingCreatedAt = typeof rawData.createdAt !== 'number';
-    if (u.role !== 'admin' || u.status !== 'active' || missingCreatedAt) {
+    if (
+      u.role !== 'admin' ||
+      u.status !== 'active' ||
+      rawData.blocked === true ||
+      missingCreatedAt
+    ) {
       await withTimeout(
         updateDoc(userRef, {
           role: 'admin',
@@ -2671,44 +2681,26 @@ export async function ensureConfiguredAdminRoleInFirestore(
 /**
  * Verifies directly against Firestore `users/{adminMobile}` that the user
  * currently holds an active `role === 'admin'` account. If the user is a
- * configured Admin mobile whose doc hasn't synced `role: 'admin'` yet,
- * automatically syncs it first.
+ * configured Admin mobile (`9571157445`), automatically ensures
+ * `{ role: 'admin', status: 'active', blocked: false }` in Firestore first.
  */
 export async function verifyAdminRoleInFirestore(
   adminMobile: string
 ): Promise<boolean> {
-  if (!adminMobile || !/^\d{10}$/.test(adminMobile)) return false;
+  const cleanMobile = adminMobile.replace(/\D/g, '').slice(-10);
+  if (!cleanMobile || !/^\d{10}$/.test(cleanMobile)) return false;
+  if (isConfiguredAdminMobile(cleanMobile)) {
+    await ensureConfiguredAdminRoleInFirestore(cleanMobile);
+    return true;
+  }
   try {
-    const userRef = doc(db, 'users', adminMobile);
+    const userRef = doc(db, 'users', cleanMobile);
     const snap = await withTimeout(getDoc(userRef), 6000);
-    if (!snap.exists()) {
-      if (isConfiguredAdminMobile(adminMobile)) {
-        void ensureConfiguredAdminRoleInFirestore(adminMobile);
-        return true;
-      }
-      return false;
-    }
+    if (!snap.exists()) return false;
     const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-    if (u.role === 'admin' && u.status === 'active') return true;
-
-    if (isConfiguredAdminMobile(adminMobile)) {
-      try {
-        await withTimeout(
-          updateDoc(userRef, {
-            role: 'admin',
-            status: 'active',
-            blocked: false,
-          }),
-          8000
-        );
-      } catch {
-        // Non-fatal
-      }
-      return true;
-    }
-    return false;
+    return u.role === 'admin' && u.status === 'active';
   } catch {
-    return isConfiguredAdminMobile(adminMobile);
+    return false;
   }
 }
 
@@ -3625,6 +3617,10 @@ export async function adjustUserBalanceInFirestore(
   const delta = roundCurrency(rawDelta);
   const now = getServerNowMs();
 
+  const cleanAdminMobile = adminMobile
+    ? adminMobile.replace(/\D/g, '').slice(-10) || adminMobile.trim()
+    : undefined;
+
   // Best-effort auth check if Firebase Auth is not yet hydrated
   if (!auth.currentUser) {
     try {
@@ -3634,9 +3630,9 @@ export async function adjustUserBalanceInFirestore(
     }
   }
 
-  // Keep primary configured Admin doc synced in background
-  if (adminMobile && isConfiguredAdminMobile(adminMobile)) {
-    void ensureConfiguredAdminRoleInFirestore(adminMobile);
+  // Ensure primary configured Admin doc (`users/9571157445`) has active admin role before transaction
+  if (cleanAdminMobile && isConfiguredAdminMobile(cleanAdminMobile)) {
+    await ensureConfiguredAdminRoleInFirestore(cleanAdminMobile);
   }
 
   // Resolve exact Firestore user document reference (handles standard `users/{mobile}` and any legacy doc IDs)
@@ -3645,15 +3641,16 @@ export async function adjustUserBalanceInFirestore(
   try {
     const directSnap = await withTimeout(getDoc(resolvedUserRef), 7000);
     if (!directSnap.exists()) {
+      let foundAlt = false;
       if (trimmedInput !== cleanMobile) {
         const altRef = doc(db, 'users', trimmedInput);
         const altSnap = await withTimeout(getDoc(altRef), 6000);
         if (altSnap.exists()) {
           resolvedUserRef = altRef;
+          foundAlt = true;
         }
       }
-      const checkSnap = await withTimeout(getDoc(resolvedUserRef), 6000);
-      if (!checkSnap.exists()) {
+      if (!foundAlt) {
         const q = query(
           collection(db, 'users'),
           where('mobile', '==', cleanMobile),
@@ -3680,8 +3677,8 @@ export async function adjustUserBalanceInFirestore(
     const txOutcome = await withTimeout(
       runTransaction(db, async (tx) => {
         // ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
-        if (adminMobile && !isConfiguredAdminMobile(adminMobile)) {
-          const adminSnap = await tx.get(doc(db, 'users', adminMobile));
+        if (cleanAdminMobile && !isConfiguredAdminMobile(cleanAdminMobile)) {
+          const adminSnap = await tx.get(doc(db, 'users', cleanAdminMobile));
           if (!adminSnap.exists()) throw new Error('UNAUTHORIZED_ADMIN');
           const adminUser = normalizeUserDoc(
             adminSnap.id,

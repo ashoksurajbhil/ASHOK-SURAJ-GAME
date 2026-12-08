@@ -126,13 +126,14 @@ function loadDeviceSession(): DeviceSession {
     const raw = localStorage.getItem(DEVICE_SESSION_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<DeviceSession>;
-    const rawMobile =
-      typeof parsed.currentUserMobile === 'string' && /^\d{10}$/.test(parsed.currentUserMobile)
-        ? parsed.currentUserMobile
-        : null;
+    const rawDigits =
+      typeof parsed.currentUserMobile === 'string'
+        ? parsed.currentUserMobile.replace(/\D/g, '').slice(-10)
+        : '';
+    const rawMobile = /^\d{10}$/.test(rawDigits) ? rawDigits : null;
     const remMobile =
       typeof parsed.rememberedLogin?.mobile === 'string'
-        ? parsed.rememberedLogin.mobile.replace(/\D/g, '').slice(0, 10)
+        ? parsed.rememberedLogin.mobile.replace(/\D/g, '').slice(-10)
         : '';
     return {
       currentUserMobile: rawMobile,
@@ -243,6 +244,9 @@ export default function App() {
 
   const currentUserMobileRef = useRef<string | null>(session.currentUserMobile);
   currentUserMobileRef.current = session.currentUserMobile;
+
+  const activeUserRoleRef = useRef<'admin' | 'user' | null>(activeUserRole);
+  activeUserRoleRef.current = activeUserRole;
 
   const usersRef = useRef<UserAccount[]>(users);
   usersRef.current = users;
@@ -571,7 +575,9 @@ export default function App() {
             session.currentUserMobile,
             (liveUser) => {
               markLiveReadSucceeded();
-              setActiveUserRole(liveUser.role);
+              setActiveUserRole(
+                isConfiguredAdminMobile(liveUser.mobile) ? 'admin' : liveUser.role
+              );
               setUsers((prev) =>
                 prev.some((u) => u.mobile === liveUser.mobile)
                   ? prev.map((u) => (u.mobile === liveUser.mobile ? liveUser : u))
@@ -958,15 +964,24 @@ export default function App() {
   // Live current user derived from Firestore `users` snapshot (with safe fallback for configured Admin during hydration)
   const currentUser = useMemo<UserAccount | null>(() => {
     if (!session.currentUserMobile) return null;
-    const found = users.find((u) => u.mobile === session.currentUserMobile);
+    const cleanSessionMobile =
+      session.currentUserMobile.replace(/\D/g, '').slice(-10) ||
+      session.currentUserMobile;
+    const found = users.find(
+      (u) =>
+        u.mobile === session.currentUserMobile ||
+        u.mobile === cleanSessionMobile
+    );
     if (found) return found;
-    if (usersLoaded && isConfiguredAdminMobile(session.currentUserMobile)) {
-      const m = session.currentUserMobile;
-      const uid = m.slice(-6);
+    if (
+      (usersLoaded || adminViewOpen) &&
+      (isConfiguredAdminMobile(cleanSessionMobile) || activeUserRole === 'admin')
+    ) {
+      const uid = cleanSessionMobile.slice(-6);
       return {
-        id: m,
+        id: cleanSessionMobile,
         uid,
-        mobile: m,
+        mobile: cleanSessionMobile,
         password: '',
         nickname: 'Admin Master',
         inviteCode: `WG${uid}`,
@@ -985,27 +1000,41 @@ export default function App() {
       };
     }
     return null;
-  }, [users, session.currentUserMobile, usersLoaded]);
+  }, [users, session.currentUserMobile, usersLoaded, adminViewOpen, activeUserRole]);
 
+  // Never treat logged-out user as Admin; once logged in, recognize configured Admin or synced admin role immediately
   const isCurrentUserAdmin = Boolean(
-    currentUser &&
-      (currentUser.role === 'admin' ||
+    session.currentUserMobile &&
+      (isConfiguredAdminMobile(session.currentUserMobile) ||
         activeUserRole === 'admin' ||
-        isConfiguredAdminMobile(currentUser.mobile))
+        currentUser?.role === 'admin')
   );
 
   // Auto-Admin Role Safeguard: if the configured Admin mobile logs in / restores session
   // and its Firestore doc doesn't yet have `role: 'admin'`, automatically sync it.
   useEffect(() => {
-    if (!currentUser || connectionStatus !== 'online') return;
-    if (isConfiguredAdminMobile(currentUser.mobile) && currentUser.role !== 'admin') {
-      void ensureConfiguredAdminRoleInFirestore(currentUser.mobile);
+    if (!session.currentUserMobile || connectionStatus !== 'online') return;
+    if (
+      isConfiguredAdminMobile(session.currentUserMobile) &&
+      currentUser?.role !== 'admin'
+    ) {
+      void ensureConfiguredAdminRoleInFirestore(session.currentUserMobile);
     }
-  }, [currentUser, connectionStatus]);
+  }, [session.currentUserMobile, currentUser, connectionStatus]);
 
-  // Strict Session Integrity: verify blocked status, account existence, and admin role strictly from live Firestore snapshot
+  // Strict Session Integrity: verify blocked status, account existence, and admin role from live Firestore snapshot
+  // Never close Admin Panel or wipe an admin session while Firestore snapshots are still loading or offline
   useEffect(() => {
-    if (currentUser && currentUser.status === 'blocked' && !isConfiguredAdminMobile(currentUser.mobile)) {
+    if (!session.currentUserMobile) {
+      if (adminViewOpen) setAdminViewOpen(false);
+      return;
+    }
+
+    if (
+      currentUser &&
+      currentUser.status === 'blocked' &&
+      !isConfiguredAdminMobile(currentUser.mobile)
+    ) {
       setSession((prev) => ({ ...prev, currentUserMobile: null }));
       setAdminViewOpen(false);
       setBetSelection(null);
@@ -1014,13 +1043,14 @@ export default function App() {
       return;
     }
 
-    if (usersLoaded && session.currentUserMobile && !currentUser) {
+    if (usersLoaded && !currentUser) {
       if (
         connectionStatus !== 'online' ||
         users.length === 0 ||
-        isConfiguredAdminMobile(session.currentUserMobile)
+        isConfiguredAdminMobile(session.currentUserMobile) ||
+        activeUserRole === 'admin'
       ) {
-        // Never erroneously wipe a valid session when offline, permission-restricted, or still hydrating
+        // Never erroneously wipe a valid session when offline, permission-restricted, admin, or still hydrating
         return;
       }
       setSession((prev) => ({ ...prev, currentUserMobile: null }));
@@ -1031,12 +1061,18 @@ export default function App() {
       return;
     }
 
-    if (adminViewOpen && !isCurrentUserAdmin) {
+    if (
+      adminViewOpen &&
+      usersLoaded &&
+      connectionStatus === 'online' &&
+      !isCurrentUserAdmin
+    ) {
       setAdminViewOpen(false);
     }
   }, [
     currentUser,
     isCurrentUserAdmin,
+    activeUserRole,
     users.length,
     usersLoaded,
     session.currentUserMobile,
@@ -1741,27 +1777,34 @@ export default function App() {
   // ADMIN PANEL HANDLERS (REAL-TIME FIRESTORE SYNC ACROSS ALL PHONES)
   // ============================================================================
   const getVerifiedAdminMobile = useCallback((): string | null => {
-    const mobile = currentUserMobileRef.current;
-    if (!mobile) return null;
+    const rawMobile = currentUserMobileRef.current;
+    if (!rawMobile) return null;
+    const mobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
     if (isConfiguredAdminMobile(mobile)) return mobile;
     const liveUser = usersRef.current.find((u) => u.mobile === mobile);
-    if (!liveUser || liveUser.role !== 'admin' || liveUser.status !== 'active') {
-      showToast('Unauthorized: verified admin privileges required.', 'info');
-      return null;
+    if (
+      (liveUser && liveUser.role === 'admin' && liveUser.status === 'active') ||
+      activeUserRoleRef.current === 'admin'
+    ) {
+      return mobile;
     }
-    return mobile;
+    showToast('Unauthorized: verified admin privileges required.', 'info');
+    return null;
   }, [showToast]);
 
   const handleOpenAdminPanel = useCallback(async () => {
-    const mobile = currentUserMobileRef.current;
-    if (!mobile || adminOpenLockRef.current) return;
+    const rawMobile = currentUserMobileRef.current;
+    if (!rawMobile || adminOpenLockRef.current) return;
+    const mobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
 
     const liveUser = usersRef.current.find((u) => u.mobile === mobile);
     const alreadyVerifiedAdmin =
       isConfiguredAdminMobile(mobile) ||
+      activeUserRoleRef.current === 'admin' ||
       (liveUser?.role === 'admin' && liveUser.status === 'active');
 
     if (alreadyVerifiedAdmin) {
+      setActiveUserRole('admin');
       soundEngine.playClick();
       setAdminViewOpen(true);
       if (isConfiguredAdminMobile(mobile)) {
@@ -2216,6 +2259,40 @@ export default function App() {
       </div>
     ) : null;
 
+  // ROUTE 2: ADMIN PANEL DASHBOARD (render immediately when open so hydration never hides it)
+  if (adminViewOpen && isCurrentUserAdmin && session.currentUserMobile) {
+    const resolvedAdminId =
+      currentUser?.mobile ??
+      (session.currentUserMobile.replace(/\D/g, '').slice(-10) ||
+        session.currentUserMobile);
+    return (
+      <>
+        {toastOverlay}
+        <AdminPanel
+          currentAdminId={resolvedAdminId}
+          nowMs={nowMs}
+          users={users}
+          allBets={allBets}
+          paymentRequests={mergedPaymentRequests}
+          siteConfig={siteConfig}
+          forcedResults={forcedResults}
+          periodPresets={periodPresets}
+          onExitToPlayer={() => {
+            soundEngine.playClick();
+            setAdminViewOpen(false);
+          }}
+          onLogout={handleLogout}
+          onSetPeriodPreset={handleSetPeriodPreset}
+          onAdjustUserBalance={handleAdjustUserBalance}
+          onToggleBlockUser={handleToggleBlockUser}
+          onProcessRequest={handleProcessRequest}
+          onSaveSiteConfig={handleSaveSiteConfig}
+          onChangeAdminPassword={handleChangeAdminPassword}
+        />
+      </>
+    );
+  }
+
   // Brief hydration guard when restoring a saved session while Firestore snapshot loads
   if (session.currentUserMobile && !currentUser && !usersLoaded) {
     return (
@@ -2250,36 +2327,6 @@ export default function App() {
           onLogin={handleLogin}
           onRegister={handleRegister}
           onAdminLogin={handleAdminLogin}
-        />
-      </>
-    );
-  }
-
-  // ROUTE 2: ADMIN PANEL DASHBOARD
-  if (adminViewOpen && isCurrentUserAdmin) {
-    return (
-      <>
-        {toastOverlay}
-        <AdminPanel
-          currentAdminId={currentUser.mobile}
-          nowMs={nowMs}
-          users={users}
-          allBets={allBets}
-          paymentRequests={mergedPaymentRequests}
-          siteConfig={siteConfig}
-          forcedResults={forcedResults}
-          periodPresets={periodPresets}
-          onExitToPlayer={() => {
-            soundEngine.playClick();
-            setAdminViewOpen(false);
-          }}
-          onLogout={handleLogout}
-          onSetPeriodPreset={handleSetPeriodPreset}
-          onAdjustUserBalance={handleAdjustUserBalance}
-          onToggleBlockUser={handleToggleBlockUser}
-          onProcessRequest={handleProcessRequest}
-          onSaveSiteConfig={handleSaveSiteConfig}
-          onChangeAdminPassword={handleChangeAdminPassword}
         />
       </>
     );
