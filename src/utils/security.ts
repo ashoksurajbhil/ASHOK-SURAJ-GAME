@@ -12,7 +12,7 @@ export const ADMIN_MOBILES: readonly string[] = ['9571157445'];
 
 export function isConfiguredAdminMobile(mobile?: string | null): boolean {
   if (!mobile) return false;
-  const clean = mobile.replace(/\D/g, '').slice(0, 10);
+  const clean = mobile.replace(/\D/g, '').slice(-10);
   return ADMIN_MOBILES.includes(clean);
 }
 
