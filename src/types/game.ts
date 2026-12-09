@@ -147,6 +147,23 @@ export interface SiteConfig {
   upiName: string;
   upiQrUrl?: string;
   qrUrl?: string;
+  supportWhatsapp?: string;
+  supportTelegram?: string;
+  websiteUrl?: string;
+  websiteQrUrl?: string;
+}
+
+export type SupportSender = 'user' | 'admin';
+
+export interface SupportMessage {
+  id: string;
+  userMobile: string;
+  userUid: string;
+  userNickname: string;
+  sender: SupportSender;
+  text: string;
+  createdAt: number;
+  readByAdmin: boolean;
 }
 
 export type ForcedResultsMap = Record<GameModeId, number | null>;

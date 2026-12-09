@@ -14,6 +14,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   attemptFirebaseEmailSignIn,
@@ -44,6 +45,8 @@ import {
   PeriodPresetsMap,
   RoundResult,
   SiteConfig,
+  SupportMessage,
+  SupportSender,
   UserAccount,
   UserBet,
   WalletTransaction,
@@ -89,6 +92,9 @@ import {
   matchesConfiguredAdminPasswordHash,
   sanitizeDeviceId,
   sanitizeSafeQrImageUrl,
+  sanitizeSupportTelegramUrl,
+  sanitizeSupportWhatsapp,
+  sanitizeWebsiteUrl,
 } from '../utils/security';
 
 export interface FirestoreTransactionDoc extends WalletTransaction {
@@ -141,6 +147,10 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   upiName: 'ASHOK SURAJ GAME',
   upiQrUrl: '',
   qrUrl: '',
+  supportWhatsapp: '9571157445',
+  supportTelegram: '',
+  websiteUrl: 'https://ashok-suraj-game.vercel.app',
+  websiteQrUrl: '',
 };
 
 function normalizeUserDoc(
@@ -1027,6 +1037,21 @@ export function subscribeToSettings(
               : typeof d.upiQrUrl === 'string'
               ? d.upiQrUrl
               : ''
+          ),
+          supportWhatsapp:
+            typeof d.supportWhatsapp === 'string'
+              ? d.supportWhatsapp.trim()
+              : DEFAULT_SITE_CONFIG.supportWhatsapp,
+          supportTelegram:
+            typeof d.supportTelegram === 'string'
+              ? d.supportTelegram.trim()
+              : DEFAULT_SITE_CONFIG.supportTelegram,
+          websiteUrl:
+            typeof d.websiteUrl === 'string' && sanitizeWebsiteUrl(d.websiteUrl)
+              ? sanitizeWebsiteUrl(d.websiteUrl)
+              : DEFAULT_SITE_CONFIG.websiteUrl,
+          websiteQrUrl: sanitizeSafeQrImageUrl(
+            typeof d.websiteQrUrl === 'string' ? d.websiteQrUrl : ''
           ),
         },
         settingsPresets
@@ -4132,6 +4157,13 @@ export async function saveGlobalSettingsInFirestore(
 ): Promise<{ ok: boolean; error?: string }> {
   const now = getServerNowMs();
   const safeQrUrl = sanitizeSafeQrImageUrl(config.qrUrl ?? config.upiQrUrl ?? '');
+  const rawWhatsapp = typeof config.supportWhatsapp === 'string' ? config.supportWhatsapp.trim() : '';
+  const safeWhatsapp = rawWhatsapp ? sanitizeSupportWhatsapp(rawWhatsapp) || rawWhatsapp : '';
+  const rawTelegram = typeof config.supportTelegram === 'string' ? config.supportTelegram.trim() : '';
+  const safeTelegram = rawTelegram ? sanitizeSupportTelegramUrl(rawTelegram) : '';
+  const safeWebsiteUrl =
+    sanitizeWebsiteUrl(config.websiteUrl) || DEFAULT_SITE_CONFIG.websiteUrl || 'https://ashok-suraj-game.vercel.app';
+  const safeWebsiteQrUrl = sanitizeSafeQrImageUrl(config.websiteQrUrl ?? '');
   const payload = {
     siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
     announcement: config.announcement,
@@ -4140,6 +4172,10 @@ export async function saveGlobalSettingsInFirestore(
     upiName: config.upiName.trim() || DEFAULT_SITE_CONFIG.upiName,
     upiQrUrl: safeQrUrl,
     qrUrl: safeQrUrl,
+    supportWhatsapp: safeWhatsapp,
+    supportTelegram: safeTelegram,
+    websiteUrl: safeWebsiteUrl,
+    websiteQrUrl: safeWebsiteQrUrl,
     updatedAt: now,
   };
 
@@ -4183,5 +4219,189 @@ export async function saveGlobalSettingsInFirestore(
         'Failed to save platform settings. Please try again.'
       ),
     };
+  }
+}
+
+// ============================================================================
+// CUSTOMER SUPPORT LIVE CHAT (`support_messages` COLLECTION)
+// ============================================================================
+
+function normalizeSupportMessageDoc(
+  docId: string,
+  data: Record<string, unknown>
+): SupportMessage {
+  const rawMobile = typeof data.userMobile === 'string' ? data.userMobile : '';
+  const cleanMobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
+  const sender: SupportSender = data.sender === 'admin' ? 'admin' : 'user';
+  const createdAt =
+    typeof data.createdAt === 'number' && Number.isFinite(data.createdAt)
+      ? data.createdAt
+      : data.createdAt instanceof Timestamp
+      ? data.createdAt.toMillis()
+      : Date.now();
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : docId,
+    userMobile: cleanMobile,
+    userUid:
+      typeof data.userUid === 'string' && data.userUid
+        ? data.userUid
+        : cleanMobile.slice(-6),
+    userNickname:
+      typeof data.userNickname === 'string' && data.userNickname.trim()
+        ? data.userNickname.trim()
+        : `Player_${cleanMobile.slice(-4) || 'User'}`,
+    sender,
+    text: typeof data.text === 'string' ? data.text : '',
+    createdAt,
+    readByAdmin:
+      typeof data.readByAdmin === 'boolean'
+        ? data.readByAdmin
+        : sender === 'admin',
+  };
+}
+
+/**
+ * Real-time listener for a logged-in player's own Support Chat history.
+ */
+export function subscribeToUserSupportMessages(
+  userMobile: string,
+  onData: (messages: SupportMessage[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const cleanMobile = userMobile.replace(/\D/g, '').slice(-10);
+  if (!cleanMobile) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'support_messages'),
+    where('userMobile', '==', cleanMobile),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) =>
+          normalizeSupportMessageDoc(d.id, d.data() as Record<string, unknown>)
+        )
+        .sort((a, b) => a.createdAt - b.createdAt);
+      onData(list);
+    },
+    (err) => {
+      if (!isPermissionDeniedError(err)) {
+        reportFirestoreError(err, OperationType.LIST, 'support_messages');
+      }
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Real-time listener for Admin Support Tab: streams latest messages across all users.
+ */
+export function subscribeToAllSupportMessages(
+  onData: (messages: SupportMessage[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = query(
+    collection(db, 'support_messages'),
+    orderBy('createdAt', 'desc'),
+    limit(500)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) =>
+          normalizeSupportMessageDoc(d.id, d.data() as Record<string, unknown>)
+        )
+        .sort((a, b) => a.createdAt - b.createdAt);
+      onData(list);
+    },
+    (err) => {
+      if (!isPermissionDeniedError(err)) {
+        reportFirestoreError(err, OperationType.LIST, 'support_messages');
+      }
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Sends a support message (either player -> support or admin -> player) to `support_messages`.
+ */
+export async function sendSupportMessageInFirestore(params: {
+  userMobile: string;
+  userUid: string;
+  userNickname: string;
+  sender: SupportSender;
+  text: string;
+}): Promise<{ ok: boolean; message?: SupportMessage; error?: string }> {
+  const cleanMobile = params.userMobile.replace(/\D/g, '').slice(-10);
+  const trimmedText = params.text.trim().slice(0, 1000);
+  if (!cleanMobile || cleanMobile.length !== 10) {
+    return { ok: false, error: 'Invalid account mobile number.' };
+  }
+  if (!trimmedText) {
+    return { ok: false, error: 'Please enter a message.' };
+  }
+
+  if (!auth.currentUser) {
+    try {
+      await ensureFirebaseAuthSession();
+    } catch {
+      // Proceed and let Firestore respond
+    }
+  }
+
+  const now = getServerNowMs();
+  const id = `sup-${cleanMobile}-${now}-${Math.random().toString(36).slice(2, 6)}`;
+  const docPayload: SupportMessage = {
+    id,
+    userMobile: cleanMobile,
+    userUid: params.userUid || cleanMobile.slice(-6),
+    userNickname: params.userNickname.trim() || `Player_${cleanMobile.slice(-4)}`,
+    sender: params.sender,
+    text: trimmedText,
+    createdAt: now,
+    readByAdmin: params.sender === 'admin',
+  };
+
+  try {
+    await withTimeout(setDoc(doc(db, 'support_messages', id), docPayload), 10000);
+    return { ok: true, message: docPayload };
+  } catch (error) {
+    reportFirestoreError(error, OperationType.CREATE, `support_messages/${id}`);
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not send support message. Please check your connection and retry.'
+      ),
+    };
+  }
+}
+
+/**
+ * Marks unread user messages in a support thread as read by Admin.
+ */
+export async function markSupportMessagesReadInFirestore(
+  messageIds: string[]
+): Promise<boolean> {
+  const uniqueIds = Array.from(new Set(messageIds.filter(Boolean))).slice(0, 100);
+  if (uniqueIds.length === 0) return true;
+  try {
+    const batch = writeBatch(db);
+    for (const msgId of uniqueIds) {
+      batch.update(doc(db, 'support_messages', msgId), { readByAdmin: true });
+    }
+    await withTimeout(batch.commit(), 8000);
+    return true;
+  } catch (error) {
+    if (!isPermissionDeniedError(error)) {
+      reportFirestoreError(error, OperationType.UPDATE, 'support_messages');
+    }
+    return false;
   }
 }

@@ -24,6 +24,10 @@ import {
   AlertCircle,
   ImagePlus,
   Trash2,
+  Headphones,
+  Send,
+  ChevronRight,
+  QrCode,
 } from 'lucide-react';
 import {
   ForcedResultsMap,
@@ -31,6 +35,7 @@ import {
   PaymentRequest,
   PeriodPresetsMap,
   SiteConfig,
+  SupportMessage,
   UserAccount,
   UserBet,
 } from '../types/game';
@@ -46,9 +51,16 @@ import {
   MODE_MAP,
 } from '../utils/gameLogic';
 import { NumberBall } from './NumberBall';
-import { isConfiguredAdminMobile, sanitizeSafeQrImageUrl } from '../utils/security';
+import { DEFAULT_WEBSITE_URL, useWebsiteQrCode } from './WebsiteQrModal';
+import {
+  isConfiguredAdminMobile,
+  sanitizeSafeQrImageUrl,
+  sanitizeSupportTelegramUrl,
+  sanitizeSupportWhatsapp,
+  sanitizeWebsiteUrl,
+} from '../utils/security';
 
-type AdminTab = 'overview' | 'control' | 'users' | 'requests' | 'settings';
+type AdminTab = 'overview' | 'control' | 'users' | 'requests' | 'support' | 'settings';
 
 interface AdminPanelProps {
   currentAdminId: string;
@@ -56,6 +68,7 @@ interface AdminPanelProps {
   users: UserAccount[];
   allBets: UserBet[];
   paymentRequests: PaymentRequest[];
+  supportMessages: SupportMessage[];
   siteConfig: SiteConfig;
   forcedResults: ForcedResultsMap;
   periodPresets: PeriodPresetsMap;
@@ -83,6 +96,13 @@ interface AdminPanelProps {
     currentPassword: string;
     newPassword: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onAdminReplySupport: (params: {
+    userMobile: string;
+    userUid: string;
+    userNickname: string;
+    text: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onMarkSupportThreadRead: (userMobile: string) => void;
 }
 
 const NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -160,6 +180,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   users,
   allBets,
   paymentRequests,
+  supportMessages,
   siteConfig,
   forcedResults,
   periodPresets,
@@ -171,6 +192,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onProcessRequest,
   onSaveSiteConfig,
   onChangeAdminPassword,
+  onAdminReplySupport,
+  onMarkSupportThreadRead,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [controlMode, setControlMode] = useState<GameModeId>('1m');
@@ -212,6 +235,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
+  // Support tab state
+  const [selectedSupportMobile, setSelectedSupportMobile] = useState<string | null>(null);
+  const [supportSearch, setSupportSearch] = useState('');
+  const [supportReplyDraft, setSupportReplyDraft] = useState('');
+  const [sendingSupportReply, setSendingSupportReply] = useState(false);
+  const [supportReplyError, setSupportReplyError] = useState<string | null>(null);
+  const supportChatEndRef = useRef<HTMLDivElement | null>(null);
+
   // Settings tab state (synced cleanly if siteConfig resets or changes)
   const [draftSiteName, setDraftSiteName] = useState(siteConfig.siteName);
   const [draftAnnouncement, setDraftAnnouncement] = useState(siteConfig.announcement);
@@ -221,13 +252,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftUpiQrUrl, setDraftUpiQrUrl] = useState(
     siteConfig.qrUrl ?? siteConfig.upiQrUrl ?? ''
   );
+  const [draftSupportWhatsapp, setDraftSupportWhatsapp] = useState(
+    siteConfig.supportWhatsapp ?? '9571157445'
+  );
+  const [draftSupportTelegram, setDraftSupportTelegram] = useState(
+    siteConfig.supportTelegram ?? ''
+  );
+  const [draftWebsiteUrl, setDraftWebsiteUrl] = useState(
+    siteConfig.websiteUrl || DEFAULT_WEBSITE_URL
+  );
+  const [draftWebsiteQrUrl, setDraftWebsiteQrUrl] = useState(
+    siteConfig.websiteQrUrl ?? ''
+  );
   const [uploadingQr, setUploadingQr] = useState(false);
+  const [uploadingWebsiteQr, setUploadingWebsiteQr] = useState(false);
   const qrFileInputRef = useRef<HTMLInputElement | null>(null);
+  const websiteQrFileInputRef = useRef<HTMLInputElement | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  const {
+    resolvedUrl: previewWebsiteUrl,
+    qrImageSrc: previewWebsiteQrSrc,
+    isCustomQr: previewWebsiteIsCustom,
+    handleCustomImageError: handlePreviewWebsiteQrError,
+  } = useWebsiteQrCode(draftWebsiteUrl, draftWebsiteQrUrl);
 
   // Change Admin Password form state
   const [currentAdminPass, setCurrentAdminPass] = useState('');
@@ -283,6 +335,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftUpiId(siteConfig.upiId);
     setDraftUpiName(siteConfig.upiName);
     setDraftUpiQrUrl(siteConfig.qrUrl ?? siteConfig.upiQrUrl ?? '');
+    setDraftSupportWhatsapp(siteConfig.supportWhatsapp ?? '');
+    setDraftSupportTelegram(siteConfig.supportTelegram ?? '');
+    setDraftWebsiteUrl(siteConfig.websiteUrl || DEFAULT_WEBSITE_URL);
+    setDraftWebsiteQrUrl(siteConfig.websiteQrUrl ?? '');
   }, [siteConfig]);
 
   // Period info for controlMode (Current + Next)
@@ -369,6 +425,131 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     return paymentRequests.filter((r) => r.status !== 'pending');
   }, [paymentRequests, requestFilter]);
+
+  // Support conversation threads grouped by userMobile
+  const supportThreads = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        userMobile: string;
+        userUid: string;
+        userNickname: string;
+        messages: SupportMessage[];
+        unreadCount: number;
+        lastMessage: SupportMessage;
+      }
+    >();
+
+    for (const msg of supportMessages) {
+      if (!msg.userMobile) continue;
+      const existing = map.get(msg.userMobile);
+      const isUnread = msg.sender === 'user' && !msg.readByAdmin;
+      if (!existing) {
+        map.set(msg.userMobile, {
+          userMobile: msg.userMobile,
+          userUid: msg.userUid,
+          userNickname: msg.userNickname,
+          messages: [msg],
+          unreadCount: isUnread ? 1 : 0,
+          lastMessage: msg,
+        });
+      } else {
+        existing.messages.push(msg);
+        if (isUnread) existing.unreadCount += 1;
+        if (msg.createdAt >= existing.lastMessage.createdAt) {
+          existing.lastMessage = msg;
+          if (msg.sender === 'user' && msg.userNickname) {
+            existing.userNickname = msg.userNickname;
+          }
+          if (msg.userUid) existing.userUid = msg.userUid;
+        }
+      }
+    }
+
+    return Array.from(map.values())
+      .map((thread) => {
+        thread.messages.sort((a, b) => a.createdAt - b.createdAt);
+        const matchedUser = users.find((u) => u.mobile === thread.userMobile);
+        return {
+          ...thread,
+          userNickname: matchedUser?.nickname || thread.userNickname,
+          userUid: matchedUser?.uid || thread.userUid,
+          balance: matchedUser?.balance ?? 0,
+          hasUserProfile: Boolean(matchedUser),
+        };
+      })
+      .sort((a, b) => b.lastMessage.createdAt - a.lastMessage.createdAt);
+  }, [supportMessages, users]);
+
+  const totalUnreadSupportCount = useMemo(
+    () => supportMessages.filter((m) => m.sender === 'user' && !m.readByAdmin).length,
+    [supportMessages]
+  );
+
+  const filteredSupportThreads = useMemo(() => {
+    const q = supportSearch.trim().toLowerCase();
+    if (!q) return supportThreads;
+    return supportThreads.filter(
+      (th) =>
+        th.userMobile.includes(q) ||
+        th.userUid.toLowerCase().includes(q) ||
+        th.userNickname.toLowerCase().includes(q) ||
+        th.lastMessage.text.toLowerCase().includes(q)
+    );
+  }, [supportThreads, supportSearch]);
+
+  const activeSupportThread = useMemo(
+    () =>
+      selectedSupportMobile
+        ? supportThreads.find((th) => th.userMobile === selectedSupportMobile) ?? null
+        : null,
+    [supportThreads, selectedSupportMobile]
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'support' || !selectedSupportMobile) return;
+    if (activeSupportThread && activeSupportThread.unreadCount > 0) {
+      onMarkSupportThreadRead(selectedSupportMobile);
+    }
+  }, [
+    activeTab,
+    selectedSupportMobile,
+    activeSupportThread?.unreadCount,
+    onMarkSupportThreadRead,
+  ]);
+
+  useEffect(() => {
+    if (activeTab !== 'support' || !selectedSupportMobile) return;
+    const id = window.setTimeout(() => {
+      supportChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }, 60);
+    return () => window.clearTimeout(id);
+  }, [activeTab, selectedSupportMobile, activeSupportThread?.messages.length]);
+
+  const handleSendAdminSupportReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSupportThread || sendingSupportReply) return;
+    const text = supportReplyDraft.trim();
+    if (!text) return;
+
+    setSendingSupportReply(true);
+    setSupportReplyError(null);
+    try {
+      const res = await onAdminReplySupport({
+        userMobile: activeSupportThread.userMobile,
+        userUid: activeSupportThread.userUid,
+        userNickname: activeSupportThread.userNickname,
+        text,
+      });
+      if (res.ok) {
+        setSupportReplyDraft('');
+      } else {
+        setSupportReplyError(res.error || 'Could not send reply. Please retry.');
+      }
+    } finally {
+      setSendingSupportReply(false);
+    }
+  };
 
   const modePresets = periodPresets[controlMode] ?? {};
   const currentPeriodLocked: number | null =
@@ -509,7 +690,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const buildNormalizedDraftConfig = (qrOverride?: string): SiteConfig => {
+  const buildNormalizedDraftConfig = (overrides?: {
+    qrOverride?: string;
+    websiteQrOverride?: string;
+  }): SiteConfig => {
     const cleanedName = draftSiteName.trim() || 'ASHOK SURAJ GAME';
     const rawBonus = Number(draftWelcomeBonus);
     const cleanedBonus =
@@ -518,7 +702,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         : 0;
     const cleanedUpi = draftUpiId.trim() || 'ashoksurajgame.pay@okaxis';
     const cleanedQr = sanitizeSafeQrImageUrl(
-      qrOverride !== undefined ? qrOverride : draftUpiQrUrl
+      overrides?.qrOverride !== undefined ? overrides.qrOverride : draftUpiQrUrl
+    );
+    const cleanedWhatsapp = draftSupportWhatsapp.trim();
+    const cleanedTelegram = draftSupportTelegram.trim();
+    const cleanedWebsiteUrl =
+      sanitizeWebsiteUrl(draftWebsiteUrl) || DEFAULT_WEBSITE_URL;
+    const cleanedWebsiteQr = sanitizeSafeQrImageUrl(
+      overrides?.websiteQrOverride !== undefined
+        ? overrides.websiteQrOverride
+        : draftWebsiteQrUrl
     );
     return {
       siteName: cleanedName,
@@ -528,6 +721,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       upiName: draftUpiName.trim() || cleanedName,
       upiQrUrl: cleanedQr,
       qrUrl: cleanedQr,
+      supportWhatsapp: cleanedWhatsapp ? sanitizeSupportWhatsapp(cleanedWhatsapp) : '',
+      supportTelegram: cleanedTelegram ? sanitizeSupportTelegramUrl(cleanedTelegram) : '',
+      websiteUrl: cleanedWebsiteUrl,
+      websiteQrUrl: cleanedWebsiteQr,
     };
   };
 
@@ -537,7 +734,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const file = e.target.files?.[0];
     // Reset input so choosing the same file again still triggers onChange
     e.target.value = '';
-    if (!file || uploadingQr || savingSettings) return;
+    if (!file || uploadingQr || uploadingWebsiteQr || savingSettings) return;
 
     setUploadingQr(true);
     setSettingsFeedback(null);
@@ -545,7 +742,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const compressedBase64 = await compressQrImageToBase64Jpeg(file);
       setDraftUpiQrUrl(compressedBase64);
 
-      const nextConfig = buildNormalizedDraftConfig(compressedBase64);
+      const nextConfig = buildNormalizedDraftConfig({ qrOverride: compressedBase64 });
       const res = await onSaveSiteConfig(nextConfig);
       const approxKb = Math.max(1, Math.round((compressedBase64.length * 0.75) / 1024));
       if (res.ok) {
@@ -575,12 +772,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleClearQrImage = async () => {
-    if (uploadingQr || savingSettings) return;
+    if (uploadingQr || uploadingWebsiteQr || savingSettings) return;
     setDraftUpiQrUrl('');
     setSavingSettings(true);
     setSettingsFeedback(null);
     try {
-      const res = await onSaveSiteConfig(buildNormalizedDraftConfig(''));
+      const res = await onSaveSiteConfig(buildNormalizedDraftConfig({ qrOverride: '' }));
       if (res.ok) {
         setSettingsFeedback({
           type: 'success',
@@ -597,9 +794,78 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
+  const handleWebsiteQrFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || uploadingQr || uploadingWebsiteQr || savingSettings) return;
+
+    setUploadingWebsiteQr(true);
+    setSettingsFeedback(null);
+    try {
+      const compressedBase64 = await compressQrImageToBase64Jpeg(file);
+      setDraftWebsiteQrUrl(compressedBase64);
+
+      const nextConfig = buildNormalizedDraftConfig({
+        websiteQrOverride: compressedBase64,
+      });
+      const res = await onSaveSiteConfig(nextConfig);
+      const approxKb = Math.max(1, Math.round((compressedBase64.length * 0.75) / 1024));
+      if (res.ok) {
+        setSettingsFeedback({
+          type: 'success',
+          text: `Website QR photo compressed (${approxKb} KB JPEG) and saved live!`,
+        });
+      } else {
+        setSettingsFeedback({
+          type: 'error',
+          text:
+            res.error ||
+            'Website QR photo compressed locally, but could not save to Firestore. Tap Save Platform Settings to retry.',
+        });
+      }
+    } catch (err) {
+      setSettingsFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not process the selected Website QR photo.',
+      });
+    } finally {
+      setUploadingWebsiteQr(false);
+    }
+  };
+
+  const handleClearWebsiteQrImage = async () => {
+    if (uploadingQr || uploadingWebsiteQr || savingSettings) return;
+    setDraftWebsiteQrUrl('');
+    setSavingSettings(true);
+    setSettingsFeedback(null);
+    try {
+      const res = await onSaveSiteConfig(
+        buildNormalizedDraftConfig({ websiteQrOverride: '' })
+      );
+      if (res.ok) {
+        setSettingsFeedback({
+          type: 'success',
+          text: 'Custom Website QR removed. App will auto-generate a scannable QR from Official Website Link.',
+        });
+      } else {
+        setSettingsFeedback({
+          type: 'error',
+          text: res.error || 'Could not clear Website QR in Firestore. Please retry.',
+        });
+      }
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
   const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (savingSettings || uploadingQr) return;
+    if (savingSettings || uploadingQr || uploadingWebsiteQr) return;
     setSettingsFeedback(null);
     const cleanedUpi = draftUpiId.trim() || 'ashoksurajgame.pay@okaxis';
     if (!cleanedUpi.includes('@')) {
@@ -615,6 +881,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setSettingsFeedback({
         type: 'error',
         text: 'Please enter a valid HTTPS image URL or choose a QR photo from your gallery.',
+      });
+      return;
+    }
+
+    const rawWhatsappInput = draftSupportWhatsapp.trim();
+    if (rawWhatsappInput && !sanitizeSupportWhatsapp(rawWhatsappInput)) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Please enter a valid WhatsApp number (e.g. 9571157445) or wa.me link.',
+      });
+      return;
+    }
+
+    const rawTelegramInput = draftSupportTelegram.trim();
+    if (rawTelegramInput && !sanitizeSupportTelegramUrl(rawTelegramInput)) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Please enter a valid Telegram link (e.g. https://t.me/yourhandle or @yourhandle).',
+      });
+      return;
+    }
+
+    const rawWebsiteInput = draftWebsiteUrl.trim();
+    if (rawWebsiteInput && !sanitizeWebsiteUrl(rawWebsiteInput)) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Please enter a valid Official Website / App URL (e.g. https://ashok-suraj-game.vercel.app).',
+      });
+      return;
+    }
+
+    const rawWebsiteQrInput = draftWebsiteQrUrl.trim();
+    if (rawWebsiteQrInput && !sanitizeSafeQrImageUrl(rawWebsiteQrInput)) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Please enter a valid HTTPS Website QR image URL or upload a QR photo.',
       });
       return;
     }
@@ -710,13 +1012,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           {/* Admin Section Tabs */}
-          <div className="mt-3 grid grid-cols-5 gap-1">
+          <div className="mt-3 grid grid-cols-6 gap-1">
             {(
               [
                 { id: 'overview', label: 'Overview', icon: LayoutDashboard },
                 { id: 'control', label: 'Result', icon: Sliders },
                 { id: 'users', label: 'Users', icon: Users },
                 { id: 'requests', label: 'Requests', icon: Wallet },
+                { id: 'support', label: 'Support', icon: Headphones },
                 { id: 'settings', label: 'Settings', icon: Settings },
               ] as { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
             ).map((tab) => {
@@ -727,19 +1030,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`relative py-2 px-1 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+                  className={`relative py-2 px-0.5 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
                     active
                       ? 'bg-[#E52B2B] text-white shadow-sm'
                       : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white'
                   }`}
                 >
                   <Icon className="w-4 h-4" />
-                  <span className="text-[10px] font-bold leading-none whitespace-nowrap">
+                  <span className="text-[9.5px] font-bold leading-none whitespace-nowrap">
                     {tab.label}
                   </span>
                   {tab.id === 'requests' && totalPendingRequests > 0 && (
                     <span className="absolute -top-1 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono-num text-[9px] font-black flex items-center justify-center">
                       {totalPendingRequests}
+                    </span>
+                  )}
+                  {tab.id === 'support' && totalUnreadSupportCount > 0 && (
+                    <span className="absolute -top-1 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white ring-1 ring-white/90 font-mono-num text-[9px] font-black flex items-center justify-center">
+                      {totalUnreadSupportCount > 99 ? '99+' : totalUnreadSupportCount}
                     </span>
                   )}
                 </button>
@@ -1600,7 +1908,234 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
 
-        {/* TAB 5: SETTINGS */}
+        {/* TAB 5: CUSTOMER SUPPORT CHAT */}
+        {activeTab === 'support' && (
+          <div className="p-3.5 space-y-3">
+            {!activeSupportThread ? (
+              <>
+                <div className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <div className="w-8 h-8 rounded-xl bg-red-50 text-[#E52B2B] flex items-center justify-center">
+                        <Headphones className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-xs font-extrabold text-slate-900">
+                          Player Support Inbox
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {supportThreads.length} conversation
+                          {supportThreads.length === 1 ? '' : 's'} · {totalUnreadSupportCount} unread
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={supportSearch}
+                      onChange={(e) => setSupportSearch(e.target.value)}
+                      placeholder="Search by mobile, UID, nickname, or message..."
+                      className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-400"
+                    />
+                  </div>
+                </div>
+
+                {filteredSupportThreads.length === 0 ? (
+                  <div className="bg-white rounded-2xl p-10 text-center border border-slate-100 space-y-2">
+                    <Headphones className="w-8 h-8 text-slate-300 mx-auto" />
+                    <div className="text-xs font-bold text-slate-600">
+                      {supportThreads.length === 0
+                        ? 'No support messages yet.'
+                        : 'No matching conversations found.'}
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Messages sent by players via the Support icon will appear here in real time.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {filteredSupportThreads.map((thread) => (
+                      <button
+                        key={thread.userMobile}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSupportMobile(thread.userMobile);
+                          setSupportReplyError(null);
+                          if (thread.unreadCount > 0) {
+                            onMarkSupportThreadRead(thread.userMobile);
+                          }
+                        }}
+                        className={`w-full bg-white rounded-2xl p-3.5 border text-left shadow-xs hover:border-red-200 transition cursor-pointer flex items-start gap-3 ${
+                          thread.unreadCount > 0
+                            ? 'border-red-200 bg-red-50/20'
+                            : 'border-slate-100'
+                        }`}
+                      >
+                        <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#F95959] to-[#CC1F28] text-white font-black text-sm flex items-center justify-center shrink-0">
+                          {thread.userNickname.charAt(0).toUpperCase()}
+                        </div>
+
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-extrabold text-slate-900 truncate">
+                              {thread.userNickname}
+                            </span>
+                            <span className="text-[10px] font-semibold text-slate-400 shrink-0">
+                              {new Date(thread.lastMessage.createdAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          </div>
+
+                          <div className="mt-0.5 flex items-center gap-2 flex-wrap text-[10.5px]">
+                            <span className="font-mono-num font-bold text-slate-600">
+                              +91 {thread.userMobile}
+                            </span>
+                            <span className="font-mono-num text-slate-400">
+                              UID {thread.userUid}
+                            </span>
+                            <span className="font-mono-num font-extrabold text-emerald-600">
+                              {formatINR(thread.balance)}
+                            </span>
+                          </div>
+
+                          <div className="mt-1.5 flex items-center justify-between gap-2">
+                            <p className="text-[11px] text-slate-500 truncate">
+                              {thread.lastMessage.sender === 'admin' ? (
+                                <span className="font-bold text-slate-700">You: </span>
+                              ) : null}
+                              {thread.lastMessage.text}
+                            </p>
+                            {thread.unreadCount > 0 ? (
+                              <span className="shrink-0 min-w-[20px] h-5 px-1.5 rounded-full bg-red-500 text-white font-mono-num text-[10px] font-black flex items-center justify-center">
+                                {thread.unreadCount}
+                              </span>
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-300 shrink-0" />
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="bg-white rounded-2xl border border-slate-100 shadow-xs overflow-hidden flex flex-col min-h-[480px] max-h-[72vh]">
+                {/* Active Thread Header */}
+                <div className="px-3.5 py-3 bg-[#181B24] text-white flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSupportMobile(null);
+                        setSupportReplyDraft('');
+                        setSupportReplyError(null);
+                      }}
+                      className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer shrink-0"
+                      aria-label="Back to Support Inbox"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                    </button>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold truncate">
+                        {activeSupportThread.userNickname}
+                      </div>
+                      <div className="font-mono-num text-[10.5px] text-slate-300 truncate">
+                        +91 {activeSupportThread.userMobile} · UID {activeSupportThread.userUid}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <div className="text-[9.5px] text-slate-400 font-semibold">Balance</div>
+                    <div className="font-mono-num text-xs font-black text-emerald-400">
+                      {formatINR(activeSupportThread.balance)}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Chat Messages */}
+                <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 bg-[#F5F6FA]">
+                  {activeSupportThread.messages.map((msg) => {
+                    const isAdmin = msg.sender === 'admin';
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex ${isAdmin ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 shadow-xs ${
+                            isAdmin
+                              ? 'bg-[#181B24] text-white rounded-br-md'
+                              : 'bg-white border border-slate-200/80 text-slate-800 rounded-bl-md'
+                          }`}
+                        >
+                          <div
+                            className={`text-[9.5px] font-extrabold mb-0.5 ${
+                              isAdmin ? 'text-amber-300' : 'text-[#E52B2B]'
+                            }`}
+                          >
+                            {isAdmin ? 'Admin Support' : activeSupportThread.userNickname}
+                          </div>
+                          <p className="text-xs leading-relaxed whitespace-pre-wrap break-words">
+                            {msg.text}
+                          </p>
+                          <div
+                            className={`mt-1 text-[9.5px] text-right ${
+                              isAdmin ? 'text-slate-400' : 'text-slate-400'
+                            }`}
+                          >
+                            {new Date(msg.createdAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div ref={supportChatEndRef} />
+                </div>
+
+                {/* Reply Composer */}
+                <div className="p-3 bg-white border-t border-slate-100 shrink-0 space-y-2">
+                  {supportReplyError && (
+                    <div className="flex items-start gap-1.5 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{supportReplyError}</span>
+                    </div>
+                  )}
+
+                  <form onSubmit={handleSendAdminSupportReply} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={supportReplyDraft}
+                      onChange={(e) => setSupportReplyDraft(e.target.value)}
+                      maxLength={800}
+                      placeholder="Type instant reply to player..."
+                      className="flex-1 h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!supportReplyDraft.trim() || sendingSupportReply}
+                      className="h-10 px-4 rounded-xl bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 disabled:opacity-45 active:scale-95 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:cursor-not-allowed shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{sendingSupportReply ? '...' : 'Reply'}</span>
+                    </button>
+                  </form>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 6: SETTINGS */}
         {activeTab === 'settings' && (
           <div className="p-3.5">
             <form
@@ -1773,6 +2308,160 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     }
                     className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
                   />
+                </div>
+              </div>
+
+              {/* Customer Support Contact Settings */}
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <Headphones className="w-3.5 h-3.5 text-[#E52B2B]" />
+                  <span>Customer Support Contacts</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Support WhatsApp Number
+                  </label>
+                  <input
+                    type="text"
+                    value={draftSupportWhatsapp}
+                    onChange={(e) => setDraftSupportWhatsapp(e.target.value)}
+                    placeholder="e.g. 9571157445 (leave blank to hide)"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                  <p className="text-[10.5px] text-slate-400 mt-1">
+                    10-digit India number or full international digits / wa.me link.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Support Telegram Link
+                  </label>
+                  <input
+                    type="text"
+                    value={draftSupportTelegram}
+                    onChange={(e) => setDraftSupportTelegram(e.target.value)}
+                    placeholder="e.g. https://t.me/yourchannel or @yourhandle"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-semibold text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                  <p className="text-[10.5px] text-slate-400 mt-1">
+                    Optional — Leave blank to hide Telegram button in Support modal.
+                  </p>
+                </div>
+              </div>
+
+              {/* Website & Share QR Settings */}
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <QrCode className="w-3.5 h-3.5 text-[#E52B2B]" />
+                  <span>Website &amp; Share QR Settings</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Official Website / App Link
+                  </label>
+                  <input
+                    type="text"
+                    value={draftWebsiteUrl}
+                    onChange={(e) => setDraftWebsiteUrl(e.target.value)}
+                    placeholder="https://ashok-suraj-game.vercel.app"
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-semibold text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Website QR Code Image URL (Optional)
+                  </label>
+
+                  <input
+                    ref={websiteQrFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleWebsiteQrFileChange}
+                    className="hidden"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingWebsiteQr || uploadingQr || savingSettings}
+                      onClick={() => websiteQrFileInputRef.current?.click()}
+                      className="flex-1 h-10 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-[0.98]"
+                    >
+                      <ImagePlus className="w-4 h-4 text-amber-300" />
+                      <span>
+                        {uploadingWebsiteQr
+                          ? 'Compressing & Saving...'
+                          : 'Upload Website QR Photo'}
+                      </span>
+                    </button>
+
+                    {draftWebsiteQrUrl.trim() && (
+                      <button
+                        type="button"
+                        disabled={uploadingWebsiteQr || uploadingQr || savingSettings}
+                        onClick={handleClearWebsiteQrImage}
+                        className="h-10 px-3 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 text-xs font-extrabold inline-flex items-center gap-1 transition cursor-pointer shrink-0 disabled:opacity-50"
+                        title="Remove custom Website QR and use auto-generated QR"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <input
+                    type="text"
+                    value={
+                      draftWebsiteQrUrl.startsWith('data:image/')
+                        ? ''
+                        : draftWebsiteQrUrl
+                    }
+                    onChange={(e) => setDraftWebsiteQrUrl(e.target.value)}
+                    placeholder={
+                      draftWebsiteQrUrl.startsWith('data:image/')
+                        ? 'Uploaded Website QR active (or paste HTTPS URL to replace)'
+                        : 'Or paste .png/.jpg QR URL (leave blank for auto-generated QR)'
+                    }
+                    className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                  />
+
+                  {/* Live Website QR Code Preview */}
+                  <div className="flex items-center gap-3 p-3 rounded-xl bg-[#F8F9FC] border border-slate-200">
+                    {previewWebsiteQrSrc ? (
+                      <img
+                        src={previewWebsiteQrSrc}
+                        alt="Live Website QR Preview"
+                        onError={
+                          previewWebsiteIsCustom
+                            ? handlePreviewWebsiteQrError
+                            : undefined
+                        }
+                        className="w-20 h-20 rounded-lg object-contain bg-white border border-slate-200 p-1 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-20 h-20 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-[10px] font-bold text-slate-400 shrink-0">
+                        Loading...
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-extrabold text-emerald-700">
+                        {previewWebsiteIsCustom
+                          ? draftWebsiteQrUrl.startsWith('data:image/')
+                            ? 'Custom Website QR Photo Active'
+                            : 'Custom Website QR URL Active'
+                          : 'Auto-Generated Website QR Preview'}
+                      </div>
+                      <div className="font-mono-num text-[10.5px] text-slate-600 truncate mt-0.5">
+                        {previewWebsiteUrl}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-1">
+                        Players can scan, copy, or download this QR in Promotion &amp; Account.
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
 

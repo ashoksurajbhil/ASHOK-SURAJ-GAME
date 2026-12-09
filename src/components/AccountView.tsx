@@ -16,6 +16,8 @@ import {
   EyeOff,
   AlertCircle,
   CheckCircle2,
+  Headphones,
+  QrCode,
 } from 'lucide-react';
 import { UserAccount, UserBet, UserSettings } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
@@ -34,6 +36,8 @@ interface AccountViewProps {
   }) => Promise<{ ok: boolean; error?: string }>;
   onCopy: (text: string, label: string) => void;
   onOpenRules: () => void;
+  onOpenSupport: () => void;
+  onOpenWebsiteQr: () => void;
   onOpenAdminPanel: () => void;
   onLogout: () => void;
 }
@@ -47,6 +51,8 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onChangePassword,
   onCopy,
   onOpenRules,
+  onOpenSupport,
+  onOpenWebsiteQr,
   onOpenAdminPanel,
   onLogout,
 }) => {
@@ -229,6 +235,33 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
       {/* Settings List */}
       <div className="px-3.5 -mt-6 space-y-3.5">
+        {/* Customer Support / Help Center Card */}
+        <button
+          type="button"
+          onClick={onOpenSupport}
+          className="w-full bg-white rounded-2xl shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100 px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 active:scale-[0.99] transition text-left cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#F95959] to-[#E52B2B] text-white flex items-center justify-center shadow-xs shrink-0">
+              <Headphones className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-extrabold text-slate-900">
+                  Customer Support / Help Center
+                </span>
+                <span className="text-[9.5px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                  24/7 Live
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                Live in-app chat, WhatsApp &amp; Telegram support
+              </div>
+            </div>
+          </div>
+          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+        </button>
+
         <div className="bg-white rounded-2xl shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100 divide-y divide-slate-100 overflow-hidden">
           {/* Sound Toggle */}
           <div className="px-4 py-3.5 flex items-center justify-between">
@@ -460,6 +493,28 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </form>
             )}
           </div>
+
+          {/* Website QR Code Button */}
+          <button
+            type="button"
+            onClick={onOpenWebsiteQr}
+            className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 transition text-left cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-50 text-[#E52B2B] flex items-center justify-center">
+                <QrCode className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  Website QR Code
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Scan, download, or share official app QR
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-400" />
+          </button>
 
           {/* Rules Link */}
           <button

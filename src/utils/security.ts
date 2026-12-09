@@ -233,3 +233,103 @@ export function sanitizeSafeQrImageUrl(raw?: string | null): string {
   return '';
 }
 
+// ============================================================================
+// SAFE CUSTOMER SUPPORT CONTACT URL SANITIZERS (WHATSAPP & TELEGRAM)
+// ============================================================================
+export function sanitizeSupportWhatsapp(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Allow direct wa.me / api.whatsapp.com HTTPS links or clean numeric phone numbers
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        (parsed.hostname === 'wa.me' ||
+          parsed.hostname.endsWith('.whatsapp.com') ||
+          parsed.hostname === 'whatsapp.com')
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return '';
+  return digits;
+}
+
+export function buildWhatsAppSupportUrl(
+  rawWhatsapp?: string | null,
+  prefillMessage?: string
+): string {
+  const sanitized = sanitizeSupportWhatsapp(rawWhatsapp);
+  if (!sanitized) return '';
+  if (/^https?:\/\//i.test(sanitized)) {
+    return sanitized;
+  }
+  const fullDigits = sanitized.length === 10 ? `91${sanitized}` : sanitized;
+  const base = `https://wa.me/${fullDigits}`;
+  if (prefillMessage && prefillMessage.trim()) {
+    return `${base}?text=${encodeURIComponent(prefillMessage.trim())}`;
+  }
+  return base;
+}
+
+export function sanitizeSupportTelegramUrl(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Support `@username` shorthand
+  if (trimmed.startsWith('@')) {
+    const handle = trimmed.slice(1).trim();
+    if (/^[a-zA-Z0-9_]{3,64}$/.test(handle)) {
+      return `https://t.me/${handle}`;
+    }
+    return '';
+  }
+
+  // Support `t.me/...` without scheme
+  const candidate = /^(t\.me|telegram\.me|telegram\.dog)\//i.test(trimmed)
+    ? `https://${trimmed}`
+    : trimmed;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Allow plain Telegram handle without @ if alphanumeric/underscore
+    if (/^[a-zA-Z0-9_]{4,64}$/.test(trimmed)) {
+      return `https://t.me/${trimmed}`;
+    }
+  }
+  return '';
+}
+
+export function sanitizeWebsiteUrl(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.hostname.includes('.')
+    ) {
+      return parsed.toString().replace(/\/$/, '');
+    }
+  } catch {
+    // Invalid URL
+  }
+  return '';
+}
+
+
+

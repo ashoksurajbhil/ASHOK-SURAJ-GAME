@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { CheckCircle2, Info, RefreshCw, WifiOff } from 'lucide-react';
+import { CheckCircle2, Headphones, Info, RefreshCw, WifiOff } from 'lucide-react';
 import {
   BetSelection,
   ForcedResultsMap,
@@ -11,6 +11,7 @@ import {
   ResultPopupData,
   RoundResult,
   SiteConfig,
+  SupportMessage,
   UserAccount,
   UserBet,
   UserSettings,
@@ -53,15 +54,18 @@ import {
   ensureConfiguredAdminRoleInFirestore,
   getAuthoritativeServerNowMs,
   loginUserFromFirestore,
+  markSupportMessagesReadInFirestore,
   placeBetInFirestore,
   processPaymentRequestInFirestore,
   registerUserInFirestore,
   rollRoundAndSettleInFirestore,
   saveGlobalSettingsInFirestore,
+  sendSupportMessageInFirestore,
   setPeriodPresetInFirestore,
   settleOverduePendingBetsInFirestore,
   submitPaymentRequestInFirestore,
   subscribeToAdminPresets,
+  subscribeToAllSupportMessages,
   subscribeToBets,
   subscribeToGameState,
   subscribeToLevel2Referrals,
@@ -75,6 +79,7 @@ import {
   subscribeToUserBets,
   subscribeToUserReferrals,
   subscribeToUsers,
+  subscribeToUserSupportMessages,
   subscribeToUserTransactions,
   toggleUserBlockedInFirestore,
   updateUserNicknameInFirestore,
@@ -90,6 +95,8 @@ import { HistorySection } from './components/HistorySection';
 import { BetSlipModal } from './components/BetSlipModal';
 import { ResultModal } from './components/ResultModal';
 import { HowToPlayModal } from './components/HowToPlayModal';
+import { CustomerSupportModal } from './components/CustomerSupportModal';
+import { WebsiteQrModal } from './components/WebsiteQrModal';
 import {
   DepositWithdrawModal,
   PaymentSubmitPayload,
@@ -196,6 +203,7 @@ export default function App() {
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequest[]>([]);
   const [pendingPaymentRequests, setPendingPaymentRequests] = useState<PaymentRequest[]>([]);
+  const [supportMessages, setSupportMessages] = useState<SupportMessage[]>([]);
   const [activeUserRole, setActiveUserRole] = useState<'admin' | 'user' | null>(null);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
 
@@ -208,6 +216,8 @@ export default function App() {
   const [betSelection, setBetSelection] = useState<BetSelection | null>(null);
   const [betSubmitting, setBetSubmitting] = useState<boolean>(false);
   const [howToPlayOpen, setHowToPlayOpen] = useState<boolean>(false);
+  const [supportModalOpen, setSupportModalOpen] = useState<boolean>(false);
+  const [websiteQrModalOpen, setWebsiteQrModalOpen] = useState<boolean>(false);
   const [walletModalMode, setWalletModalMode] = useState<'deposit' | 'withdraw' | null>(null);
   const [resultPopup, setResultPopup] = useState<ResultPopupData | null>(null);
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
@@ -250,6 +260,9 @@ export default function App() {
 
   const usersRef = useRef<UserAccount[]>(users);
   usersRef.current = users;
+
+  const supportMessagesRef = useRef<SupportMessage[]>(supportMessages);
+  supportMessagesRef.current = supportMessages;
 
   const rollingPeriodsRef = useRef<Set<string>>(new Set());
 
@@ -781,6 +794,18 @@ export default function App() {
             handleSnapshotError
           )
         );
+
+        unsubs.push(
+          subscribeToAllSupportMessages(
+            (msgs) => {
+              markLiveReadSucceeded();
+              setSupportMessages(msgs);
+            },
+            () => {
+              // Suppress transient support_messages permission errors until rules are published
+            }
+          )
+        );
       } else if (session.currentUserMobile) {
         setPendingPaymentRequests([]);
         unsubs.push(
@@ -803,6 +828,19 @@ export default function App() {
               setPaymentRequests(reqs);
             },
             handleSnapshotError
+          )
+        );
+
+        unsubs.push(
+          subscribeToUserSupportMessages(
+            session.currentUserMobile,
+            (msgs) => {
+              markLiveReadSucceeded();
+              setSupportMessages(msgs);
+            },
+            () => {
+              // Suppress transient support_messages permission errors
+            }
           )
         );
       }
@@ -1512,8 +1550,11 @@ export default function App() {
     setTransactions([]);
     setPaymentRequests([]);
     setPendingPaymentRequests([]);
+    setSupportMessages([]);
     setConnectionStatus('online');
     setAdminViewOpen(false);
+    setSupportModalOpen(false);
+    setWebsiteQrModalOpen(false);
     setBetSelection(null);
     setResultPopup(null);
     setWalletModalMode(null);
@@ -2135,6 +2176,96 @@ export default function App() {
     [showToast]
   );
 
+  // ============================================================================
+  // CUSTOMER SUPPORT CHAT HANDLERS (PLAYER & ADMIN)
+  // ============================================================================
+  const handleSendUserSupportMessage = useCallback(
+    async (text: string): Promise<{ ok: boolean; error?: string }> => {
+      const rawMobile = currentUserMobileRef.current;
+      if (!rawMobile) {
+        return { ok: false, error: 'Your session has expired. Please log in again.' };
+      }
+      const cleanMobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
+      const liveUser = usersRef.current.find((u) => u.mobile === cleanMobile);
+      const payload = {
+        userMobile: cleanMobile,
+        userUid: liveUser?.uid || cleanMobile.slice(-6),
+        userNickname: liveUser?.nickname || `Player_${cleanMobile.slice(-4)}`,
+        sender: 'user' as const,
+        text,
+      };
+      let res = await sendSupportMessageInFirestore(payload);
+      if (!res.ok) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          res = await sendSupportMessageInFirestore(payload);
+        }
+      }
+      if (res.ok) {
+        soundEngine.playClick();
+      }
+      return { ok: res.ok, error: res.error };
+    },
+    [reauthenticateActiveSession]
+  );
+
+  const handleMarkSupportThreadRead = useCallback((userMobile: string) => {
+    const cleanMobile = userMobile.replace(/\D/g, '').slice(-10) || userMobile;
+    const unreadIds = supportMessagesRef.current
+      .filter(
+        (m) => m.userMobile === cleanMobile && m.sender === 'user' && !m.readByAdmin
+      )
+      .map((m) => m.id);
+    if (unreadIds.length === 0) return;
+
+    const unreadSet = new Set(unreadIds);
+    setSupportMessages((prev) =>
+      prev.map((m) => (unreadSet.has(m.id) ? { ...m, readByAdmin: true } : m))
+    );
+    void markSupportMessagesReadInFirestore(unreadIds);
+  }, []);
+
+  const handleAdminReplySupport = useCallback(
+    async (params: {
+      userMobile: string;
+      userUid: string;
+      userNickname: string;
+      text: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const adminMobile = getVerifiedAdminMobile();
+      if (!adminMobile) {
+        return { ok: false, error: 'Unauthorized: verified Admin privileges required.' };
+      }
+      const payload = {
+        userMobile: params.userMobile,
+        userUid: params.userUid,
+        userNickname: params.userNickname,
+        sender: 'admin' as const,
+        text: params.text,
+      };
+      let res = await sendSupportMessageInFirestore(payload);
+      if (!res.ok) {
+        const reauthed = await reauthenticateActiveSession();
+        if (reauthed) {
+          res = await sendSupportMessageInFirestore(payload);
+        }
+      }
+      if (res.ok) {
+        handleMarkSupportThreadRead(params.userMobile);
+        soundEngine.playBetConfirm();
+      } else if (res.error) {
+        showToast(res.error, 'info');
+      }
+      return { ok: res.ok, error: res.error };
+    },
+    [
+      getVerifiedAdminMobile,
+      reauthenticateActiveSession,
+      handleMarkSupportThreadRead,
+      showToast,
+    ]
+  );
+
   const handleCopy = useCallback(
     (text: string, label: string) => {
       if (navigator.clipboard) {
@@ -2174,6 +2305,14 @@ export default function App() {
         ? mergedPaymentRequests.filter((r) => r.userId === currentUser.mobile)
         : [],
     [mergedPaymentRequests, currentUser]
+  );
+
+  const currentUserSupportMessages = useMemo(
+    () =>
+      currentUser
+        ? supportMessages.filter((m) => m.userMobile === currentUser.mobile)
+        : [],
+    [supportMessages, currentUser]
   );
 
   const activeRoundBets = useMemo(
@@ -2274,6 +2413,7 @@ export default function App() {
           users={users}
           allBets={allBets}
           paymentRequests={mergedPaymentRequests}
+          supportMessages={supportMessages}
           siteConfig={siteConfig}
           forcedResults={forcedResults}
           periodPresets={periodPresets}
@@ -2288,6 +2428,8 @@ export default function App() {
           onProcessRequest={handleProcessRequest}
           onSaveSiteConfig={handleSaveSiteConfig}
           onChangeAdminPassword={handleChangeAdminPassword}
+          onAdminReplySupport={handleAdminReplySupport}
+          onMarkSupportThreadRead={handleMarkSupportThreadRead}
         />
       </>
     );
@@ -2487,6 +2629,7 @@ export default function App() {
             currentUser={currentUser}
             allUsers={promotionUsers}
             allBets={promotionBets}
+            siteConfig={siteConfig}
             onClaimCommission={handleClaimCommission}
             onCopy={handleCopy}
           />
@@ -2522,10 +2665,36 @@ export default function App() {
             onChangePassword={handleChangeUserPassword}
             onCopy={handleCopy}
             onOpenRules={() => setHowToPlayOpen(true)}
+            onOpenSupport={() => {
+              soundEngine.playClick();
+              setSupportModalOpen(true);
+            }}
+            onOpenWebsiteQr={() => {
+              soundEngine.playClick();
+              setWebsiteQrModalOpen(true);
+            }}
             onOpenAdminPanel={handleOpenAdminPanel}
             onLogout={handleLogout}
           />
         )}
+
+        {/* Sleek Floating Support Team Button above BottomNav */}
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 w-full max-w-md z-40 pointer-events-none">
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.playClick();
+              setSupportModalOpen(true);
+            }}
+            aria-label="Open Support Team"
+            className="pointer-events-auto absolute bottom-0 right-4 flex items-center gap-1.5 pl-3 pr-3.5 py-2 rounded-full bg-gradient-to-r from-[#DF2626] to-[#F95959] text-white shadow-[0_6px_18px_rgba(229,43,43,0.42)] border-2 border-white hover:brightness-105 active:scale-95 transition cursor-pointer"
+          >
+            <Headphones className="w-4 h-4 shrink-0" />
+            <span className="text-[11px] font-extrabold tracking-tight leading-none">
+              Support
+            </span>
+          </button>
+        </div>
 
         {/* Fixed 5-Tab Bottom Navigation Bar */}
         <BottomNav
@@ -2577,6 +2746,24 @@ export default function App() {
           isOpen={howToPlayOpen}
           language={session.preferences.language}
           onClose={() => setHowToPlayOpen(false)}
+        />
+
+        {/* Customer Support Team Live Chat & Direct Contact Modal */}
+        <CustomerSupportModal
+          isOpen={supportModalOpen}
+          currentUser={currentUser}
+          siteConfig={siteConfig}
+          messages={currentUserSupportMessages}
+          onClose={() => setSupportModalOpen(false)}
+          onSendMessage={handleSendUserSupportMessage}
+        />
+
+        {/* Official Website / App QR Code Modal */}
+        <WebsiteQrModal
+          isOpen={websiteQrModalOpen}
+          siteConfig={siteConfig}
+          onClose={() => setWebsiteQrModalOpen(false)}
+          onCopy={handleCopy}
         />
 
         {/* Deposit / Withdraw Request Modal */}

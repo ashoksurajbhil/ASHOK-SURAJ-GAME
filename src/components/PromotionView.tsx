@@ -7,19 +7,24 @@ import {
   TrendingUp,
   ArrowRightLeft,
   Coins,
+  QrCode,
+  Download,
+  Globe,
 } from 'lucide-react';
-import { UserAccount, UserBet } from '../types/game';
+import { SiteConfig, UserAccount, UserBet } from '../types/game';
 import {
   formatINR,
   REFERRAL_COMMISSION_RATE,
   REFERRAL_SIGNUP_BONUS,
   roundCurrency,
 } from '../utils/gameLogic';
+import { triggerQrDownload, useWebsiteQrCode } from './WebsiteQrModal';
 
 interface PromotionViewProps {
   currentUser: UserAccount;
   allUsers: UserAccount[];
   allBets: UserBet[];
+  siteConfig: SiteConfig;
   onClaimCommission: () => Promise<void> | void;
   onCopy: (text: string, label: string) => void;
 }
@@ -33,11 +38,44 @@ export const PromotionView: React.FC<PromotionViewProps> = ({
   currentUser,
   allUsers,
   allBets,
+  siteConfig,
   onClaimCommission,
   onCopy,
 }) => {
   const [claiming, setClaiming] = useState(false);
   const claimLockRef = useRef(false);
+
+  const brandName = siteConfig.siteName?.trim() || 'ASHOK SURAJ GAME';
+  const {
+    resolvedUrl: websiteUrl,
+    qrImageSrc: websiteQrSrc,
+    autoQrDataUrl: websiteAutoQr,
+    isCustomQr: isCustomWebsiteQr,
+    handleCustomImageError: handleWebsiteQrError,
+  } = useWebsiteQrCode(siteConfig.websiteUrl, siteConfig.websiteQrUrl);
+
+  const handleDownloadWebsiteQr = () => {
+    const ok = triggerQrDownload(websiteQrSrc, websiteAutoQr, brandName);
+    if (!ok) {
+      onCopy(websiteUrl, 'Website link');
+    }
+  };
+
+  const handleShareWebsiteQr = async () => {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: brandName,
+          text: `Scan or open ${brandName} with invite code ${currentUser.inviteCode}:`,
+          url: websiteUrl,
+        });
+        return;
+      } catch {
+        return;
+      }
+    }
+    onCopy(websiteUrl, 'Website link');
+  };
 
   const inviteLink = `${
     typeof window !== 'undefined' ? window.location.origin : 'https://ashoksurajgame.app'
@@ -219,6 +257,74 @@ export const PromotionView: React.FC<PromotionViewProps> = ({
             >
               <Copy className="w-3.5 h-3.5 text-red-500" />
               <span>Copy</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Scan Website / App QR Code Card */}
+        <div className="bg-white rounded-2xl p-4 shadow-[0_4px_16px_rgba(0,0,0,0.04)] border border-slate-100 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-red-50 text-[#E52B2B] flex items-center justify-center shrink-0">
+                <QrCode className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-xs font-extrabold text-slate-900 truncate">
+                  Scan Website / App QR Code
+                </h2>
+                <div className="text-[10.5px] text-slate-400 truncate">
+                  Show on screen for friends to scan &amp; join
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col items-center bg-[#F8F9FC] rounded-2xl p-4 border border-slate-100">
+            <div className="bg-white p-2.5 rounded-2xl border border-slate-200 shadow-xs">
+              {websiteQrSrc ? (
+                <img
+                  src={websiteQrSrc}
+                  alt={`${brandName} Website QR Code`}
+                  onError={isCustomWebsiteQr ? handleWebsiteQrError : undefined}
+                  className="w-44 h-44 object-contain rounded-lg"
+                />
+              ) : (
+                <div className="w-44 h-44 rounded-lg bg-slate-100 flex items-center justify-center text-xs font-semibold text-slate-400">
+                  Generating QR...
+                </div>
+              )}
+            </div>
+
+            <div className="mt-2.5 inline-flex items-center gap-1.5 text-[11px] font-mono-num font-bold text-slate-600 max-w-full">
+              <Globe className="w-3.5 h-3.5 text-[#E52B2B] shrink-0" />
+              <span className="truncate">{websiteUrl}</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => onCopy(websiteUrl, 'Website link')}
+              className="h-9 px-2 rounded-xl bg-[#F5F6FA] hover:bg-slate-100 border border-slate-200/80 text-[11px] font-extrabold text-slate-700 inline-flex items-center justify-center gap-1 transition cursor-pointer active:scale-95"
+            >
+              <Copy className="w-3.5 h-3.5 text-[#E52B2B] shrink-0" />
+              <span>Copy Link</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadWebsiteQr}
+              className="h-9 px-2 rounded-xl bg-[#F5F6FA] hover:bg-slate-100 border border-slate-200/80 text-[11px] font-extrabold text-slate-700 inline-flex items-center justify-center gap-1 transition cursor-pointer active:scale-95"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span>Download</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleShareWebsiteQr()}
+              className="h-9 px-2 rounded-xl bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 text-white text-[11px] font-extrabold inline-flex items-center justify-center gap-1 shadow-xs transition cursor-pointer active:scale-95"
+            >
+              <Share2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Share</span>
             </button>
           </div>
         </div>
