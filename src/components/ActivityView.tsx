@@ -65,11 +65,13 @@ type OfferBannerId =
 
 interface OfferDetailData {
   id: OfferBannerId;
-  badge: string;
+  tag: string;
   title: string;
   subtitle: string;
-  highlight: string;
+  rewardPill: string;
+  pillVariant: 'gold' | 'light';
   gradient: string;
+  iconBg: string;
   icon: React.ReactNode;
   progressLabel: string;
   progressCurrent: number;
@@ -85,10 +87,20 @@ interface OfferDetailData {
 const VIP_TIERS = [
   { level: 'VIP 1', wagerReq: 10000, levelUpBonus: 68, monthlySalary: 188 },
   { level: 'VIP 2', wagerReq: 50000, levelUpBonus: 188, monthlySalary: 588 },
-  { level: 'VIP 3', wagerReq: 200000, levelUpBonus: 688, monthlySalary: 1888 },
-  { level: 'VIP 4', wagerReq: 500000, levelUpBonus: 1888, monthlySalary: 5888 },
-  { level: 'VIP 5', wagerReq: 1500000, levelUpBonus: 5888, monthlySalary: 15888 },
+  { level: 'VIP 3', wagerReq: 150000, levelUpBonus: 588, monthlySalary: 1288 },
+  { level: 'VIP 4', wagerReq: 400000, levelUpBonus: 1288, monthlySalary: 2888 },
+  { level: 'VIP 5', wagerReq: 1000000, levelUpBonus: 2888, monthlySalary: 6888 },
+  { level: 'VIP 6', wagerReq: 2500000, levelUpBonus: 5888, monthlySalary: 12888 },
+  { level: 'VIP 7', wagerReq: 6000000, levelUpBonus: 12888, monthlySalary: 25888 },
+  { level: 'VIP 8', wagerReq: 15000000, levelUpBonus: 28888, monthlySalary: 58888 },
 ] as const;
+
+function formatStreakList(streaks: number[]): string {
+  if (streaks.length === 0) return '5, 8, or 12';
+  if (streaks.length === 1) return String(streaks[0]);
+  if (streaks.length === 2) return `${streaks[0]} or ${streaks[1]}`;
+  return `${streaks.slice(0, -1).join(', ')}, or ${streaks[streaks.length - 1]}`;
+}
 
 export const ActivityView: React.FC<ActivityViewProps> = ({
   currentUser,
@@ -118,10 +130,6 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
   );
 
   const checkInRewards = promo.checkInRewards;
-  const totalCheckInWeek = useMemo(
-    () => checkInRewards.reduce((sum, val) => sum + val, 0),
-    [checkInRewards]
-  );
   const sortedFirstDepositSlabs = useMemo(
     () => [...promo.firstDepositSlabs].sort((a, b) => a.target - b.target),
     [promo.firstDepositSlabs]
@@ -146,6 +154,15 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     () => sortedWinStreakSlabs.reduce((max, s) => Math.max(max, s.reward), 0),
     [sortedWinStreakSlabs]
   );
+  const totalCommissionRate = useMemo(
+    () =>
+      roundCurrency(
+        (promo.levelCommissions[0] ?? 0) +
+          (promo.levelCommissions[1] ?? 0) +
+          (promo.levelCommissions[2] ?? 0)
+      ),
+    [promo.levelCommissions]
+  );
 
   const syncedNow = nowMs ?? getServerNowMs();
   const todayStr = getIstDateKey(syncedNow);
@@ -167,6 +184,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     ? 0
     : effectiveStreak;
   const nextReward = checkInRewards[nextDayIndex] ?? checkInRewards[0] ?? 18;
+  const day7Reward = checkInRewards[6] ?? 588;
 
   // Live IST bet stats + lifetime wager & best consecutive win streak
   const { todayBets, todayWins, todayWager, totalLifetimeWager, bestWinStreak } =
@@ -265,21 +283,23 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     VIP_TIERS.find((v) => totalLifetimeWager < v.wagerReq) ??
     VIP_TIERS[VIP_TIERS.length - 1];
 
-  // 8 Illustrated Activity Offer Banners with Slab Tables, Live Progress, and 7-8 Numbered Terms each
+  // 8 Professionally Styled & Aligned Executive Promotional Offer Banners
   const offerBanners: OfferDetailData[] = [
     {
       id: 'first_deposit',
-      badge: 'OFFER 1 • ONE-TIME WELCOME',
-      title: 'Extra First Deposit Bonus',
-      subtitle: `${sortedFirstDepositSlabs.length} reward tiers • Auto-credited upon approval`,
-      highlight: `Up to ₹${maxFirstDepositBonus.toLocaleString('en-IN')}`,
-      gradient: 'from-[#B91522] via-[#E52B2B] to-[#F97316]',
-      icon: <Gift className="w-5 h-5 text-amber-200" />,
+      tag: 'NEW MEMBER • ONE-TIME',
+      title: 'First Deposit Welcome Bonus',
+      subtitle: `Deposit once & unlock extra bonus up to ₹${maxFirstDepositBonus.toLocaleString('en-IN')}`,
+      rewardPill: `Up to ₹${maxFirstDepositBonus.toLocaleString('en-IN')}`,
+      pillVariant: 'gold',
+      gradient: 'from-[#8E0E1A] via-[#C61A26] to-[#E53935]',
+      iconBg: 'bg-amber-300/20 border-amber-200/35 text-amber-200',
+      icon: <Gift className="w-5 h-5" />,
       progressLabel: 'First Deposit Qualification Progress',
       progressCurrent: Math.min(userDeposited, nextDepositTarget),
       progressTarget: nextDepositTarget,
       progressText: currentUser.firstDepositBonusClaimed
-        ? 'First Deposit Bonus Claimed ✓'
+        ? 'Claimed ✓'
         : `₹${Math.min(userDeposited, nextDepositTarget).toLocaleString(
             'en-IN'
           )} / ₹${nextDepositTarget.toLocaleString('en-IN')}`,
@@ -290,16 +310,16 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         `${s.wagerMultiplier}x Wager`,
       ]),
       terms: [
-        `This Extra First Deposit Bonus is valid exclusively on a player's very first approved deposit on ${brandName}.`,
-        'Each registered mobile number, bank account, UPI ID, and device is eligible to claim this one-time reward only once.',
+        `Valid exclusively on a player's very first approved deposit on ${brandName}.`,
+        'Each registered mobile number, bank account, UPI ID, and device is eligible to claim this one-time welcome reward once.',
         'The highest qualifying bonus slab is automatically calculated and credited to your wallet immediately upon Admin deposit approval.',
         'A separate transaction entry labeled "Extra First Deposit Bonus" is recorded in your Wallet Ledger for full transparency.',
         'Bonus funds carry the specified wager turnover multiplier (default 1x) before withdrawal eligibility.',
-        'Splitting one deposit into multiple smaller transactions does not stack first-deposit slabs.',
-        'Any duplicate-account abuse or fraudulent UTR submissions will lead to immediate bonus forfeiture and account review.',
-        `${brandName} reserves the right to update slab tiers live via official platform settings.`,
+        'Splitting one deposit into multiple smaller transactions does not combine or stack first-deposit tiers.',
+        'Any duplicate-account abuse or invalid UTR submissions will result in immediate bonus forfeiture and account review.',
+        `${brandName} reserves the right to adjust promotional slab amounts live via official platform settings.`,
       ],
-      ctaLabel: 'Open First Deposit Slabs / Deposit',
+      ctaLabel: 'View First Deposit Slabs / Deposit',
       ctaAction: () => {
         setSelectedBannerId(null);
         if (onOpenFirstDepositModal) {
@@ -311,17 +331,23 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'daily_reload',
-      badge: 'OFFER 2 • EVERY RELOAD',
+      tag: `EVERY RECHARGE • ${promo.dailyReloadPercent}% EXTRA`,
       title: 'Daily Reload Deposit Bonus',
-      subtitle: `${promo.dailyReloadPercent}% extra bonus on every subsequent recharge`,
-      highlight: `Max ₹${promo.dailyReloadMax.toLocaleString('en-IN')}`,
-      gradient: 'from-[#047857] via-[#10B981] to-[#22C55E]',
-      icon: <Repeat className="w-5 h-5 text-emerald-100" />,
-      progressLabel: 'Total Approved Deposits',
+      subtitle: `Get ${promo.dailyReloadPercent}% instant bonus on every daily deposit`,
+      rewardPill: `Max ₹${promo.dailyReloadMax.toLocaleString('en-IN')}`,
+      pillVariant: 'light',
+      gradient: 'from-[#065F46] via-[#047857] to-[#059669]',
+      iconBg: 'bg-emerald-200/20 border-emerald-200/35 text-emerald-100',
+      icon: <Repeat className="w-5 h-5" />,
+      progressLabel: 'Cumulative Approved Deposits',
       progressCurrent: Math.min(userDeposited, 10000),
       progressTarget: 10000,
       progressText: `₹${userDeposited.toLocaleString('en-IN')} Deposited`,
-      tableHeaders: ['Deposit Example', `Reload Rate (${promo.dailyReloadPercent}%)`, 'Bonus Credited'],
+      tableHeaders: [
+        'Deposit Example',
+        `Reload (${promo.dailyReloadPercent}%)`,
+        'Bonus Credited',
+      ],
       tableRows: [500, 2000, 5000, 20000].map((amt) => {
         const calc = Math.min(
           promo.dailyReloadMax,
@@ -334,13 +360,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         ];
       }),
       terms: [
-        'Available automatically on every approved deposit made after your First Deposit Bonus has been claimed.',
-        `Each subsequent deposit earns ${promo.dailyReloadPercent}% instant bonus capped at ₹${promo.dailyReloadMax.toLocaleString('en-IN')} per transaction.`,
-        'Reload bonus is auto-calculated and credited simultaneously with your deposit principal when Admin approves the UTR.',
-        'All reload bonuses require a simple 1x wagering turnover on WinGo rounds before withdrawal.',
-        'Deposits must be submitted through the official in-app UPI ID or verified QR code.',
-        'Invalid, duplicate, or reversed UTR references are rejected and will not receive reload rewards.',
-        'Players can track every Daily Reload Bonus credit inside the Wallet -> History ledger.',
+        'Automatically active on every approved deposit made after your one-time First Deposit Welcome Bonus has been claimed.',
+        `Each qualifying recharge earns ${promo.dailyReloadPercent}% instant bonus capped at ₹${promo.dailyReloadMax.toLocaleString('en-IN')} per transaction.`,
+        'Reload bonus is auto-calculated and credited simultaneously with your deposit principal when Admin verifies the UTR.',
+        'All reload bonuses carry a simple 1x wagering turnover requirement on WinGo rounds before withdrawal.',
+        'Deposits must be completed using the official in-app UPI ID or verified payment QR code.',
+        'Invalid, duplicate, or reversed UTR references are rejected and do not earn reload rewards.',
+        'Every Daily Reload Bonus credit is logged separately inside your Wallet Ledger for clear tracking.',
+        'Platform fair-play policies apply to all reload bonus credits and associated gameplay.',
       ],
       ctaLabel: 'Deposit Now & Get Reload Bonus',
       ctaAction: () => {
@@ -350,12 +377,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'wager_rebate',
-      badge: 'OFFER 3 • DAILY CASHBACK',
-      title: 'Daily Wager Rebate',
-      subtitle: `Play WinGo daily across ${sortedWagerRebateSlabs.length} turnover tiers`,
-      highlight: `Up to ₹${maxWagerCashback.toLocaleString('en-IN')}`,
-      gradient: 'from-[#1D4ED8] via-[#2563EB] to-[#0EA5E9]',
-      icon: <Coins className="w-5 h-5 text-sky-100" />,
+      tag: 'DAILY CASHBACK • AUTO REBATE',
+      title: 'Daily Wager Turnover Rebate',
+      subtitle: 'Play WinGo daily & claim guaranteed turnover cashback',
+      rewardPill: `Up to ₹${maxWagerCashback.toLocaleString('en-IN')}`,
+      pillVariant: 'gold',
+      gradient: 'from-[#1E3A8A] via-[#1D4ED8] to-[#0284C7]',
+      iconBg: 'bg-sky-200/20 border-sky-200/35 text-sky-100',
+      icon: <Coins className="w-5 h-5" />,
       progressLabel: "Today's IST Wager Turnover",
       progressCurrent: Math.min(todayWager, nextRebateTarget),
       progressTarget: nextRebateTarget,
@@ -367,13 +396,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         '1x Wager',
       ]),
       terms: [
-        'Daily Wager Rebate counts all settled WinGo 30s, 1m, 3m, and 5m bets placed within a single IST calendar day (00:00–23:59 IST).',
-        'Both winning and losing settled tickets contribute 100% toward your daily turnover volume.',
-        'Cashback rewards are tiered according to the highest daily turnover slab achieved before midnight IST.',
-        'Opposite-side hedging on the same period (e.g., equal Red & Green bets to farm volume) is excluded from rebate eligibility.',
-        'Pending or unsettled bets at midnight count toward the day in which the ticket was created.',
-        'Rebate bonuses carry a standard 1x turnover requirement before withdrawal.',
-        'Live daily wager progress updates automatically in real time on this page.',
+        'Counts all settled WinGo 30s, 1m, 3m, and 5m wagers placed within a single IST calendar day (00:00–23:59 IST).',
+        'Both winning and losing settled tickets contribute 100% toward your daily turnover target.',
+        'Cashback rewards are tiered according to the highest turnover slab achieved before midnight IST.',
+        'Opposite-side hedging on the same period (e.g., equal Red & Green or Big & Small bets) is excluded from turnover volume.',
+        'Tickets created before midnight IST count toward that calendar day once officially settled.',
+        'Credited turnover rebate bonuses carry a standard 1x wagering requirement prior to withdrawal.',
+        'Live daily wager progress updates automatically in real time as your WinGo rounds settle.',
+        'Any automated betting scripts or multi-account collusion will void daily rebate eligibility.',
       ],
       ctaLabel: 'Play WinGo & Build Turnover',
       ctaAction: () => {
@@ -383,14 +413,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'attendance_7d',
-      badge: 'OFFER 4 • 7-DAY STREAK',
+      tag: 'DAILY CHECK-IN • 7-DAY STREAK',
       title: '7-Day Consecutive Attendance',
-      subtitle: `Day 1 ₹${checkInRewards[0] ?? 18} → Day 7 ₹${(
-        checkInRewards[6] ?? 588
-      ).toLocaleString('en-IN')} jackpot`,
-      highlight: `₹${totalCheckInWeek.toLocaleString('en-IN')} / Week`,
-      gradient: 'from-[#B45309] via-[#D97706] to-[#F59E0B]',
-      icon: <CalendarCheck className="w-5 h-5 text-amber-100" />,
+      subtitle: 'Log in 7 days in a row for escalating cash rewards',
+      rewardPill: `Day 7 ₹${day7Reward.toLocaleString('en-IN')}`,
+      pillVariant: 'gold',
+      gradient: 'from-[#92400E] via-[#B45309] to-[#D97706]',
+      iconBg: 'bg-amber-200/20 border-amber-200/35 text-amber-100',
+      icon: <CalendarCheck className="w-5 h-5" />,
       progressLabel: 'Current Consecutive Check-In Streak',
       progressCurrent: effectiveStreak,
       progressTarget: 7,
@@ -409,13 +439,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         'Sign in once per IST calendar day (00:00–23:59 IST) and tap "Check In Today" on the Attendance card above.',
         'Consecutive daily check-ins unlock progressively higher rewards from Day 1 through the Day 7 Jackpot.',
         'Missing a calendar day resets the consecutive attendance counter back to Day 1 on your next check-in.',
-        'After completing Day 7, the streak smoothly begins a brand-new 7-day reward cycle on the following day.',
+        'After completing Day 7, the streak smoothly begins a fresh 7-day reward cycle on the following day.',
         'Every check-in reward is atomically credited to your Main Wallet balance and recorded in your Wallet Ledger.',
-        'Each account and device may claim only one check-in reward per IST day.',
-        'Check-in reward amounts are synchronized live from platform Admin settings.',
+        'Each registered account and device may claim only one check-in reward per IST day.',
+        'Attendance rewards carry a standard 1x gameplay turnover requirement before withdrawal.',
+        'Daily reward amounts stay synchronized live with official platform Admin settings.',
       ],
       ctaLabel: alreadyCheckedIn
-        ? 'Already Checked In Today ✓'
+        ? 'Checked In Today ✓'
         : `Check In Today (+₹${nextReward})`,
       ctaAction: () => {
         setSelectedBannerId(null);
@@ -426,13 +457,15 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'refer_commission',
-      badge: 'OFFER 5 • AGENT INCOME',
+      tag: 'AGENT PARTNER • LIFETIME INCOME',
       title: 'Refer & Earn + 3-Level Commission',
-      subtitle: `₹${promo.referralBonusPerUser} invite bonus + L1 ${promo.levelCommissions[0]}% • L2 ${promo.levelCommissions[1]}% • L3 ${promo.levelCommissions[2]}%`,
-      highlight: `₹${promo.referralBonusPerUser} + ${promo.levelCommissions[0]}%`,
-      gradient: 'from-[#6D28D9] via-[#7C3AED] to-[#A855F7]',
-      icon: <Users className="w-5 h-5 text-purple-100" />,
-      progressLabel: 'Commission Wallet Earned',
+      subtitle: `Earn ₹${promo.referralBonusPerUser.toLocaleString('en-IN')} per active invite + ${promo.levelCommissions[0]}% / ${promo.levelCommissions[1]}% / ${promo.levelCommissions[2]}% team commission`,
+      rewardPill: `₹${promo.referralBonusPerUser.toLocaleString('en-IN')} + ${totalCommissionRate}%`,
+      pillVariant: 'light',
+      gradient: 'from-[#4C1D95] via-[#6D28D9] to-[#7C3AED]',
+      iconBg: 'bg-purple-200/20 border-purple-200/35 text-purple-100',
+      icon: <Users className="w-5 h-5" />,
+      progressLabel: 'Total Commission Wallet Earned',
       progressCurrent: Math.min(
         Math.round(activity.totalCommissionEarned ?? 0),
         Math.max(500, promo.referralBonusPerUser * 5)
@@ -455,10 +488,10 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         `Earn ₹${promo.referralBonusPerUser.toLocaleString('en-IN')} referral reward for every valid new player who registers with your invite code and becomes active.`,
         `Earn ongoing 3-level team betting commissions: Level 1 (${promo.levelCommissions[0]}%), Level 2 (${promo.levelCommissions[1]}%), and Level 3 (${promo.levelCommissions[2]}%).`,
         'Team commissions accrue in real time in your Promotion Commission Wallet and can be transferred to your Main Wallet anytime.',
-        'Self-referrals using the same device, IP, or bank/UPI details are automatically disqualified.',
-        'All subordinate registrations must use your invitation code at the time of sign-up; codes cannot be added retroactively.',
+        'Self-referrals using the same device, IP address, or bank/UPI details are automatically disqualified.',
+        'Subordinate registrations must include your invitation code at sign-up; referral links cannot be attached retroactively.',
         'There is no upper cap on total agent team size or monthly referral commission earnings.',
-        'Transferred commission funds can be played immediately or withdrawn per platform rules.',
+        'Transferred commission funds can be used in WinGo immediately or withdrawn per platform rules.',
       ],
       ctaLabel: 'Open Promotion & Invite Link',
       ctaAction: () => {
@@ -468,12 +501,16 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'win_streak',
-      badge: 'OFFER 6 • WINGO STREAK',
-      title: 'WinGo Winning Streak Bonus',
-      subtitle: `${sortedWinStreakSlabs.map((s) => `${s.streak}W`).join(' • ')} consecutive wins unlock bonus`,
-      highlight: `Up to ₹${maxStreakReward.toLocaleString('en-IN')}`,
-      gradient: 'from-[#9F1239] via-[#E11D48] to-[#FB7185]',
-      icon: <Flame className="w-5 h-5 text-amber-200" />,
+      tag: 'HOT STREAK • WINNING JACKPOT',
+      title: 'WinGo Consecutive Win Streak',
+      subtitle: `Win ${formatStreakList(
+        sortedWinStreakSlabs.map((s) => s.streak)
+      )} WinGo rounds in a row for extra rewards`,
+      rewardPill: `Up to ₹${maxStreakReward.toLocaleString('en-IN')}`,
+      pillVariant: 'gold',
+      gradient: 'from-[#881337] via-[#BE123C] to-[#E11D48]',
+      iconBg: 'bg-rose-200/20 border-rose-200/35 text-amber-200',
+      icon: <Flame className="w-5 h-5" />,
       progressLabel: 'Your Best WinGo Winning Streak',
       progressCurrent: Math.min(bestWinStreak, nextStreakTarget),
       progressTarget: nextStreakTarget,
@@ -487,11 +524,12 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
       terms: [
         'Achieve consecutive winning WinGo rounds on the same game mode without an intervening loss to qualify.',
         'Minimum qualifying stake per winning ticket is ₹100 on single-side color, size, or number selections.',
-        'Covering opposite selections in the same period (e.g., Big + Small simultaneously) breaks the streak.',
+        'Covering opposite selections in the same period (e.g., Big + Small or Red + Green simultaneously) breaks the streak.',
         'Once you hit a qualifying streak tier, contact Live Support with your Period IDs for quick verification and credit.',
-        'Each winning streak series can be claimed once per calendar day per tier.',
-        'Streak bonuses are credited directly to your Main Wallet with a 1x wager requirement.',
-        'System logs from the official Firestore rounds history serve as the final verification record.',
+        'Each winning streak tier may be claimed once per calendar day per account.',
+        'Streak jackpot bonuses are credited directly to your Main Wallet with a 1x wager requirement.',
+        'Official Firestore round settlement records serve as the final verification log for all streak claims.',
+        'Unrelated canceled or hedged periods do not advance a consecutive winning streak.',
       ],
       ctaLabel: 'Play WinGo Now',
       ctaAction: () => {
@@ -501,12 +539,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'vip_salary',
-      badge: 'OFFER 7 • ROYAL VIP CLUB',
-      title: 'VIP Level-Up & Monthly Salary',
-      subtitle: 'Unlock VIP 1–VIP 5 level-up rewards & monthly loyalty payouts',
-      highlight: 'Up to ₹15,888/mo',
-      gradient: 'from-[#181B24] via-[#2D223E] to-[#92400E]',
-      icon: <Crown className="w-5 h-5 text-amber-300" />,
+      tag: 'ROYAL VIP • TIER REWARDS',
+      title: 'VIP Club Level-Up & Monthly Salary',
+      subtitle: 'Upgrade VIP 1 to VIP 8 with total wager for monthly salary',
+      rewardPill: 'VIP 1–8',
+      pillVariant: 'gold',
+      gradient: 'from-[#181B24] via-[#2B1F3A] to-[#78350F]',
+      iconBg: 'bg-amber-300/20 border-amber-300/40 text-amber-300',
+      icon: <Crown className="w-5 h-5" />,
       progressLabel: `Lifetime Wager Progress (${nextVipTier.level})`,
       progressCurrent: Math.min(totalLifetimeWager, nextVipTier.wagerReq),
       progressTarget: nextVipTier.wagerReq,
@@ -520,13 +560,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         `₹${tier.monthlySalary.toLocaleString('en-IN')}`,
       ]),
       terms: [
-        'VIP levels are earned automatically based on your cumulative settled WinGo wager turnover.',
-        'Every time you advance to a new VIP tier (VIP 1 through VIP 5), you qualify for a one-time Level-Up Bonus.',
-        'Active VIP members also receive a recurring Monthly Salary credited on the 1st of each month.',
-        'Maintaining active monthly gameplay keeps your VIP tier and priority withdrawal queue active.',
-        'Higher VIP levels enjoy dedicated Live Support priority and higher daily withdrawal limits.',
-        'All VIP Level-Up and Monthly Salary bonuses carry a simple 1x wager requirement.',
-        'Violation of fair-play rules or multi-accounting results in VIP tier suspension.',
+        'VIP levels (VIP 1 through VIP 8) are unlocked automatically based on your cumulative settled WinGo wager turnover.',
+        'Each time you advance to a new VIP tier, you qualify for a one-time Level-Up Bonus credited to your wallet.',
+        'Active VIP members receive a recurring Monthly Salary credited on the 1st day of every calendar month.',
+        'Maintaining active monthly gameplay keeps your VIP tier status and priority withdrawal queue active.',
+        'Higher VIP tiers enjoy dedicated 24/7 Live Support priority and higher daily UPI/Bank withdrawal limits.',
+        'All VIP Level-Up and Monthly Salary payouts carry a straightforward 1x wager turnover requirement.',
+        'VIP progression is tracked permanently per verified account and never expires due to normal daily resets.',
+        'Violation of fair-play rules or multi-accounting results in VIP tier suspension and bonus revocation.',
       ],
       ctaLabel: 'Play WinGo & Level Up VIP',
       ctaAction: () => {
@@ -536,12 +577,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     },
     {
       id: 'fast_withdrawal',
-      badge: 'OFFER 8 • FAST & SAFE',
-      title: 'Fast Withdrawal & 1x Wager Rules',
-      subtitle: '24/7 UPI & Bank payouts • Simple 1x turnover • 0 hidden fees',
-      highlight: 'Fast & Stable',
-      gradient: 'from-[#0F766E] via-[#0D9488] to-[#0284C7]',
-      icon: <ShieldCheck className="w-5 h-5 text-teal-100" />,
+      tag: '24/7 PAYOUT • ZERO FEE',
+      title: 'Fast Withdrawal & 1x Wager Guide',
+      subtitle: 'Instant UPI/Bank withdrawal rules & 1x turnover guide',
+      rewardPill: '1x Wager',
+      pillVariant: 'light',
+      gradient: 'from-[#0F4C5C] via-[#0F766E] to-[#0D9488]',
+      iconBg: 'bg-teal-200/20 border-teal-200/35 text-teal-100',
+      icon: <ShieldCheck className="w-5 h-5" />,
       progressLabel: 'Wager Turnover Completion',
       progressCurrent:
         userRequiredWager > 0
@@ -562,12 +605,13 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
       ],
       terms: [
         'Withdrawals are processed 24/7 via verified UPI ID or Bank Account directly from the Wallet -> Withdraw screen.',
-        'Deposits and promotional bonuses carry a standard 1x wager turnover requirement before withdrawal.',
-        'Ensure your UPI ID or Bank Account holder name, account number, and IFSC code are entered accurately.',
-        'When a withdrawal request is submitted, the requested amount is securely held until Admin confirms bank transfer.',
-        'If a withdrawal is rejected due to incorrect bank details, 100% of the held amount is instantly refunded to your wallet.',
-        'Platform charges 0% hidden withdrawal commission on standard player payouts.',
-        'For any delayed payout exceeding 30 minutes, message our 24/7 Live Support Team with your withdrawal ID.',
+        'All deposits and promotional bonuses carry a standard 1x wager turnover requirement before withdrawal.',
+        'Double-check that your UPI ID or Bank Account holder name, account number, and IFSC code are entered accurately.',
+        'When a withdrawal request is submitted, the requested amount is securely reserved until Admin confirms the bank transfer.',
+        'If a withdrawal is rejected due to incorrect bank or UPI details, 100% of the held amount is instantly refunded to your wallet.',
+        'Platform charges 0% hidden withdrawal fees on all standard player payouts.',
+        'Every completed withdrawal includes a verifiable payout status inside your Wallet History ledger.',
+        'For any payout delayed beyond 30 minutes, message our 24/7 Live Support Team with your Withdrawal ID.',
       ],
       ctaLabel: 'Go to Deposit / Wallet',
       ctaAction: () => {
@@ -582,25 +626,25 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     : null;
 
   return (
-    <div className="pb-6">
+    <div className="pb-28">
       {/* Header Banner */}
       <div className="bg-gradient-to-br from-[#B91522] via-[#DF2626] to-[#F95959] px-4 pt-5 pb-10 rounded-b-[28px] text-white">
         <div className="flex items-center gap-2">
           <Gift className="w-5 h-5 text-amber-300" />
           <h1 className="text-lg font-extrabold tracking-tight">Activity &amp; Rewards</h1>
         </div>
-        <p className="text-xs text-white/90 mt-1">
-          Claim 7-Day Attendance rewards, explore 8 royal offer banners with full slabs &amp;
-          rules, and complete daily WinGo missions.
+        <p className="text-xs text-white/90 mt-1 leading-relaxed">
+          Claim 7-Day Attendance rewards, explore official bonus programs with live slabs
+          &amp; rules, and complete daily WinGo missions.
         </p>
       </div>
 
-      <div className="px-3.5 -mt-6 space-y-4">
+      <div className="px-3.5 -mt-6 space-y-5">
         {/* Interactive 7-Day Attendance Card */}
         <div className="bg-white rounded-2xl p-4 shadow-[0_6px_20px_rgba(24,26,32,0.06)] border border-slate-100">
           <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-xl bg-red-50 text-red-600 flex items-center justify-center">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-red-50 text-red-600 flex items-center justify-center">
                 <CalendarCheck className="w-4 h-4" />
               </div>
               <div>
@@ -609,13 +653,13 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                 </div>
                 <div className="text-[11px] text-slate-500">
                   Consecutive streak:{' '}
-                  <span className="font-bold text-red-600">
+                  <span className="font-bold text-red-600 tabular-nums">
                     {effectiveStreak} / 7 days
                   </span>
                 </div>
               </div>
             </div>
-            <span className="font-mono-num text-[10px] font-bold text-slate-400">
+            <span className="font-mono-num tabular-nums text-[10px] font-bold text-slate-400">
               {todayStr}
             </span>
           </div>
@@ -636,7 +680,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                   }`}
                 >
                   <span className="text-[9px] font-bold">D{idx + 1}</span>
-                  <span className="font-mono-num text-[10px] font-extrabold mt-1">
+                  <span className="font-mono-num tabular-nums text-[10px] font-extrabold mt-1">
                     ₹{reward}
                   </span>
                   {claimed && <CheckCircle2 className="w-3 h-3 mt-1 text-emerald-600" />}
@@ -659,54 +703,75 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
           </button>
         </div>
 
-        {/* 8 Illustrated Activity Offer Banners */}
-        <div className="space-y-2.5">
+        {/* 8 Professionally Styled & Aligned Promotional Offer Banners */}
+        <div className="space-y-3">
           <div className="flex items-center justify-between px-1">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-[#E52B2B]" />
-              <h2 className="text-sm font-extrabold text-slate-900">
-                8 Royal Activity Offer Banners
+              <h2 className="text-[15px] font-extrabold tracking-tight text-slate-900">
+                Promotions &amp; Rewards
               </h2>
             </div>
-            <span className="text-[10px] font-bold text-slate-400">
-              Tap for slabs &amp; terms
+            <span className="text-[11px] font-semibold text-slate-500">
+              Tap for slabs &amp; rules
             </span>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5">
+          <div className="grid grid-cols-1 gap-3">
             {offerBanners.map((banner) => (
               <button
                 key={banner.id}
                 type="button"
                 onClick={() => setSelectedBannerId(banner.id)}
-                className={`relative overflow-hidden w-full text-left rounded-2xl bg-gradient-to-r ${banner.gradient} p-3.5 text-white shadow-sm hover:brightness-105 active:scale-[0.99] transition cursor-pointer flex items-center justify-between gap-3`}
+                className={`group relative overflow-hidden w-full text-left rounded-2xl bg-gradient-to-br ${banner.gradient} p-4 text-white border border-white/15 shadow-[0_6px_18px_rgba(15,23,42,0.12)] hover:brightness-[1.04] active:scale-[0.99] transition-all duration-150 cursor-pointer`}
               >
-                {/* Decorative royal motif */}
+                {/* Subtle architectural sheen & corner glow */}
                 <div
-                  className="pointer-events-none absolute -right-5 -bottom-6 w-24 h-24 rounded-full bg-white/10"
+                  className="pointer-events-none absolute -right-8 -top-8 w-28 h-28 rounded-full bg-white/[0.08]"
                   aria-hidden="true"
                 />
-                <div className="relative z-10 flex items-center gap-3 min-w-0">
-                  <div className="w-11 h-11 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0 shadow-inner">
+                <div
+                  className="pointer-events-none absolute -right-4 -bottom-10 w-24 h-24 rounded-full bg-black/[0.12]"
+                  aria-hidden="true"
+                />
+
+                <div className="relative z-10 flex items-center gap-3.5">
+                  {/* Left Emblem */}
+                  <div
+                    className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 shadow-inner ${banner.iconBg}`}
+                  >
                     {banner.icon}
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-[9.5px] font-extrabold uppercase tracking-wider text-amber-100/90">
-                      {banner.badge}
+
+                  {/* Center Clean Typography */}
+                  <div className="min-w-0 flex-1 pr-1">
+                    <div className="text-[10px] font-bold tracking-[0.06em] text-amber-200/95 leading-none">
+                      {banner.tag}
                     </div>
-                    <div className="text-sm font-black tracking-tight leading-snug truncate">
+                    <h3 className="mt-1 text-[14.5px] font-extrabold tracking-tight leading-snug text-white">
                       {banner.title}
-                    </div>
-                    <div className="text-[11px] text-white/90 truncate mt-0.5">
+                    </h3>
+                    <p className="mt-1 text-[11.5px] leading-snug text-white/85 line-clamp-2">
                       {banner.subtitle}
-                    </div>
+                    </p>
                   </div>
-                </div>
-                <div className="relative z-10 flex items-center gap-1 shrink-0">
-                  <span className="font-mono-num text-[10.5px] font-black bg-black/25 border border-white/20 px-2.5 py-1 rounded-full whitespace-nowrap">
-                    {banner.highlight}
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-white/85" />
+
+                  {/* Right-Aligned Gold / White Reward Pill + Chevron */}
+                  <div className="flex flex-col items-end justify-center gap-1.5 shrink-0">
+                    <span
+                      className={`font-mono-num tabular-nums text-[11px] font-extrabold px-2.5 py-1 rounded-full whitespace-nowrap shadow-xs ${
+                        banner.pillVariant === 'gold'
+                          ? 'bg-gradient-to-b from-[#FFF1B8] via-[#FCD34D] to-[#F59E0B] text-[#3B1602]'
+                          : 'bg-white/95 text-slate-900'
+                      }`}
+                    >
+                      {banner.rewardPill}
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-white/80 group-hover:text-white transition-colors">
+                      <span>Details</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
                 </div>
               </button>
             ))}
@@ -727,19 +792,19 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
 
           <div className="grid grid-cols-3 gap-2 mb-3.5">
             <div className="bg-[#F8F9FC] rounded-xl py-2 px-2.5 text-center border border-slate-100">
-              <div className="font-mono-num text-sm font-black text-slate-900">
+              <div className="font-mono-num tabular-nums text-sm font-black text-slate-900">
                 {todayBets}
               </div>
               <div className="text-[10px] font-semibold text-slate-500">Today Bets</div>
             </div>
             <div className="bg-[#F8F9FC] rounded-xl py-2 px-2.5 text-center border border-slate-100">
-              <div className="font-mono-num text-sm font-black text-emerald-600">
+              <div className="font-mono-num tabular-nums text-sm font-black text-emerald-600">
                 {todayWins}
               </div>
               <div className="text-[10px] font-semibold text-slate-500">Today Wins</div>
             </div>
             <div className="bg-[#F8F9FC] rounded-xl py-2 px-2.5 text-center border border-slate-100">
-              <div className="font-mono-num text-sm font-black text-red-600">
+              <div className="font-mono-num tabular-nums text-sm font-black text-red-600">
                 ₹{todayWager.toLocaleString('en-IN')}
               </div>
               <div className="text-[10px] font-semibold text-slate-500">Today Wager</div>
@@ -765,7 +830,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">{m.desc}</div>
                     </div>
-                    <span className="shrink-0 font-mono-num text-xs font-extrabold text-emerald-600">
+                    <span className="shrink-0 font-mono-num tabular-nums text-xs font-extrabold text-emerald-600">
                       +₹{m.reward}
                     </span>
                   </div>
@@ -782,7 +847,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                           style={{ width: `${pct}%` }}
                         />
                       </div>
-                      <div className="mt-1 font-mono-num text-[10px] text-slate-500 font-semibold">
+                      <div className="mt-1 font-mono-num tabular-nums text-[10px] text-slate-500 font-semibold">
                         {m.unit === '₹'
                           ? `₹${m.progress.toLocaleString('en-IN')} / ₹${m.target.toLocaleString('en-IN')}`
                           : `${m.progress} / ${m.target}`}
@@ -819,7 +884,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         </div>
       </div>
 
-      {/* Offer Detail Modal (Live Progress Bar + Deposit/Wager Slab Table + 7-8 Numbered Terms) */}
+      {/* Offer Detail Sheet (Live Progress Bar + Deposit/Wager Slab Table + 8 Numbered Terms) */}
       {selectedOffer && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
@@ -834,20 +899,22 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
           >
             {/* Header */}
             <div
-              className={`bg-gradient-to-r ${selectedOffer.gradient} px-4 py-4 text-white flex items-start justify-between gap-3 shrink-0`}
+              className={`bg-gradient-to-br ${selectedOffer.gradient} px-4 py-4 text-white flex items-start justify-between gap-3 shrink-0`}
             >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+              <div className="flex items-start gap-3 min-w-0">
+                <div
+                  className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 mt-0.5 ${selectedOffer.iconBg}`}
+                >
                   {selectedOffer.icon}
                 </div>
                 <div className="min-w-0">
-                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-amber-100/90">
-                    {selectedOffer.badge}
+                  <div className="text-[10px] font-bold tracking-[0.06em] text-amber-200/95">
+                    {selectedOffer.tag}
                   </div>
-                  <h3 className="text-sm font-black tracking-tight leading-snug truncate">
+                  <h3 className="text-[15px] font-extrabold tracking-tight leading-snug mt-0.5">
                     {selectedOffer.title}
                   </h3>
-                  <p className="text-[11px] text-white/90 truncate">
+                  <p className="text-[11.5px] text-white/85 leading-snug mt-0.5">
                     {selectedOffer.subtitle}
                   </p>
                 </div>
@@ -871,7 +938,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                   <span className="font-extrabold text-slate-900">
                     {selectedOffer.progressLabel}
                   </span>
-                  <span className="font-mono-num text-[11px] font-extrabold text-[#E52B2B]">
+                  <span className="font-mono-num tabular-nums text-[11px] font-extrabold text-[#E52B2B]">
                     {selectedOffer.progressText}
                   </span>
                 </div>
@@ -896,7 +963,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
 
               {/* Deposit / Wager / Reward Slab Table */}
               <div className="bg-white rounded-2xl border border-slate-100 shadow-xs overflow-hidden">
-                <div className="grid grid-cols-3 bg-slate-900 text-amber-300 text-[10.5px] font-extrabold px-3 py-2">
+                <div className="grid grid-cols-3 bg-slate-900 text-amber-300 text-[10.5px] font-extrabold px-3.5 py-2.5">
                   <span>{selectedOffer.tableHeaders[0]}</span>
                   <span className="text-center">{selectedOffer.tableHeaders[1]}</span>
                   <span className="text-right">{selectedOffer.tableHeaders[2]}</span>
@@ -905,12 +972,12 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                   {selectedOffer.tableRows.map((row, rIdx) => (
                     <div
                       key={rIdx}
-                      className="grid grid-cols-3 items-center px-3 py-2 text-[11px]"
+                      className="grid grid-cols-3 items-center px-3.5 py-2.5 text-[11.5px]"
                     >
-                      <span className="font-mono-num font-bold text-slate-800">
+                      <span className="font-mono-num tabular-nums font-bold text-slate-800">
                         {row[0]}
                       </span>
-                      <span className="font-mono-num font-black text-emerald-600 text-center">
+                      <span className="font-mono-num tabular-nums font-black text-emerald-600 text-center">
                         {row[1]}
                       </span>
                       <span className="font-semibold text-slate-600 text-right">
@@ -921,16 +988,16 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                 </div>
               </div>
 
-              {/* 7-8 Numbered Terms & Conditions */}
-              <div className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs space-y-2">
+              {/* 8 Clearly Written Numbered Terms & Conditions */}
+              <div className="bg-white rounded-2xl p-3.5 border border-slate-100 shadow-xs space-y-2.5">
                 <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900">
                   <FileText className="w-3.5 h-3.5 text-[#E52B2B]" />
                   <span>Terms &amp; Conditions ({selectedOffer.terms.length} Rules)</span>
                 </div>
-                <ol className="space-y-1.5 text-[11px] text-slate-600 leading-relaxed">
+                <ol className="space-y-2 text-[11.5px] text-slate-600 leading-relaxed">
                   {selectedOffer.terms.map((term, idx) => (
-                    <li key={idx} className="flex items-start gap-2">
-                      <span className="shrink-0 w-4 h-4 rounded-full bg-red-50 text-[#E52B2B] font-mono-num text-[10px] font-black flex items-center justify-center mt-0.5">
+                    <li key={idx} className="flex items-start gap-2.5">
+                      <span className="shrink-0 w-4.5 h-4.5 rounded-full bg-red-50 text-[#E52B2B] font-mono-num tabular-nums text-[10px] font-black flex items-center justify-center mt-0.5">
                         {idx + 1}
                       </span>
                       <span>{term}</span>

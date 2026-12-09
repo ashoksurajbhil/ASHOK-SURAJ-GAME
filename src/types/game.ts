@@ -122,6 +122,8 @@ export interface UserAccount {
   totalDeposited?: number;
   totalBonusReceived?: number;
   requiredWager?: number;
+  completedWager?: number;
+  totalWagered?: number;
   createdAt: number;
   claimedMissions?: Record<string, string[]>;
   activity: ActivityState;
@@ -204,6 +206,10 @@ export interface SiteConfig {
   websiteUrl?: string;
   websiteQrUrl?: string;
   heroBannerGifUrl?: string;
+  dragonImageUrl?: string;
+  tigerImageUrl?: string;
+  dragonWinGifUrl?: string;
+  tigerWinGifUrl?: string;
   promoBanners?: PromoBannerItem[];
   promoConfig?: PromoConfig;
 }
@@ -246,3 +252,51 @@ export interface ResultPopupData {
   isWin: boolean;
   betsCount: number;
 }
+
+export type HomeGameId = 'lobby' | 'wingo' | 'dragontiger';
+
+export type DragonTigerSide = 'dragon' | 'tiger' | 'tie';
+export type PlayingCardSuit = 'spades' | 'hearts' | 'diamonds' | 'clubs';
+
+export interface PlayingCard {
+  rank: number; // 1 (Ace, lowest) to 13 (King, highest)
+  label: string; // 'A', '2'..'10', 'J', 'Q', 'K'
+  suit: PlayingCardSuit;
+  symbol: '♠' | '♥' | '♦' | '♣';
+  color: 'red' | 'black';
+}
+
+export interface DragonTigerRoundResult {
+  period: string;
+  dragonCard: PlayingCard;
+  tigerCard: PlayingCard;
+  winner: DragonTigerSide;
+  timestamp: number;
+}
+
+export type DragonTigerBetStatus = 'pending' | 'won' | 'lost' | 'refund';
+
+export interface DragonTigerBet {
+  id: string;
+  userId: string;
+  mode: 'dragon_tiger';
+  gameType: 'dragon_tiger';
+  orderNumber: string;
+  period: string;
+  side: DragonTigerSide;
+  amount: number;
+  status: DragonTigerBetStatus;
+  payout: number;
+  netProfit: number;
+  dragonCard?: PlayingCard;
+  tigerCard?: PlayingCard;
+  winner?: DragonTigerSide;
+  createdAt: number;
+}
+
+export interface DragonTigerControlState {
+  forcedResult: DragonTigerSide | null;
+  periodPresets: Record<string, DragonTigerSide>;
+  history: DragonTigerRoundResult[];
+}
+

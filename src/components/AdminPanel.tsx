@@ -30,8 +30,12 @@ import {
   ChevronDown,
   QrCode,
   Sparkles,
+  Swords,
 } from 'lucide-react';
 import {
+  DragonTigerBet,
+  DragonTigerControlState,
+  DragonTigerSide,
   ForcedResultsMap,
   GameModeId,
   PaymentRequest,
@@ -55,6 +59,10 @@ import {
   getStartOfIstDayMs,
   MODE_MAP,
 } from '../utils/gameLogic';
+import {
+  getDragonTigerPeriodInfo,
+  getNextDragonTigerPeriodInfo,
+} from '../utils/dragonTiger';
 import { NumberBall } from './NumberBall';
 import { DEFAULT_WEBSITE_URL, useWebsiteQrCode } from './WebsiteQrModal';
 import {
@@ -85,12 +93,19 @@ interface AdminPanelProps {
   siteConfig: SiteConfig;
   forcedResults: ForcedResultsMap;
   periodPresets: PeriodPresetsMap;
+  dragonTigerState: DragonTigerControlState;
+  dragonTigerBets: DragonTigerBet[];
   onExitToPlayer: () => void;
   onLogout: () => void;
   onSetPeriodPreset: (params: {
     mode: GameModeId;
     periodId: string;
     number: number | null;
+    isCurrentPeriod: boolean;
+  }) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
+  onSetDragonTigerPreset: (params: {
+    periodId: string;
+    side: DragonTigerSide | null;
     isCurrentPeriod: boolean;
   }) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   onAdjustUserBalance: (
@@ -197,9 +212,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   siteConfig,
   forcedResults,
   periodPresets,
+  dragonTigerState,
+  dragonTigerBets,
   onExitToPlayer,
   onLogout,
   onSetPeriodPreset,
+  onSetDragonTigerPreset,
   onAdjustUserBalance,
   onToggleBlockUser,
   onProcessRequest,
@@ -214,6 +232,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftNumber, setDraftNumber] = useState<number | null>(null);
   const [savingPreset, setSavingPreset] = useState<boolean>(false);
   const [presetFeedback, setPresetFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [savingDtPreset, setSavingDtPreset] = useState<boolean>(false);
+  const [dtFeedback, setDtFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
@@ -279,6 +302,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   );
   const [draftHeroBannerGifUrl, setDraftHeroBannerGifUrl] = useState(
     siteConfig.heroBannerGifUrl || DEFAULT_HERO_GIF_URL
+  );
+  const [draftDragonImageUrl, setDraftDragonImageUrl] = useState(
+    siteConfig.dragonImageUrl ?? ''
+  );
+  const [draftTigerImageUrl, setDraftTigerImageUrl] = useState(
+    siteConfig.tigerImageUrl ?? ''
+  );
+  const [draftDragonWinGifUrl, setDraftDragonWinGifUrl] = useState(
+    siteConfig.dragonWinGifUrl ?? ''
+  );
+  const [draftTigerWinGifUrl, setDraftTigerWinGifUrl] = useState(
+    siteConfig.tigerWinGifUrl ?? ''
   );
   const [draftPromoBanners, setDraftPromoBanners] = useState<PromoBannerItem[]>(() => {
     const cleaned = sanitizePromoBanners(siteConfig.promoBanners);
@@ -364,6 +399,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftWebsiteUrl(siteConfig.websiteUrl || DEFAULT_WEBSITE_URL);
     setDraftWebsiteQrUrl(siteConfig.websiteQrUrl ?? '');
     setDraftHeroBannerGifUrl(siteConfig.heroBannerGifUrl || DEFAULT_HERO_GIF_URL);
+    setDraftDragonImageUrl(siteConfig.dragonImageUrl ?? '');
+    setDraftTigerImageUrl(siteConfig.tigerImageUrl ?? '');
+    setDraftDragonWinGifUrl(siteConfig.dragonWinGifUrl ?? '');
+    setDraftTigerWinGifUrl(siteConfig.tigerWinGifUrl ?? '');
     const cleanedBanners = sanitizePromoBanners(siteConfig.promoBanners);
     setDraftPromoBanners(
       cleanedBanners.length > 0 ? cleanedBanners : DEFAULT_PROMO_BANNERS
@@ -747,6 +786,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     );
     const cleanedHeroGif =
       sanitizeSafeQrImageUrl(draftHeroBannerGifUrl) || DEFAULT_HERO_GIF_URL;
+    const cleanedDragonImageUrl = sanitizeSafeQrImageUrl(draftDragonImageUrl);
+    const cleanedTigerImageUrl = sanitizeSafeQrImageUrl(draftTigerImageUrl);
+    const cleanedDragonWinGifUrl = sanitizeSafeQrImageUrl(draftDragonWinGifUrl);
+    const cleanedTigerWinGifUrl = sanitizeSafeQrImageUrl(draftTigerWinGifUrl);
     const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
     return {
       siteName: cleanedName,
@@ -761,6 +804,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       websiteUrl: cleanedWebsiteUrl,
       websiteQrUrl: cleanedWebsiteQr,
       heroBannerGifUrl: cleanedHeroGif,
+      dragonImageUrl: cleanedDragonImageUrl,
+      tigerImageUrl: cleanedTigerImageUrl,
+      dragonWinGifUrl: cleanedDragonWinGifUrl,
+      tigerWinGifUrl: cleanedTigerWinGifUrl,
       promoBanners:
         cleanedPromoBanners.length > 0 ? cleanedPromoBanners : DEFAULT_PROMO_BANNERS,
       promoConfig: sanitizePromoConfig(draftPromoConfig),
@@ -1593,6 +1640,187 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* DRAGON TIGER LIVE CONTROL — FORCE DRAGON / TIGER / TIE / AUTO */}
+            {(() => {
+              const dtCurrent = getDragonTigerPeriodInfo(nowMs);
+              const dtNext = getNextDragonTigerPeriodInfo(nowMs);
+              const targetIsCurrent = dtCurrent.phase === 'betting';
+              const dtTargetPeriod = targetIsCurrent ? dtCurrent.period : dtNext.period;
+              const activeOverride =
+                dragonTigerState.periodPresets[dtTargetPeriod] ??
+                (targetIsCurrent ? dragonTigerState.forcedResult : null);
+
+              let dtDragonVol = 0;
+              let dtTigerVol = 0;
+              let dtTieVol = 0;
+              for (const b of dragonTigerBets) {
+                if (b.period !== dtCurrent.period) continue;
+                if (b.side === 'dragon') dtDragonVol += b.amount;
+                else if (b.side === 'tiger') dtTigerVol += b.amount;
+                else if (b.side === 'tie') dtTieVol += b.amount;
+              }
+              const dtTotalVol = dtDragonVol + dtTigerVol + dtTieVol;
+
+              const handleSelectDt = async (side: DragonTigerSide | null) => {
+                if (savingDtPreset) return;
+                setSavingDtPreset(true);
+                setDtFeedback(null);
+                try {
+                  const res = await onSetDragonTigerPreset({
+                    periodId: dtTargetPeriod,
+                    side,
+                    isCurrentPeriod: targetIsCurrent,
+                  });
+                  if (res.ok) {
+                    setDtFeedback({
+                      type: 'success',
+                      text: side
+                        ? `Locked ${side.toUpperCase()} for Period ${dtTargetPeriod}`
+                        : `Reset Period ${dtTargetPeriod} to Auto Fair Deal`,
+                    });
+                  } else {
+                    setDtFeedback({
+                      type: 'error',
+                      text: res.error || 'Could not update Dragon Tiger control.',
+                    });
+                  }
+                } finally {
+                  setSavingDtPreset(false);
+                }
+              };
+
+              return (
+                <div className="bg-gradient-to-b from-[#2B070C] via-[#1E0810] to-[#14070D] rounded-2xl p-4 border border-amber-400/30 shadow-md text-white space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <Swords className="w-4 h-4 text-amber-300" />
+                        <span className="text-xs font-black tracking-wide text-amber-200">
+                          Dragon Tiger Live Control
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono-num text-[10.5px] text-white/75">
+                        Target Period: <strong className="text-white">{dtTargetPeriod}</strong>{' '}
+                        ({targetIsCurrent ? 'Current Round' : 'Next Round'})
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-black uppercase ${
+                          activeOverride === 'dragon'
+                            ? 'bg-red-600 text-white'
+                            : activeOverride === 'tiger'
+                            ? 'bg-emerald-600 text-white'
+                            : activeOverride === 'tie'
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-white/15 text-white/85'
+                        }`}
+                      >
+                        {activeOverride ? `Forced: ${activeOverride}` : 'Auto Fair'}
+                      </span>
+                      <div className="mt-1 font-mono-num text-[11px] font-extrabold text-amber-300">
+                        {dtCurrent.phase === 'betting'
+                          ? `Betting ${dtCurrent.bettingTimeLeft}s`
+                          : `Dealing ${dtCurrent.timeLeft}s`}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Current-Period Bet Volume */}
+                  <div className="grid grid-cols-4 gap-1.5 text-center">
+                    <div className="rounded-lg bg-red-500/20 border border-red-400/30 py-1.5 px-1">
+                      <div className="text-[9.5px] font-bold text-red-200">Dragon</div>
+                      <div className="font-mono-num text-[11px] font-black mt-0.5 truncate">
+                        ₹{dtDragonVol}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-amber-500/20 border border-amber-400/30 py-1.5 px-1">
+                      <div className="text-[9.5px] font-bold text-amber-200">Tie (9x)</div>
+                      <div className="font-mono-num text-[11px] font-black mt-0.5 truncate">
+                        ₹{dtTieVol}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-emerald-500/20 border border-emerald-400/30 py-1.5 px-1">
+                      <div className="text-[9.5px] font-bold text-emerald-200">Tiger</div>
+                      <div className="font-mono-num text-[11px] font-black mt-0.5 truncate">
+                        ₹{dtTigerVol}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white/10 border border-white/15 py-1.5 px-1">
+                      <div className="text-[9.5px] font-bold text-slate-300">Total</div>
+                      <div className="font-mono-num text-[11px] font-black mt-0.5 truncate">
+                        ₹{dtTotalVol}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Force Dragon / Force Tie / Force Tiger / Auto Controls */}
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={savingDtPreset}
+                      onClick={() => void handleSelectDt('dragon')}
+                      className={`h-10 rounded-xl text-[11px] font-black transition cursor-pointer active:scale-95 border ${
+                        activeOverride === 'dragon'
+                          ? 'bg-red-600 text-white border-amber-300 ring-2 ring-amber-300/60'
+                          : 'bg-red-600/25 hover:bg-red-600/40 text-red-100 border-red-400/40'
+                      }`}
+                    >
+                      Dragon
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingDtPreset}
+                      onClick={() => void handleSelectDt('tie')}
+                      className={`h-10 rounded-xl text-[11px] font-black transition cursor-pointer active:scale-95 border ${
+                        activeOverride === 'tie'
+                          ? 'bg-amber-400 text-slate-950 border-white ring-2 ring-amber-200/70'
+                          : 'bg-amber-500/25 hover:bg-amber-500/40 text-amber-100 border-amber-400/40'
+                      }`}
+                    >
+                      Tie (9x)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingDtPreset}
+                      onClick={() => void handleSelectDt('tiger')}
+                      className={`h-10 rounded-xl text-[11px] font-black transition cursor-pointer active:scale-95 border ${
+                        activeOverride === 'tiger'
+                          ? 'bg-emerald-600 text-white border-amber-300 ring-2 ring-amber-300/60'
+                          : 'bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-100 border-emerald-400/40'
+                      }`}
+                    >
+                      Tiger
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingDtPreset}
+                      onClick={() => void handleSelectDt(null)}
+                      className={`h-10 rounded-xl text-[11px] font-black transition cursor-pointer active:scale-95 border ${
+                        activeOverride === null
+                          ? 'bg-white text-slate-900 border-white'
+                          : 'bg-white/10 hover:bg-white/20 text-white/85 border-white/20'
+                      }`}
+                    >
+                      Auto
+                    </button>
+                  </div>
+
+                  {dtFeedback && (
+                    <div
+                      className={`text-[11px] font-bold px-3 py-1.5 rounded-lg ${
+                        dtFeedback.type === 'success'
+                          ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
+                          : 'bg-red-500/20 text-red-200 border border-red-400/30'
+                      }`}
+                    >
+                      {dtFeedback.text}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -2590,14 +2818,80 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           />
                           <div className="min-w-0">
                             <div className="text-[11px] font-extrabold text-emerald-700">
-                              Splash &amp; Front Page Artwork Active
+                              Post-Login Royal Splash GIF Active
                             </div>
                             <div className="text-[10px] text-slate-500 leading-snug">
-                              Displayed full-bleed on the 2-second Splash Screen and Login/Register page.
+                              Displayed full-size right after player sign-in.
                             </div>
                           </div>
                         </div>
                       )}
+                    </div>
+
+                    {/* 0A-2. Dragon Tiger Custom Artwork & Winner GIF URLs (Optional) */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div>
+                        <div className="text-xs font-extrabold text-slate-900">
+                          Dragon Tiger Artwork &amp; Winner GIFs (Optional)
+                        </div>
+                        <p className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                          Leave blank to use the built-in high-detail Fire Dragon &amp; Royal Golden Tiger artwork and animated coin-shower celebration.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                            Dragon Image URL
+                          </label>
+                          <input
+                            type="text"
+                            value={draftDragonImageUrl}
+                            onChange={(e) => setDraftDragonImageUrl(e.target.value)}
+                            placeholder="Optional https://... or /dragon.png"
+                            className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                            Tiger Image URL
+                          </label>
+                          <input
+                            type="text"
+                            value={draftTigerImageUrl}
+                            onChange={(e) => setDraftTigerImageUrl(e.target.value)}
+                            placeholder="Optional https://... or /tiger.png"
+                            className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                            Dragon Winner GIF URL
+                          </label>
+                          <input
+                            type="text"
+                            value={draftDragonWinGifUrl}
+                            onChange={(e) => setDraftDragonWinGifUrl(e.target.value)}
+                            placeholder="Optional https://... or /dragon-win.gif"
+                            className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                            Tiger Winner GIF URL
+                          </label>
+                          <input
+                            type="text"
+                            value={draftTigerWinGifUrl}
+                            onChange={(e) => setDraftTigerWinGifUrl(e.target.value)}
+                            placeholder="Optional https://... or /tiger-win.gif"
+                            className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                          />
+                        </div>
+                      </div>
                     </div>
 
                     {/* 0B. Home Promotional Banners List */}

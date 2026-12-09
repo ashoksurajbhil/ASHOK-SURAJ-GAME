@@ -37,6 +37,10 @@ import {
   BankAccountDetails,
   BetSelection,
   CommissionEntry,
+  DragonTigerBet,
+  DragonTigerControlState,
+  DragonTigerRoundResult,
+  DragonTigerSide,
   ForcedResultsMap,
   GameModeId,
   PaymentRequest,
@@ -86,6 +90,12 @@ import {
   setServerTimeOffsetMs,
   syncServerTimeFromHttpHeader,
 } from '../utils/gameLogic';
+import {
+  evaluateDragonTigerBet,
+  generateDragonTigerRound,
+  getDragonTigerPeriodInfo,
+  seedDragonTigerHistory,
+} from '../utils/dragonTiger';
 import {
   constantTimeEqual,
   DEFAULT_ADMIN_MOBILE,
@@ -149,7 +159,7 @@ function sanitizePeriodPresets(
   return cleaned;
 }
 
-export const DEFAULT_HERO_GIF_URL = '/assets/aistudio/royal-hero_0ec08654.gif';
+export const DEFAULT_HERO_GIF_URL = '/royal-hero.gif';
 
 export const DEFAULT_PROMO_BANNERS: PromoBannerItem[] = [
   {
@@ -503,6 +513,10 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   websiteUrl: 'https://ashok-suraj-game.vercel.app',
   websiteQrUrl: '',
   heroBannerGifUrl: DEFAULT_HERO_GIF_URL,
+  dragonImageUrl: '',
+  tigerImageUrl: '',
+  dragonWinGifUrl: '',
+  tigerWinGifUrl: '',
   promoBanners: DEFAULT_PROMO_BANNERS,
   promoConfig: DEFAULT_PROMO_CONFIG,
 };
@@ -1117,7 +1131,9 @@ export function subscribeToBets(
   return onSnapshot(
     q,
     (snap) => {
-      const list = snap.docs.map((d) => d.data() as UserBet);
+      const list = snap.docs
+        .map((d) => d.data() as UserBet & { gameType?: string })
+        .filter((b) => b && (b.mode as string) !== 'dragon_tiger' && b.gameType !== 'dragon_tiger');
       onData(list);
     },
     (err) => {
@@ -1146,7 +1162,8 @@ export function subscribeToUserBets(
     q,
     (snap) => {
       const list = snap.docs
-        .map((d) => d.data() as UserBet)
+        .map((d) => d.data() as UserBet & { gameType?: string })
+        .filter((b) => b && (b.mode as string) !== 'dragon_tiger' && b.gameType !== 'dragon_tiger')
         .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
       onData(list);
     },
@@ -1438,6 +1455,18 @@ export function subscribeToSettings(
             sanitizeSafeQrImageUrl(
               typeof d.heroBannerGifUrl === 'string' ? d.heroBannerGifUrl : ''
             ) || DEFAULT_HERO_GIF_URL,
+          dragonImageUrl: sanitizeSafeQrImageUrl(
+            typeof d.dragonImageUrl === 'string' ? d.dragonImageUrl : ''
+          ),
+          tigerImageUrl: sanitizeSafeQrImageUrl(
+            typeof d.tigerImageUrl === 'string' ? d.tigerImageUrl : ''
+          ),
+          dragonWinGifUrl: sanitizeSafeQrImageUrl(
+            typeof d.dragonWinGifUrl === 'string' ? d.dragonWinGifUrl : ''
+          ),
+          tigerWinGifUrl: sanitizeSafeQrImageUrl(
+            typeof d.tigerWinGifUrl === 'string' ? d.tigerWinGifUrl : ''
+          ),
           promoBanners: sanitizePromoBanners(d.promoBanners),
           promoConfig: sanitizePromoConfig(d.promoConfig),
         },
@@ -4630,6 +4659,10 @@ export async function saveGlobalSettingsInFirestore(
   const safeWebsiteQrUrl = sanitizeSafeQrImageUrl(config.websiteQrUrl ?? '');
   const safeHeroBannerGifUrl =
     sanitizeSafeQrImageUrl(config.heroBannerGifUrl ?? '') || DEFAULT_HERO_GIF_URL;
+  const safeDragonImageUrl = sanitizeSafeQrImageUrl(config.dragonImageUrl ?? '');
+  const safeTigerImageUrl = sanitizeSafeQrImageUrl(config.tigerImageUrl ?? '');
+  const safeDragonWinGifUrl = sanitizeSafeQrImageUrl(config.dragonWinGifUrl ?? '');
+  const safeTigerWinGifUrl = sanitizeSafeQrImageUrl(config.tigerWinGifUrl ?? '');
   const payload = {
     siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
     announcement: config.announcement,
@@ -4643,6 +4676,10 @@ export async function saveGlobalSettingsInFirestore(
     websiteUrl: safeWebsiteUrl,
     websiteQrUrl: safeWebsiteQrUrl,
     heroBannerGifUrl: safeHeroBannerGifUrl,
+    dragonImageUrl: safeDragonImageUrl,
+    tigerImageUrl: safeTigerImageUrl,
+    dragonWinGifUrl: safeDragonWinGifUrl,
+    tigerWinGifUrl: safeTigerWinGifUrl,
     promoBanners: sanitizePromoBanners(config.promoBanners),
     promoConfig: sanitizePromoConfig(config.promoConfig),
     updatedAt: now,
@@ -4874,3 +4911,578 @@ export async function markSupportMessagesReadInFirestore(
     return false;
   }
 }
+
+// ============================================================================
+// DRAGON TIGER LIVE — REAL-TIME FIRESTORE SYNC, WALLET BETS & ADMIN OVERRIDE
+// ============================================================================
+
+const DT_DOC_ID = 'dragon_tiger';
+
+function isValidDragonTigerSide(val: unknown): val is DragonTigerSide {
+  return val === 'dragon' || val === 'tiger' || val === 'tie';
+}
+
+function sanitizeDragonTigerPresets(
+  raw: unknown
+): Record<string, DragonTigerSide> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, DragonTigerSide> = {};
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(([k, v]) => typeof k === 'string' && k.length >= 8 && isValidDragonTigerSide(v))
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, 12);
+  for (const [k, v] of entries) {
+    out[k] = v as DragonTigerSide;
+  }
+  return out;
+}
+
+function sanitizeDragonTigerHistory(raw: unknown): DragonTigerRoundResult[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: DragonTigerRoundResult[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<DragonTigerRoundResult>;
+    if (
+      typeof obj.period === 'string' &&
+      obj.dragonCard &&
+      obj.tigerCard &&
+      isValidDragonTigerSide(obj.winner)
+    ) {
+      valid.push({
+        period: obj.period,
+        dragonCard: obj.dragonCard,
+        tigerCard: obj.tigerCard,
+        winner: obj.winner,
+        timestamp: typeof obj.timestamp === 'number' ? obj.timestamp : Date.now(),
+      });
+    }
+  }
+  return valid
+    .sort((a, b) => b.period.localeCompare(a.period))
+    .slice(0, 30);
+}
+
+/**
+ * Real-time subscription to Dragon Tiger round history + Admin forced overrides
+ * from authorized `gameState/dragon_tiger` and `admin_presets/dragon_tiger`.
+ */
+export function subscribeToDragonTigerControl(
+  onData: (state: DragonTigerControlState) => void
+) {
+  let gameStateForced: DragonTigerSide | null = null;
+  let adminPresetForced: DragonTigerSide | null = null;
+  let gameStatePresets: Record<string, DragonTigerSide> = {};
+  let adminPresets: Record<string, DragonTigerSide> = {};
+  let history: DragonTigerRoundResult[] = seedDragonTigerHistory(16);
+
+  const emit = () => {
+    onData({
+      forcedResult: adminPresetForced ?? gameStateForced,
+      periodPresets: { ...gameStatePresets, ...adminPresets },
+      history: history.length > 0 ? history : seedDragonTigerHistory(16),
+    });
+  };
+
+  const unsubGame = onSnapshot(
+    doc(db, 'gameState', DT_DOC_ID),
+    (snap) => {
+      if (snap.exists()) {
+        const d = snap.data() as Record<string, unknown>;
+        gameStateForced = isValidDragonTigerSide(d.forcedResult)
+          ? d.forcedResult
+          : null;
+        gameStatePresets = sanitizeDragonTigerPresets(d.periodPresets);
+        const parsedHistory = sanitizeDragonTigerHistory(d.history);
+        if (parsedHistory.length > 0) {
+          history = parsedHistory;
+        }
+      }
+      emit();
+    },
+    () => {
+      emit();
+    }
+  );
+
+  const unsubAdmin = onSnapshot(
+    doc(db, 'admin_presets', DT_DOC_ID),
+    (snap) => {
+      if (snap.exists()) {
+        const d = snap.data() as Record<string, unknown>;
+        adminPresetForced = isValidDragonTigerSide(d.preset) ? d.preset : null;
+        adminPresets = sanitizeDragonTigerPresets(d.periodPresets);
+      } else {
+        adminPresetForced = null;
+        adminPresets = {};
+      }
+      emit();
+    },
+    () => {
+      // Silently ignore if admin_presets is restricted for standard users
+    }
+  );
+
+  return () => {
+    unsubGame();
+    unsubAdmin();
+  };
+}
+
+/**
+ * Real-time listener for a player's Dragon Tiger bets (`bets` collection filtered to `mode === 'dragon_tiger'`).
+ */
+export function subscribeToDragonTigerUserBets(
+  mobile: string,
+  onData: (bets: DragonTigerBet[]) => void
+) {
+  const clean = mobile.replace(/\D/g, '').slice(-10);
+  const q = query(
+    collection(db, 'bets'),
+    where('userId', '==', clean),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as Partial<DragonTigerBet>)
+        .filter(
+          (b): b is DragonTigerBet =>
+            Boolean(b) &&
+            (b.mode === 'dragon_tiger' || b.gameType === 'dragon_tiger') &&
+            isValidDragonTigerSide(b.side)
+        )
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+      onData(list);
+    },
+    () => {
+      // Silently ignore background listener errors
+    }
+  );
+}
+
+/**
+ * Real-time listener for all recent Dragon Tiger bets (for Admin live round volume breakdown).
+ */
+export function subscribeToAllDragonTigerBets(
+  onData: (bets: DragonTigerBet[]) => void
+) {
+  const q = query(collection(db, 'bets'), orderBy('createdAt', 'desc'), limit(250));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as Partial<DragonTigerBet>)
+        .filter(
+          (b): b is DragonTigerBet =>
+            Boolean(b) &&
+            (b.mode === 'dragon_tiger' || b.gameType === 'dragon_tiger') &&
+            isValidDragonTigerSide(b.side)
+        );
+      onData(list);
+    },
+    () => {
+      // Silently ignore background listener errors
+    }
+  );
+}
+
+/**
+ * Admin-only override for Dragon Tiger: force Dragon, Tiger, Tie, or reset to Auto (null).
+ */
+export async function setDragonTigerPresetInFirestore(params: {
+  periodId: string;
+  side: DragonTigerSide | null;
+  isCurrentPeriod: boolean;
+  adminMobile: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanAdmin = params.adminMobile.replace(/\D/g, '').slice(-10);
+  if (!isConfiguredAdminMobile(cleanAdmin)) {
+    return { ok: false, error: 'Unauthorized: admin privileges required.' };
+  }
+  const now = getServerNowMs();
+
+  try {
+    await withTimeout(
+      runTransaction(db, async (tx) => {
+        const gsRef = doc(db, 'gameState', DT_DOC_ID);
+        const apRef = doc(db, 'admin_presets', DT_DOC_ID);
+
+        const [gsSnap, apSnap] = await Promise.all([tx.get(gsRef), tx.get(apRef)]);
+        const gsData = gsSnap.exists() ? (gsSnap.data() as Record<string, unknown>) : {};
+        const apData = apSnap.exists() ? (apSnap.data() as Record<string, unknown>) : {};
+
+        const mergedPresets: Record<string, DragonTigerSide> = {
+          ...sanitizeDragonTigerPresets(gsData.periodPresets),
+          ...sanitizeDragonTigerPresets(apData.periodPresets),
+        };
+
+        if (params.side === null) {
+          delete mergedPresets[params.periodId];
+        } else {
+          mergedPresets[params.periodId] = params.side;
+        }
+
+        const nextForced: DragonTigerSide | null = params.isCurrentPeriod
+          ? params.side
+          : isValidDragonTigerSide(gsData.forcedResult)
+          ? gsData.forcedResult
+          : null;
+
+        tx.set(
+          gsRef,
+          {
+            mode: DT_DOC_ID,
+            forcedResult: nextForced,
+            periodPresets: mergedPresets,
+            updatedAt: now,
+            updatedBy: cleanAdmin,
+          },
+          { merge: true }
+        );
+
+        tx.set(
+          apRef,
+          {
+            mode: DT_DOC_ID,
+            preset: nextForced,
+            periodPresets: mergedPresets,
+            updatedAt: now,
+            updatedBy: cleanAdmin,
+          },
+          { merge: true }
+        );
+      }),
+      10000
+    );
+    return { ok: true };
+  } catch (error) {
+    reportFirestoreError(error, OperationType.WRITE, 'admin_presets/dragon_tiger');
+    return {
+      ok: false,
+      error: formatFriendlyFirebaseError(
+        error,
+        'Could not save Dragon Tiger override. Please retry.'
+      ),
+    };
+  }
+}
+
+/**
+ * Atomic Dragon Tiger bet placement:
+ * - Verifies balance & active status
+ * - Deducts stake from `users/{mobile}.balance`
+ * - Increments `completedWager` and `totalWagered`
+ * - Writes pending bet in `bets` (`mode: 'dragon_tiger'`)
+ * - Logs `'bet'` entry in `transactions`
+ */
+export async function placeDragonTigerBetInFirestore(params: {
+  userMobile: string;
+  period: string;
+  side: DragonTigerSide;
+  amount: number;
+}): Promise<{ ok: boolean; error?: string; bet?: DragonTigerBet; balanceAfter?: number }> {
+  const cleanMobile = params.userMobile.replace(/\D/g, '').slice(-10);
+  const amount = roundCurrency(params.amount);
+
+  if (cleanMobile.length !== 10) {
+    return { ok: false, error: 'Please log in to place a bet.' };
+  }
+  if (!Number.isFinite(amount) || amount < 10) {
+    return { ok: false, error: 'Minimum bet amount is ₹10.' };
+  }
+  if (amount > 500000) {
+    return { ok: false, error: 'Maximum bet amount per tap is ₹5,00,000.' };
+  }
+
+  const periodInfo = getDragonTigerPeriodInfo(getServerNowMs());
+  if (periodInfo.phase !== 'betting' || periodInfo.period !== params.period) {
+    return { ok: false, error: 'Betting closed — dealing cards for this round.' };
+  }
+
+  const now = getServerNowMs();
+  const betId = `dt-${cleanMobile}-${params.period}-${now}-${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+  const orderNumber = `DT${params.period.slice(-6)}${String(now).slice(-5)}`;
+  const sideLabel =
+    params.side === 'dragon' ? 'Dragon' : params.side === 'tiger' ? 'Tiger' : 'Tie';
+
+  try {
+    let createdBet: DragonTigerBet | undefined;
+    let finalBalance = 0;
+
+    await withTimeout(
+      runTransaction(db, async (tx) => {
+        const userRef = doc(db, 'users', cleanMobile);
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists()) {
+          throw new Error('Account not found.');
+        }
+        const userData = userSnap.data() as UserAccount;
+        if (userData.status === 'blocked') {
+          throw new Error('Your account is blocked.');
+        }
+        const currentBalance = roundCurrency(Number(userData.balance) || 0);
+        if (currentBalance < amount) {
+          throw new Error('Insufficient wallet balance.');
+        }
+
+        const balanceAfter = roundCurrency(currentBalance - amount);
+        const prevCompletedWager = roundCurrency(Number(userData.completedWager) || 0);
+        const prevTotalWagered = roundCurrency(Number(userData.totalWagered) || 0);
+        finalBalance = balanceAfter;
+
+        tx.update(userRef, {
+          balance: balanceAfter,
+          completedWager: roundCurrency(prevCompletedWager + amount),
+          totalWagered: roundCurrency(prevTotalWagered + amount),
+          updatedAt: serverTimestamp(),
+        });
+
+        const betDoc: DragonTigerBet = {
+          id: betId,
+          userId: cleanMobile,
+          mode: 'dragon_tiger',
+          gameType: 'dragon_tiger',
+          orderNumber,
+          period: params.period,
+          side: params.side,
+          amount,
+          status: 'pending',
+          payout: 0,
+          netProfit: -amount,
+          createdAt: now,
+        };
+        createdBet = betDoc;
+        tx.set(doc(db, 'bets', betId), betDoc);
+
+        const txId = `tx-dtbet-${cleanMobile}-${now}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}`;
+        const txDoc: WalletTransaction = {
+          id: txId,
+          userId: cleanMobile,
+          type: 'bet',
+          amount: -amount,
+          balanceAfter,
+          title: `Dragon Tiger Bet • ${sideLabel}`,
+          subtitle: `Period ${params.period} • Order ${orderNumber}`,
+          timestamp: now,
+        };
+        tx.set(doc(db, 'transactions', txId), txDoc);
+      }),
+      10000
+    );
+
+    return { ok: true, bet: createdBet, balanceAfter: finalBalance };
+  } catch (error) {
+    const msg =
+      error instanceof Error &&
+      (error.message.includes('Insufficient') ||
+        error.message.includes('blocked') ||
+        error.message.includes('Account not found'))
+        ? error.message
+        : formatFriendlyFirebaseError(error, 'Could not place Dragon Tiger bet. Please retry.');
+    return { ok: false, error: msg };
+  }
+}
+
+/**
+ * Atomic Dragon Tiger round roll & settlement for a period:
+ * - Ensures all devices receive the exact same Dragon & Tiger cards (saved in `gameState/dragon_tiger.history`)
+ * - Respects Admin forced override (`dragon` / `tiger` / `tie`) if set for that period
+ * - Atomically settles all pending Dragon Tiger bets for `userMobile` in `period`
+ * - Credits payouts (2x Dragon/Tiger, 50% Tie refund, 9x Tie) and logs `'win'` / `'refund'` transactions
+ */
+export async function settleDragonTigerRoundInFirestore(params: {
+  period: string;
+  userMobile: string;
+}): Promise<{
+  ok: boolean;
+  result?: DragonTigerRoundResult;
+  totalBet: number;
+  totalPayout: number;
+  netProfit: number;
+  settledCount: number;
+}> {
+  const cleanMobile = params.userMobile.replace(/\D/g, '').slice(-10);
+  const now = getServerNowMs();
+
+  try {
+    // Query this player's pending bets for the period before entering transaction
+    let pendingBetIds: string[] = [];
+    if (cleanMobile.length === 10) {
+      const q = query(
+        collection(db, 'bets'),
+        where('userId', '==', cleanMobile),
+        limit(120)
+      );
+      const snap = await withTimeout(getDocs(q), 8000);
+      pendingBetIds = snap.docs
+        .filter((d) => {
+          const data = d.data() as Partial<DragonTigerBet>;
+          return (
+            (data.mode === 'dragon_tiger' || data.gameType === 'dragon_tiger') &&
+            data.period === params.period &&
+            data.status === 'pending'
+          );
+        })
+        .map((d) => d.id);
+    }
+
+    let officialResult: DragonTigerRoundResult | undefined;
+    let totalBet = 0;
+    let totalPayout = 0;
+    let totalNet = 0;
+    let settledCount = 0;
+
+    await withTimeout(
+      runTransaction(db, async (tx) => {
+        const gsRef = doc(db, 'gameState', DT_DOC_ID);
+        const apRef = doc(db, 'admin_presets', DT_DOC_ID);
+        const userRef = cleanMobile.length === 10 ? doc(db, 'users', cleanMobile) : null;
+
+        const [gsSnap, apSnap, userSnap, ...betSnaps] = await Promise.all([
+          tx.get(gsRef),
+          tx.get(apRef).catch(() => null),
+          userRef ? tx.get(userRef) : Promise.resolve(null),
+          ...pendingBetIds.map((id) => tx.get(doc(db, 'bets', id))),
+        ]);
+
+        const gsData = gsSnap.exists() ? (gsSnap.data() as Record<string, unknown>) : {};
+        const apData =
+          apSnap && apSnap.exists() ? (apSnap.data() as Record<string, unknown>) : {};
+
+        const existingHistory = sanitizeDragonTigerHistory(gsData.history);
+        const alreadyRolled = existingHistory.find((r) => r.period === params.period);
+
+        if (alreadyRolled) {
+          officialResult = alreadyRolled;
+        } else {
+          const gsPresets = sanitizeDragonTigerPresets(gsData.periodPresets);
+          const apPresets = sanitizeDragonTigerPresets(apData.periodPresets);
+          const periodOverride = apPresets[params.period] ?? gsPresets[params.period];
+          const globalForced = isValidDragonTigerSide(apData.preset)
+            ? apData.preset
+            : isValidDragonTigerSide(gsData.forcedResult)
+            ? gsData.forcedResult
+            : null;
+          const forcedSide = periodOverride ?? globalForced;
+
+          officialResult = generateDragonTigerRound(params.period, now, forcedSide);
+
+          const nextHistory = [
+            officialResult,
+            ...existingHistory.filter((r) => r.period !== params.period),
+          ].slice(0, 30);
+
+          const remainingPresets = { ...gsPresets };
+          delete remainingPresets[params.period];
+
+          tx.set(
+            gsRef,
+            {
+              mode: DT_DOC_ID,
+              history: nextHistory,
+              forcedResult: null,
+              periodPresets: remainingPresets,
+              lastSettledPeriod: params.period,
+              updatedAt: now,
+            },
+            { merge: true }
+          );
+        }
+
+        // Settle this player's pending bets for this period
+        if (userRef && userSnap && userSnap.exists() && officialResult) {
+          const userData = userSnap.data() as UserAccount;
+          let runningBalance = roundCurrency(Number(userData.balance) || 0);
+          let balanceChanged = false;
+
+          for (const bSnap of betSnaps) {
+            if (!bSnap.exists()) continue;
+            const b = bSnap.data() as DragonTigerBet;
+            if (b.status !== 'pending' || b.period !== params.period) continue;
+
+            const evalRes = evaluateDragonTigerBet(
+              b.side,
+              b.amount,
+              officialResult.winner
+            );
+
+            totalBet = roundCurrency(totalBet + b.amount);
+            totalPayout = roundCurrency(totalPayout + evalRes.payout);
+            totalNet = roundCurrency(totalNet + evalRes.netProfit);
+            settledCount += 1;
+
+            tx.update(bSnap.ref, {
+              status: evalRes.status,
+              payout: evalRes.payout,
+              netProfit: evalRes.netProfit,
+              dragonCard: officialResult.dragonCard,
+              tigerCard: officialResult.tigerCard,
+              winner: officialResult.winner,
+            });
+
+            if (evalRes.payout > 0) {
+              runningBalance = roundCurrency(runningBalance + evalRes.payout);
+              balanceChanged = true;
+
+              const txId = `tx-dtwin-${cleanMobile}-${b.id.slice(-8)}-${now}`;
+              const winnerLabel =
+                officialResult.winner === 'dragon'
+                  ? 'Dragon'
+                  : officialResult.winner === 'tiger'
+                  ? 'Tiger'
+                  : 'Tie';
+              const txDoc: WalletTransaction = {
+                id: txId,
+                userId: cleanMobile,
+                type: evalRes.status === 'refund' ? 'refund' : 'win',
+                amount: evalRes.payout,
+                balanceAfter: runningBalance,
+                title:
+                  evalRes.status === 'refund'
+                    ? 'Dragon Tiger Tie Refund (50%)'
+                    : `Dragon Tiger Win • ${winnerLabel}`,
+                subtitle: `Period ${params.period} • D:${officialResult.dragonCard.label}${officialResult.dragonCard.symbol} vs T:${officialResult.tigerCard.label}${officialResult.tigerCard.symbol}`,
+                timestamp: now,
+              };
+              tx.set(doc(db, 'transactions', txId), txDoc);
+            }
+          }
+
+          if (balanceChanged) {
+            tx.update(userRef, {
+              balance: runningBalance,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      }),
+      10000
+    );
+
+    return {
+      ok: true,
+      result: officialResult,
+      totalBet,
+      totalPayout,
+      netProfit: totalNet,
+      settledCount,
+    };
+  } catch {
+    // Graceful fallback if offline
+    return {
+      ok: false,
+      result: generateDragonTigerRound(params.period, now, null),
+      totalBet: 0,
+      totalPayout: 0,
+      netProfit: 0,
+      settledCount: 0,
+    };
+  }
+}
+

@@ -22,11 +22,13 @@ import {
 import { Language, SiteConfig } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
+import { DEFAULT_HERO_GIF_URL } from '../services/firestoreSync';
 import {
   getLoginRateLimitState,
   MAX_LOGIN_ATTEMPTS,
   recordFailedLoginAttempt,
   resetLoginRateLimit,
+  sanitizeSafeQrImageUrl,
   sanitizeSupportTelegramUrl,
 } from '../utils/security';
 
@@ -117,6 +119,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [guestSupportError, setGuestSupportError] = useState<string | null>(null);
   const [guestSupportSent, setGuestSupportSent] = useState(false);
   const [guestSupportSending, setGuestSupportSending] = useState(false);
+
+  // Instant zero-delay preloading of the post-login Royal GIF while user is on Login/Register screen
+  useEffect(() => {
+    const gifUrl =
+      sanitizeSafeQrImageUrl(siteConfig?.heroBannerGifUrl) ||
+      DEFAULT_HERO_GIF_URL ||
+      '/royal-hero.gif';
+    const preloader = new Image();
+    preloader.src = gifUrl;
+  }, [siteConfig?.heroBannerGifUrl]);
 
   // Live 1-second countdown during login lockout
   useEffect(() => {

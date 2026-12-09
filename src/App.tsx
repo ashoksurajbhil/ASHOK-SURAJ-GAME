@@ -1,10 +1,21 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { CheckCircle2, Headphones, Info, RefreshCw, WifiOff } from 'lucide-react';
+import {
+  CheckCircle2,
+  Headphones,
+  Info,
+  RefreshCw,
+  WifiOff,
+} from 'lucide-react';
 import {
   BetSelection,
+  DragonTigerBet,
+  DragonTigerControlState,
+  DragonTigerRoundResult,
+  DragonTigerSide,
   ForcedResultsMap,
   GameModeId,
+  HomeGameId,
   NavTab,
   PaymentRequest,
   PeriodPresetsMap,
@@ -36,7 +47,9 @@ import { soundEngine } from './utils/sound';
 import {
   getOrCreateDeviceId,
   isConfiguredAdminMobile,
+  sanitizeSafeQrImageUrl,
 } from './utils/security';
+import { seedDragonTigerHistory } from './utils/dragonTiger';
 import {
   auth,
   authEmailToMobile,
@@ -54,23 +67,30 @@ import {
   claimCheckInInFirestore,
   claimMissionInFirestore,
   claimPromotionCommissionInFirestore,
+  DEFAULT_HERO_GIF_URL,
   DEFAULT_SITE_CONFIG,
   ensureConfiguredAdminRoleInFirestore,
   getAuthoritativeServerNowMs,
   loginUserFromFirestore,
   markSupportMessagesReadInFirestore,
   placeBetInFirestore,
+  placeDragonTigerBetInFirestore,
   processPaymentRequestInFirestore,
   registerUserInFirestore,
   rollRoundAndSettleInFirestore,
   saveGlobalSettingsInFirestore,
   sendSupportMessageInFirestore,
+  setDragonTigerPresetInFirestore,
   setPeriodPresetInFirestore,
+  settleDragonTigerRoundInFirestore,
   settleOverduePendingBetsInFirestore,
   submitPaymentRequestInFirestore,
   subscribeToAdminPresets,
+  subscribeToAllDragonTigerBets,
   subscribeToAllSupportMessages,
   subscribeToBets,
+  subscribeToDragonTigerControl,
+  subscribeToDragonTigerUserBets,
   subscribeToGameState,
   subscribeToLevel2Referrals,
   subscribeToPendingPaymentRequests,
@@ -91,11 +111,7 @@ import {
 } from './services/firestoreSync';
 import { AuthScreen } from './components/AuthScreen';
 import { AdminPanel } from './components/AdminPanel';
-import { WalletHeader } from './components/WalletHeader';
-import { GameModeTabs } from './components/GameModeTabs';
-import { PeriodBanner } from './components/PeriodBanner';
-import { BettingBoard } from './components/BettingBoard';
-import { HistorySection } from './components/HistorySection';
+import { HomeView } from './components/HomeView';
 import { BetSlipModal } from './components/BetSlipModal';
 import { ResultModal } from './components/ResultModal';
 import { HowToPlayModal } from './components/HowToPlayModal';
@@ -103,7 +119,6 @@ import { CustomerSupportModal } from './components/CustomerSupportModal';
 import { WebsiteQrModal } from './components/WebsiteQrModal';
 import { PostLoginGifSplash } from './components/PostLoginGifSplash';
 import { WelcomePopupModal } from './components/WelcomePopupModal';
-import { HomePromoSlider } from './components/HomePromoSlider';
 import {
   FIRST_DEPOSIT_DISMISS_STORAGE_KEY,
   FirstDepositBonusModal,
@@ -221,7 +236,14 @@ export default function App() {
   // Active UI state
   const [adminViewOpen, setAdminViewOpen] = useState<boolean>(false);
   const [navTab, setNavTab] = useState<NavTab>('home');
+  const [selectedGame, setSelectedGame] = useState<HomeGameId>('lobby');
   const [activeMode, setActiveMode] = useState<GameModeId>('1m');
+  const [dragonTigerState, setDragonTigerState] = useState<DragonTigerControlState>(() => ({
+    forcedResult: null,
+    periodPresets: {},
+    history: seedDragonTigerHistory(16),
+  }));
+  const [dragonTigerBets, setDragonTigerBets] = useState<DragonTigerBet[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => getServerNowMs());
   const [quickMultiplier, setQuickMultiplier] = useState<number>(1);
   const [betSelection, setBetSelection] = useState<BetSelection | null>(null);
@@ -229,9 +251,10 @@ export default function App() {
   const [howToPlayOpen, setHowToPlayOpen] = useState<boolean>(false);
   const [supportModalOpen, setSupportModalOpen] = useState<boolean>(false);
   const [websiteQrModalOpen, setWebsiteQrModalOpen] = useState<boolean>(false);
-  const [justLoggedIn, setJustLoggedIn] = useState<boolean>(false);
-  const [welcomePopupOpen, setWelcomePopupOpen] = useState<boolean>(false);
+  const [showPostLoginGif, setShowPostLoginGif] = useState<boolean>(false);
+  const [showWelcomePopup, setShowWelcomePopup] = useState<boolean>(false);
   const [firstDepositModalOpen, setFirstDepositModalOpen] = useState<boolean>(false);
+  const hasPlayedGifForSessionRef = useRef<boolean>(false);
   const [walletModalMode, setWalletModalMode] = useState<'deposit' | 'withdraw' | null>(null);
   const [resultPopup, setResultPopup] = useState<ResultPopupData | null>(null);
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
@@ -256,8 +279,6 @@ export default function App() {
   const overdueSettleLockRef = useRef<boolean>(false);
   const lastOverdueSettleAtRef = useRef<number>(0);
   const adminOpenLockRef = useRef<boolean>(false);
-  const prevSessionMobileRef = useRef<string | null>(session.currentUserMobile);
-  const postLoginSequenceShownRef = useRef<string>('');
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
@@ -823,6 +844,12 @@ export default function App() {
             }
           )
         );
+
+        unsubs.push(
+          subscribeToAllDragonTigerBets((dtList) => {
+            setDragonTigerBets(dtList);
+          })
+        );
       } else if (session.currentUserMobile) {
         setPendingPaymentRequests([]);
         unsubs.push(
@@ -834,6 +861,12 @@ export default function App() {
             },
             handleSnapshotError
           )
+        );
+
+        unsubs.push(
+          subscribeToDragonTigerUserBets(session.currentUserMobile, (dtList) => {
+            setDragonTigerBets(dtList);
+          })
         );
 
         unsubs.push(
@@ -861,6 +894,12 @@ export default function App() {
           )
         );
       }
+
+      unsubs.push(
+        subscribeToDragonTigerControl((dtState) => {
+          setDragonTigerState(dtState);
+        })
+      );
 
       unsubs.push(
         subscribeToSettings(
@@ -1229,39 +1268,27 @@ export default function App() {
     }
   }, [currentUser, navTab, connectionStatus, allBets, triggerOverdueSettlement]);
 
-  // Post-Login Sequence (NEVER plays before login):
-  // Step 1: 2.5s Royal GIF Splash (PostLoginGifSplash) -> Step 2: WelcomePopupModal -> Step 3: FirstDepositBonusModal
+  // Eagerly preload the Royal Girl & Tiger GIF on mount so it renders with 0ms delay after login
   useEffect(() => {
-    const prevMobile = prevSessionMobileRef.current;
-    const nextMobile = session.currentUserMobile;
-    prevSessionMobileRef.current = nextMobile;
+    const gifUrl =
+      sanitizeSafeQrImageUrl(siteConfig.heroBannerGifUrl) ||
+      DEFAULT_HERO_GIF_URL ||
+      '/royal-hero.gif';
+    const preloader = new Image();
+    preloader.src = gifUrl;
+  }, [siteConfig.heroBannerGifUrl]);
 
-    if (!nextMobile) {
-      setJustLoggedIn(false);
-      return;
-    }
-
-    if (
-      !prevMobile &&
-      nextMobile &&
-      !adminViewOpen &&
-      postLoginSequenceShownRef.current !== nextMobile
-    ) {
-      postLoginSequenceShownRef.current = nextMobile;
-      setWelcomePopupOpen(false);
-      setFirstDepositModalOpen(false);
-      setJustLoggedIn(true);
-    }
-  }, [session.currentUserMobile, adminViewOpen]);
-
-  const handleFinishPostLoginGif = useCallback(() => {
-    setJustLoggedIn(false);
-    setWelcomePopupOpen(true);
+  // Strict one-way Post-Login transition: PostLoginGifSplash -> WelcomePopupModal -> FirstDepositBonusModal
+  const handlePostLoginGifFinish = useCallback(() => {
+    if (hasPlayedGifForSessionRef.current) return;
+    hasPlayedGifForSessionRef.current = true;
+    setShowPostLoginGif(false);
+    setShowWelcomePopup(true);
   }, []);
 
   const handleConfirmWelcomePopup = useCallback(() => {
     soundEngine.playClick();
-    setWelcomePopupOpen(false);
+    setShowWelcomePopup(false);
     const todayIst = getIstDateKey(getServerNowMs());
     let dismissedToday = false;
     try {
@@ -1510,11 +1537,11 @@ export default function App() {
       setNavTab('home');
       setAdminViewOpen(false);
       setSupportModalOpen(false);
-      // Trigger Step 1 of post-login sequence: 2.5s Royal GIF -> Welcome -> First Deposit
-      postLoginSequenceShownRef.current = res.user.mobile;
-      setWelcomePopupOpen(false);
+      // Trigger Step 1 of post-login sequence ONLY ONCE on fresh login: 2.2s Royal GIF -> Welcome -> First Deposit
+      hasPlayedGifForSessionRef.current = false;
+      setShowWelcomePopup(false);
       setFirstDepositModalOpen(false);
-      setJustLoggedIn(true);
+      setShowPostLoginGif(true);
       soundEngine.playBetConfirm();
       showToast(`Welcome back, ${res.user.nickname}!`);
       return null;
@@ -1563,11 +1590,11 @@ export default function App() {
       setNavTab('home');
       setAdminViewOpen(false);
       setSupportModalOpen(false);
-      // Trigger Step 1 of post-login sequence: 2.5s Royal GIF -> Welcome -> First Deposit
-      postLoginSequenceShownRef.current = res.user.mobile;
-      setWelcomePopupOpen(false);
+      // Trigger Step 1 of post-login sequence ONLY ONCE on fresh registration
+      hasPlayedGifForSessionRef.current = false;
+      setShowWelcomePopup(false);
       setFirstDepositModalOpen(false);
-      setJustLoggedIn(true);
+      setShowPostLoginGif(true);
       soundEngine.playWin();
       showToast(
         res.duplicateDeviceRestricted || res.user.balance <= 0
@@ -1590,6 +1617,7 @@ export default function App() {
     setUsers([]);
     setLevel2Referrals([]);
     setAllBets([]);
+    setDragonTigerBets([]);
     setSubordinateBets([]);
     setTransactions([]);
     setPaymentRequests([]);
@@ -1597,19 +1625,136 @@ export default function App() {
     setSupportMessages([]);
     setConnectionStatus('online');
     setAdminViewOpen(false);
+    setSelectedGame('lobby');
     setSupportModalOpen(false);
     setWebsiteQrModalOpen(false);
-    setJustLoggedIn(false);
-    setWelcomePopupOpen(false);
+    hasPlayedGifForSessionRef.current = false;
+    setShowPostLoginGif(false);
+    setShowWelcomePopup(false);
     setFirstDepositModalOpen(false);
-    postLoginSequenceShownRef.current = '';
-    prevSessionMobileRef.current = null;
     setBetSelection(null);
     setResultPopup(null);
     setWalletModalMode(null);
     soundEngine.playClick();
     showToast('Logged out successfully', 'info');
   }, [showToast]);
+
+  // ============================================================================
+  // DRAGON TIGER LIVE HANDLERS (WALLET BET, SETTLEMENT & ADMIN OVERRIDE)
+  // ============================================================================
+  const handlePlaceDragonTigerBet = useCallback(
+    async ({
+      period,
+      side,
+      amount,
+    }: {
+      period: string;
+      side: DragonTigerSide;
+      amount: number;
+    }): Promise<boolean> => {
+      const mobile = currentUserMobileRef.current;
+      if (!mobile) return false;
+
+      const res = await placeDragonTigerBetInFirestore({
+        userMobile: mobile,
+        period,
+        side,
+        amount,
+      });
+
+      if (!res.ok) {
+        showToast(res.error || 'Could not place bet right now.', 'info');
+        return false;
+      }
+
+      soundEngine.playBetConfirm();
+      const sideLabel =
+        side === 'dragon' ? 'Dragon' : side === 'tiger' ? 'Tiger' : 'Tie';
+      showToast(`Bet ${formatINR(amount)} placed on ${sideLabel}!`);
+      return true;
+    },
+    [showToast]
+  );
+
+  const handleRevealDragonTigerRound = useCallback(
+    async (period: string): Promise<DragonTigerRoundResult | null> => {
+      const mobile = currentUserMobileRef.current ?? '';
+      const res = await settleDragonTigerRoundInFirestore({
+        period,
+        userMobile: mobile,
+      });
+
+      if (res.result) {
+        setDragonTigerState((prev) => ({
+          ...prev,
+          history: [
+            res.result!,
+            ...prev.history.filter((r) => r.period !== res.result!.period),
+          ].slice(0, 30),
+        }));
+      }
+
+      if (res.settledCount > 0) {
+        if (res.totalPayout > 0 && res.netProfit >= 0) {
+          soundEngine.playWin(`dt:${period}`);
+          showToast(
+            `Dragon Tiger Win! +${formatINR(res.totalPayout)} credited to wallet`
+          );
+        } else if (res.totalPayout > 0) {
+          soundEngine.playClick();
+          showToast(
+            `Tie! 50% stake refund (+${formatINR(res.totalPayout)}) credited`,
+            'info'
+          );
+        } else {
+          soundEngine.playLoss(`dt:${period}`);
+        }
+      }
+
+      return res.result ?? null;
+    },
+    [showToast]
+  );
+
+  const handleSetDragonTigerPreset = useCallback(
+    async ({
+      periodId,
+      side,
+      isCurrentPeriod,
+    }: {
+      periodId: string;
+      side: DragonTigerSide | null;
+      isCurrentPeriod: boolean;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const rawMobile = currentUserMobileRef.current;
+      if (!rawMobile) {
+        return { ok: false, error: 'Unauthorized: admin privileges required.' };
+      }
+      const adminMobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
+      if (!isConfiguredAdminMobile(adminMobile)) {
+        showToast('Unauthorized: verified admin privileges required.', 'info');
+        return { ok: false, error: 'Unauthorized: verified admin privileges required.' };
+      }
+
+      const res = await setDragonTigerPresetInFirestore({
+        periodId,
+        side,
+        isCurrentPeriod,
+        adminMobile,
+      });
+      if (res.ok) {
+        showToast(
+          side
+            ? `Dragon Tiger locked to ${side.toUpperCase()} for ${periodId}`
+            : `Dragon Tiger reset to Auto Fair for ${periodId}`
+        );
+      } else if (res.error) {
+        showToast(res.error, 'info');
+      }
+      return res;
+    },
+    [showToast]
+  );
 
   // ============================================================================
   // PLAYER GAMEPLAY & WALLET HANDLERS (ATOMIC FIRESTORE TRANSACTIONS)
@@ -2480,12 +2625,15 @@ export default function App() {
           siteConfig={siteConfig}
           forcedResults={forcedResults}
           periodPresets={periodPresets}
+          dragonTigerState={dragonTigerState}
+          dragonTigerBets={dragonTigerBets}
           onExitToPlayer={() => {
             soundEngine.playClick();
             setAdminViewOpen(false);
           }}
           onLogout={handleLogout}
           onSetPeriodPreset={handleSetPeriodPreset}
+          onSetDragonTigerPreset={handleSetDragonTigerPreset}
           onAdjustUserBalance={handleAdjustUserBalance}
           onToggleBlockUser={handleToggleBlockUser}
           onProcessRequest={handleProcessRequest}
@@ -2562,135 +2710,113 @@ export default function App() {
     <div className="min-h-screen bg-[#11131A] flex justify-center">
       {toastOverlay}
 
-      {/* Post-Login Step 1: 2.5s Full-Screen Royal Girl & Tiger Animated GIF Splash */}
-      <PostLoginGifSplash
-        isOpen={justLoggedIn}
-        siteConfig={siteConfig}
-        durationMs={2500}
-        onFinish={handleFinishPostLoginGif}
-      />
-
       <div className="relative w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] pb-20 overflow-x-hidden">
         {connectionBanner}
-        {/* TAB 1: HOME (WINGO GAME LOBBY) */}
+        {/* TAB 1: HOME (ALL GAMES LOBBY + ON-DEMAND WINGO / DRAGON TIGER) */}
         {navTab === 'home' && (
-          <main>
-            <WalletHeader
-              siteName={siteConfig.siteName}
-              balance={currentUser.balance}
-              language={session.preferences.language}
-              soundEnabled={session.preferences.soundEnabled}
-              marqueeItems={combinedMarquee}
-              isAdmin={isCurrentUserAdmin}
-              pendingRequestsCount={pendingPaymentRequestsCount}
-              onOpenAdminPanel={handleOpenAdminPanel}
-              onToggleSound={() => {
-                const next = !session.preferences.soundEnabled;
-                handleUpdatePreferences({ soundEnabled: next });
-                showToast(next ? 'Sound effects ON' : 'Sound effects OFF', 'info');
-              }}
-              onToggleLanguage={() => {
-                const next = session.preferences.language === 'en' ? 'hi' : 'en';
-                handleUpdatePreferences({ language: next });
-                soundEngine.playClick();
-                showToast(
-                  next === 'hi' ? 'भाषा हिन्दी में बदली गई' : 'Switched to English',
-                  'info'
-                );
-              }}
-              onRefreshBalance={() => {
-                soundEngine.playClick();
-                showToast(`Live balance: ${formatINR(currentUser.balance)}`, 'info');
-              }}
-              onOpenDeposit={() => {
-                soundEngine.playClick();
-                setWalletModalMode('deposit');
-              }}
-              onOpenWithdraw={() => {
-                soundEngine.playClick();
-                setWalletModalMode('withdraw');
-              }}
-            />
-
-            <HomePromoSlider
-              siteConfig={siteConfig}
-              onSelectTarget={handlePromoBannerTarget}
-            />
-
-            <GameModeTabs
-              activeMode={activeMode}
-              onSelectMode={(m) => {
-                soundEngine.playClick();
-                setActiveMode(m);
-              }}
-            />
-
-            <PeriodBanner
-              mode={activeMode}
-              period={activePeriodInfo.period}
-              timeLeft={activePeriodInfo.timeLeft}
-              recentResults={activeModeHistory}
-              waitingPeriod={activeWaitingPeriod}
-              language={session.preferences.language}
-              onOpenHowToPlay={() => {
-                soundEngine.playClick();
-                setHowToPlayOpen(true);
-              }}
-            />
-
-            <BettingBoard
-              timeLeft={activePeriodInfo.timeLeft}
-              waitingPeriod={activeWaitingPeriod}
-              selectedMultiplier={quickMultiplier}
-              onSelectMultiplier={(m) => {
-                soundEngine.playClick();
-                setQuickMultiplier(m);
-              }}
-              onLockedAttempt={(reason) => {
-                showToast(
-                  reason === 'waiting'
-                    ? 'Waiting for official result confirmation...'
-                    : 'Betting Closed — Calculating Result',
-                  'info'
-                );
-              }}
-              onOpenBetSlip={(sel) => {
-                if (activeWaitingPeriod) {
-                  showToast('Waiting for official result confirmation...', 'info');
-                  return;
-                }
-                const liveNow = getServerNowMs();
-                const liveInfo = getPeriodInfoForTime(activeMode, liveNow);
-                if (
-                  activePeriodInfo.timeLeft <= 5 ||
-                  liveInfo.timeLeft <= 5 ||
-                  liveInfo.periodEndMs - liveNow <= 5000
-                ) {
-                  showToast('Betting Closed — Calculating Result', 'info');
-                  return;
-                }
-                if (currentUser.status === 'blocked') {
-                  showToast('Your account is blocked.', 'info');
-                  return;
-                }
-                soundEngine.playClick();
-                setBetSelection(sel);
-              }}
-              activeRoundBets={activeRoundBets}
-              language={session.preferences.language}
-            />
-
-            <HistorySection
-              activeMode={activeMode}
-              history={activeModeHistory}
-              waitingPeriod={activeWaitingPeriod}
-              userBets={currentUserBets}
-              language={session.preferences.language}
-              onOpenMyHistory={() => {
-                void triggerOverdueSettlement(true);
-              }}
-            />
-          </main>
+          <HomeView
+            currentUser={currentUser}
+            siteConfig={siteConfig}
+            language={session.preferences.language}
+            soundEnabled={session.preferences.soundEnabled}
+            marqueeItems={combinedMarquee}
+            isAdmin={isCurrentUserAdmin}
+            pendingRequestsCount={pendingPaymentRequestsCount}
+            selectedGame={selectedGame}
+            onSelectGame={(game) => {
+              soundEngine.playClick();
+              setSelectedGame(game);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            nowMs={nowMs}
+            activeMode={activeMode}
+            activePeriod={activePeriodInfo.period}
+            activeTimeLeft={activePeriodInfo.timeLeft}
+            activeModeHistory={activeModeHistory}
+            activeWaitingPeriod={activeWaitingPeriod}
+            quickMultiplier={quickMultiplier}
+            activeRoundBets={activeRoundBets}
+            currentUserBets={currentUserBets}
+            onSelectMode={(m) => {
+              soundEngine.playClick();
+              setActiveMode(m);
+            }}
+            onSelectMultiplier={(m) => {
+              soundEngine.playClick();
+              setQuickMultiplier(m);
+            }}
+            onLockedAttempt={(reason) => {
+              showToast(
+                reason === 'waiting'
+                  ? 'Waiting for official result confirmation...'
+                  : 'Betting Closed — Calculating Result',
+                'info'
+              );
+            }}
+            onOpenBetSlip={(sel) => {
+              if (activeWaitingPeriod) {
+                showToast('Waiting for official result confirmation...', 'info');
+                return;
+              }
+              const liveNow = getServerNowMs();
+              const liveInfo = getPeriodInfoForTime(activeMode, liveNow);
+              if (
+                activePeriodInfo.timeLeft <= 5 ||
+                liveInfo.timeLeft <= 5 ||
+                liveInfo.periodEndMs - liveNow <= 5000
+              ) {
+                showToast('Betting Closed — Calculating Result', 'info');
+                return;
+              }
+              if (currentUser.status === 'blocked') {
+                showToast('Your account is blocked.', 'info');
+                return;
+              }
+              soundEngine.playClick();
+              setBetSelection(sel);
+            }}
+            onOpenHowToPlay={() => {
+              soundEngine.playClick();
+              setHowToPlayOpen(true);
+            }}
+            onOpenMyHistory={() => {
+              void triggerOverdueSettlement(true);
+            }}
+            dragonTigerState={dragonTigerState}
+            dragonTigerUserBets={dragonTigerBets.filter(
+              (b) => b.userId === currentUser.mobile
+            )}
+            onPlaceDragonTigerBet={handlePlaceDragonTigerBet}
+            onRevealDragonTigerRound={handleRevealDragonTigerRound}
+            onOpenAdminPanel={handleOpenAdminPanel}
+            onToggleSound={() => {
+              const next = !session.preferences.soundEnabled;
+              handleUpdatePreferences({ soundEnabled: next });
+              showToast(next ? 'Sound effects ON' : 'Sound effects OFF', 'info');
+            }}
+            onToggleLanguage={() => {
+              const next = session.preferences.language === 'en' ? 'hi' : 'en';
+              handleUpdatePreferences({ language: next });
+              soundEngine.playClick();
+              showToast(
+                next === 'hi' ? 'भाषा हिन्दी में बदली गई' : 'Switched to English',
+                'info'
+              );
+            }}
+            onRefreshBalance={() => {
+              soundEngine.playClick();
+              showToast(`Live balance: ${formatINR(currentUser.balance)}`, 'info');
+            }}
+            onOpenDeposit={() => {
+              soundEngine.playClick();
+              setWalletModalMode('deposit');
+            }}
+            onOpenWithdraw={() => {
+              soundEngine.playClick();
+              setWalletModalMode('withdraw');
+            }}
+            onSelectPromoTarget={handlePromoBannerTarget}
+          />
         )}
 
         {/* TAB 2: ACTIVITY */}
@@ -2866,19 +2992,28 @@ export default function App() {
           onCopy={handleCopy}
         />
 
-        {/* Post-Login Popup 1: Welcome Announcement & Official Links */}
+        {/* Step 1: Post-Login Full-Size Uncropped Royal GIF (unmounts immediately when false) */}
+        {showPostLoginGif && (
+          <PostLoginGifSplash
+            gifUrl={siteConfig.heroBannerGifUrl}
+            durationMs={2200}
+            onFinish={handlePostLoginGifFinish}
+          />
+        )}
+
+        {/* Step 2: Welcome Announcement & Official Links */}
         <WelcomePopupModal
-          isOpen={welcomePopupOpen}
+          isOpen={showWelcomePopup}
           siteConfig={siteConfig}
           onConfirm={handleConfirmWelcomePopup}
           onOpenSupport={() => {
             soundEngine.playClick();
-            setWelcomePopupOpen(false);
+            setShowWelcomePopup(false);
             setSupportModalOpen(true);
           }}
         />
 
-        {/* Post-Login Popup 2: Extra First Deposit Bonus Modal */}
+        {/* Step 3: Extra First Deposit Bonus Modal */}
         <FirstDepositBonusModal
           isOpen={firstDepositModalOpen}
           siteConfig={siteConfig}
