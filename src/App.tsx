@@ -1040,10 +1040,11 @@ export default function App() {
     return null;
   }, [users, session.currentUserMobile, usersLoaded, adminViewOpen, activeUserRole]);
 
-  // Never treat logged-out user as Admin; once logged in, recognize configured Admin or synced admin role immediately
+  // Display Admin header badge & Home dashboard card whenever logged in as configured Admin or admin role
   const isCurrentUserAdmin = Boolean(
     session.currentUserMobile &&
       (isConfiguredAdminMobile(session.currentUserMobile) ||
+        isConfiguredAdminMobile(currentUser?.mobile) ||
         activeUserRole === 'admin' ||
         currentUser?.role === 'admin')
   );
@@ -1835,14 +1836,14 @@ export default function App() {
 
   const handleOpenAdminPanel = useCallback(async () => {
     const rawMobile = currentUserMobileRef.current;
-    if (!rawMobile || adminOpenLockRef.current) return;
+    if (!rawMobile) return;
     const mobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
 
     const liveUser = usersRef.current.find((u) => u.mobile === mobile);
     const alreadyVerifiedAdmin =
       isConfiguredAdminMobile(mobile) ||
       activeUserRoleRef.current === 'admin' ||
-      (liveUser?.role === 'admin' && liveUser.status === 'active');
+      (liveUser?.role === 'admin' && liveUser.status !== 'blocked');
 
     if (alreadyVerifiedAdmin) {
       setActiveUserRole('admin');
@@ -1854,6 +1855,7 @@ export default function App() {
       return;
     }
 
+    if (adminOpenLockRef.current) return;
     adminOpenLockRef.current = true;
     try {
       const isVerifiedAdmin = await verifyAdminRoleInFirestore(mobile);

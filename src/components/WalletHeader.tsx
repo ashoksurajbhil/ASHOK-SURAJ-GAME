@@ -58,11 +58,11 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
       {/* Curved Crimson Header Backdrop */}
       <div className="bg-gradient-to-b from-[#DF2626] via-[#EC3A35] to-[#F95959] pt-3.5 pb-16 px-4 rounded-b-[28px] shadow-sm">
         {/* Top App Bar */}
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-1.5">
           {/* Brand Logo */}
-          <div className="flex items-center gap-2 min-w-0">
-            <BrandLogo alt={siteName} sizeClass="w-9 h-9" />
-            <span className="text-[15px] sm:text-base font-extrabold tracking-tight text-white truncate">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <BrandLogo alt={siteName} sizeClass="w-8 h-8 sm:w-9 sm:h-9" />
+            <span className="text-[14px] sm:text-base font-extrabold tracking-tight text-white truncate">
               {siteName}
             </span>
           </div>
@@ -73,7 +73,7 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
               <button
                 type="button"
                 onClick={onOpenAdminPanel}
-                className="h-9 px-2.5 rounded-full bg-[#181B24] hover:bg-[#232836] active:scale-95 border border-amber-400/70 text-amber-300 text-xs font-extrabold flex items-center gap-1 shadow-md transition cursor-pointer whitespace-nowrap"
+                className="h-8 sm:h-9 px-2.5 rounded-full bg-[#181B24] hover:bg-[#232836] active:scale-95 border border-amber-400/75 text-amber-300 text-xs font-extrabold flex items-center gap-1 shadow-md transition cursor-pointer whitespace-nowrap shrink-0"
                 aria-label="Open Admin Panel"
               >
                 <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
@@ -167,7 +167,7 @@ export const WalletHeader: React.FC<WalletHeaderProps> = ({
                     {t(language, 'openAdminPanel')}
                   </div>
                   <div className="text-[10px] font-medium text-slate-300 truncate">
-                    Result Lock · Payment Requests · Users
+                    Result Lock • Payment Requests • Users
                   </div>
                 </div>
               </div>
