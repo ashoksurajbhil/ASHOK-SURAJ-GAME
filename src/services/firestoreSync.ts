@@ -149,7 +149,7 @@ function sanitizePeriodPresets(
   return cleaned;
 }
 
-export const DEFAULT_HERO_GIF_URL = '/assets/aistudio/1796832712915_0ec08654.gif';
+export const DEFAULT_HERO_GIF_URL = '/assets/aistudio/royal-hero_0ec08654.gif';
 
 export const DEFAULT_PROMO_BANNERS: PromoBannerItem[] = [
   {

@@ -48,7 +48,6 @@ import {
 } from './firebase';
 import {
   adjustUserBalanceInFirestore,
-  adminDirectLoginInFirestore,
   bootstrapFirestoreDefaults,
   changeAdminPasswordInFirestore,
   changeUserPasswordInFirestore,
@@ -432,10 +431,12 @@ export default function App() {
   // ============================================================================
   // FIREBASE BOOTSTRAP + REAL-TIME onSnapshot LISTENERS + OFFLINE/CLOCK RECOVERY
   // ============================================================================
-  const hasActiveSession = Boolean(session.currentUserMobile || authUid);
-  const shouldLoadAdminFeeds = Boolean(
-    session.currentUserMobile && isConfiguredAdminMobile(session.currentUserMobile)
+  const hasActiveSession = Boolean(session.currentUserMobile);
+  const isStrictAdmin = Boolean(
+    session.currentUserMobile &&
+      session.currentUserMobile.replace(/\D/g, '').slice(-10) === '9571157445'
   );
+  const shouldLoadAdminFeeds = isStrictAdmin;
 
   const reauthenticateActiveSession = useCallback(async (): Promise<boolean> => {
     const mobile = currentUserMobileRef.current;
@@ -1056,12 +1057,8 @@ export default function App() {
     return null;
   }, [users, session.currentUserMobile, usersLoaded, adminViewOpen, activeUserRole]);
 
-  // Display Admin header badge & Home dashboard card strictly for configured Admin (9571157445)
-  const isCurrentUserAdmin = Boolean(
-    session.currentUserMobile &&
-      (isConfiguredAdminMobile(session.currentUserMobile) ||
-        isConfiguredAdminMobile(currentUser?.mobile))
-  );
+  // Strict Admin visibility: ONLY when logged in as 9571157445 inside the dashboard
+  const isCurrentUserAdmin = isStrictAdmin;
 
   // Auto-Admin Role Safeguard: if the configured Admin mobile logs in / restores session
   // and its Firestore doc doesn't yet have `role: 'admin'`, automatically sync it.
@@ -1383,7 +1380,7 @@ export default function App() {
           if (rollingPeriodsRef.current.has(rollKey)) continue;
           rollingPeriodsRef.current.add(rollKey);
 
-          if (!firestoreConnectedRef.current) {
+          if (!firestoreConnectedRef.current || !currentUserMobileRef.current) {
             const localResult = generateRoundResult(cfg.id, prevPeriod, currentNow, null);
             confirmOfficialRound(cfg.id, localResult);
             continue;
@@ -1520,48 +1517,6 @@ export default function App() {
       setJustLoggedIn(true);
       soundEngine.playBetConfirm();
       showToast(`Welcome back, ${res.user.nickname}!`);
-      return null;
-    },
-    [showToast]
-  );
-
-  const handleAdminLogin = useCallback(
-    async ({
-      mobile,
-      password,
-    }: {
-      mobile: string;
-      password: string;
-    }): Promise<{ error?: string; countAsFailure?: boolean } | null> => {
-      const res = await adminDirectLoginInFirestore(mobile, password);
-      if (res.error || !res.user) {
-        return {
-          error: res.error || 'Admin verification failed. Please check your credentials.',
-          countAsFailure: res.countAsFailure,
-        };
-      }
-
-      firestoreConnectedRef.current = true;
-      silentAuthRetriedRef.current = false;
-      sessionAuthCredRef.current = { mobile: res.user.mobile, password };
-      setActiveUserRole('admin');
-      setConnectionStatus('online');
-      setUsersLoaded(true);
-      setUsers((prev) =>
-        prev.some((u) => u.mobile === res.user!.mobile)
-          ? prev.map((u) => (u.mobile === res.user!.mobile ? res.user! : u))
-          : [res.user!, ...prev]
-      );
-      setSession((prev) => ({
-        ...prev,
-        currentUserMobile: res.user!.mobile,
-      }));
-      setFirestoreRetryKey((k) => k + 1);
-      setNavTab('home');
-      setAdminViewOpen(true);
-      setSupportModalOpen(false);
-      soundEngine.playBetConfirm();
-      showToast('Admin Panel unlocked!');
       return null;
     },
     [showToast]
@@ -2576,7 +2531,6 @@ export default function App() {
           }}
           onLogin={handleLogin}
           onRegister={handleRegister}
-          onAdminLogin={handleAdminLogin}
           supportModalOpen={supportModalOpen && !session.currentUserMobile}
           onOpenSupport={() => {
             soundEngine.playClick();
