@@ -626,7 +626,17 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
           className="pointer-events-none absolute -top-14 left-1/2 -translate-x-1/2 w-72 h-32 rounded-full bg-amber-400/12 blur-2xl"
           aria-hidden="true"
         />
-
+     <div className="relative z-10 w-full rounded-xl overflow-hidden border border-amber-400/50 bg-[#240101] mb-3">
+  <img
+    src="/dragon-tiger-arena.gif"
+    alt="Dragon vs Tiger Live Arena"
+    className="w-full h-44 object-contain mx-auto"
+  />
+</div>
+   
+  />
+</div>
+        
         {/* Top Bar: Period ID + Phase + Live Countdown */}
         <div className="relative z-10 flex items-center justify-between gap-2 pb-3 border-b border-amber-300/15">
           <div>
