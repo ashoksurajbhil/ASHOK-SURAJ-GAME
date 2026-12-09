@@ -14,17 +14,30 @@ import {
   X,
   UserPlus,
   LogIn,
+  Headphones,
+  MessageCircle,
+  Send,
+  ExternalLink,
+  CheckCircle2,
 } from 'lucide-react';
 import { Language, SiteConfig } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 import {
+  buildWhatsAppSupportUrl,
   getLoginRateLimitState,
   MAX_LOGIN_ATTEMPTS,
   recordFailedLoginAttempt,
   resetLoginRateLimit,
+  sanitizeSupportTelegramUrl,
 } from '../utils/security';
 import { BrandLogo } from './BrandLogo';
+
+const LOGIN_HELP_CHIPS = [
+  'Forgot Password',
+  'Cannot Login',
+  'OTP / Registration Issue',
+] as const;
 
 interface AuthScreenProps {
   siteConfig: SiteConfig;
@@ -46,6 +59,13 @@ interface AuthScreenProps {
     mobile: string;
     password: string;
   }) => Promise<{ error?: string; countAsFailure?: boolean } | null>;
+  supportModalOpen: boolean;
+  onOpenSupport: () => void;
+  onCloseSupport: () => void;
+  onSendGuestSupport: (params: {
+    mobile: string;
+    text: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
@@ -57,6 +77,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onLogin,
   onRegister,
   onAdminLogin,
+  supportModalOpen,
+  onOpenSupport,
+  onCloseSupport,
+  onSendGuestSupport,
 }) => {
   const initialInviteCode =
     typeof window !== 'undefined'
@@ -103,6 +127,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showAdminPass, setShowAdminPass] = useState(false);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminSubmitting, setAdminSubmitting] = useState(false);
+
+  // Logged-out Support Modal ("Login / Account Help") form state
+  const [guestSupportMobile, setGuestSupportMobile] = useState('');
+  const [guestSupportText, setGuestSupportText] = useState('');
+  const [guestSupportError, setGuestSupportError] = useState<string | null>(null);
+  const [guestSupportSent, setGuestSupportSent] = useState(false);
+  const [guestSupportSending, setGuestSupportSending] = useState(false);
 
   // Live 1-second countdown during login lockout
   useEffect(() => {
@@ -284,6 +315,72 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   };
 
   const isLockedOut = lockSeconds > 0;
+  const brandName = siteConfig.siteName?.trim() || 'ASHOK SURAJ GAME';
+
+  const guestWhatsappUrl = buildWhatsAppSupportUrl(
+    siteConfig.supportWhatsapp?.trim() || '9571157445',
+    `Hi ${brandName} Support Team, I need help with Login / Registration.${
+      guestSupportMobile.length === 10 ? ` Mobile: ${guestSupportMobile}` : ''
+    }`
+  );
+  const guestTelegramUrl = sanitizeSupportTelegramUrl(siteConfig.supportTelegram);
+
+  const handleOpenSupportClick = () => {
+    setGuestSupportError(null);
+    setGuestSupportSent(false);
+    if (!guestSupportMobile) {
+      const candidate = sanitizeMobile(loginMobile || regMobile || rememberedMobile);
+      if (candidate.length === 10) {
+        setGuestSupportMobile(candidate);
+      }
+    }
+    onOpenSupport();
+  };
+
+  const handleGuestHelpChip = (chip: string) => {
+    setGuestSupportSent(false);
+    setGuestSupportError(null);
+    setGuestSupportText((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return `${chip}: `;
+      if (trimmed.toLowerCase().includes(chip.toLowerCase())) return prev;
+      return `${trimmed} — ${chip}`;
+    });
+  };
+
+  const handleGuestSupportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (guestSupportSending) return;
+    setGuestSupportError(null);
+    setGuestSupportSent(false);
+
+    if (guestSupportMobile.length !== 10) {
+      setGuestSupportError('Please enter your valid 10-digit mobile number.');
+      return;
+    }
+    if (!guestSupportText.trim()) {
+      setGuestSupportError('Please describe your login or registration issue.');
+      return;
+    }
+
+    setGuestSupportSending(true);
+    try {
+      const res = await onSendGuestSupport({
+        mobile: guestSupportMobile,
+        text: guestSupportText.trim(),
+      });
+      if (res.ok) {
+        setGuestSupportSent(true);
+        setGuestSupportText('');
+      } else {
+        setGuestSupportError(
+          res.error || 'Could not send message. Please try WhatsApp support above.'
+        );
+      }
+    } finally {
+      setGuestSupportSending(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#11131A] flex justify-center">
@@ -377,7 +474,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </div>
 
         {/* Form Card */}
-        <div className="px-4 mt-4 pb-8 flex-1">
+        <div className="px-4 mt-4 pb-20 flex-1">
           <div className="bg-white rounded-2xl p-5 shadow-[0_4px_18px_rgba(0,0,0,0.04)] border border-slate-100">
             {/* Brute-force lockout banner */}
             {tab === 'login' && isLockedOut && (
@@ -825,6 +922,212 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </span>
                 </button>
               </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Support Team Button for Logged-Out Users */}
+      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 w-full max-w-md z-40 pointer-events-none">
+        <button
+          type="button"
+          onClick={handleOpenSupportClick}
+          aria-label="Open Support Team"
+          className="pointer-events-auto absolute bottom-0 right-4 flex items-center gap-1.5 pl-3 pr-3.5 py-2 rounded-full bg-gradient-to-r from-[#DF2626] to-[#F95959] text-white shadow-[0_6px_18px_rgba(229,43,43,0.42)] border-2 border-white hover:brightness-105 active:scale-95 transition cursor-pointer"
+        >
+          <Headphones className="w-4 h-4 shrink-0" />
+          <span className="text-[11px] font-extrabold tracking-tight leading-none">
+            Support
+          </span>
+        </button>
+      </div>
+
+      {/* Logged-Out Customer Support Modal */}
+      {supportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${brandName} Support Team`}
+          onClick={() => {
+            if (!guestSupportSending) onCloseSupport();
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[#F5F6FA] rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+          >
+            {/* Header */}
+            <div className="bg-gradient-to-r from-[#DF2626] via-[#EC3A35] to-[#F95959] px-4 py-3.5 text-white shrink-0">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+                    <Headphones className="w-5 h-5 text-white" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-extrabold tracking-tight leading-snug truncate">
+                      {brandName} Support Team
+                    </h2>
+                    <div className="mt-0.5 inline-flex items-center gap-1.5 text-[11px] font-bold text-white/95">
+                      <span className="w-2 h-2 rounded-full bg-emerald-300 animate-pulse" />
+                      <span>24/7 Live Help</span>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!guestSupportSending) onCloseSupport();
+                  }}
+                  aria-label="Close Support Modal"
+                  className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Direct 1-Tap Contact Buttons (WhatsApp & Telegram) */}
+            {(guestWhatsappUrl || guestTelegramUrl) && (
+              <div className="px-4 pt-3.5 pb-3 bg-white border-b border-slate-100 shrink-0">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-2">
+                  Instant Direct Contact
+                </div>
+                <div
+                  className={`grid gap-2 ${
+                    guestWhatsappUrl && guestTelegramUrl ? 'grid-cols-2' : 'grid-cols-1'
+                  }`}
+                >
+                  {guestWhatsappUrl && (
+                    <a
+                      href={guestWhatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-10 px-3 rounded-xl bg-gradient-to-r from-[#17B15E] to-[#129A50] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
+                    >
+                      <MessageCircle className="w-4 h-4 shrink-0" />
+                      <span className="truncate">Chat on WhatsApp</span>
+                      <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
+                    </a>
+                  )}
+                  {guestTelegramUrl && (
+                    <a
+                      href={guestTelegramUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-10 px-3 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1A84B8] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
+                    >
+                      <Send className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Join Telegram</span>
+                      <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Login / Account Help Form */}
+            <form
+              onSubmit={handleGuestSupportSubmit}
+              className="p-4 space-y-3.5 overflow-y-auto"
+            >
+              <div>
+                <h3 className="text-xs font-extrabold text-slate-900">
+                  Login / Account Help
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                  Having trouble signing in or creating an account? Send your mobile
+                  number and issue directly to our Support Team.
+                </p>
+              </div>
+
+              {/* Quick-Issue Chips */}
+              <div className="flex flex-wrap gap-1.5">
+                {LOGIN_HELP_CHIPS.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    disabled={guestSupportSending}
+                    onClick={() => handleGuestHelpChip(chip)}
+                    className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-red-50 hover:text-[#E52B2B] border border-slate-200 text-[11px] font-bold text-slate-700 transition cursor-pointer active:scale-95 disabled:opacity-50"
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+
+              {guestSupportSent && (
+                <div className="flex items-start gap-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>
+                    Message sent to Support Team! Our team will review your request and
+                    assist you shortly.
+                  </span>
+                </div>
+              )}
+
+              {guestSupportError && (
+                <div className="flex items-start gap-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{guestSupportError}</span>
+                </div>
+              )}
+
+              {/* 10-Digit Mobile Number */}
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                  <Phone className="w-3.5 h-3.5 text-red-500" />
+                  <span>10-Digit Mobile Number</span>
+                </label>
+                <div className="flex items-center rounded-xl bg-white border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
+                  <span className="px-3 h-11 flex items-center font-mono-num text-sm font-extrabold text-slate-700 border-r border-slate-200 bg-slate-100/70">
+                    +91
+                  </span>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    placeholder="Enter your 10-digit mobile number"
+                    value={guestSupportMobile}
+                    onChange={(e) => {
+                      setGuestSupportMobile(sanitizeMobile(e.target.value));
+                      setGuestSupportError(null);
+                    }}
+                    className="flex-1 h-11 px-3 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Problem Description */}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Problem Description
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  placeholder="Describe your login or registration problem..."
+                  value={guestSupportText}
+                  onChange={(e) => {
+                    setGuestSupportText(e.target.value);
+                    setGuestSupportError(null);
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:border-red-400 focus:ring-2 focus:ring-red-100 resize-none transition"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  guestSupportSending ||
+                  guestSupportMobile.length !== 10 ||
+                  !guestSupportText.trim()
+                }
+                className="w-full h-11 rounded-xl bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs shadow-[0_6px_16px_rgba(229,43,43,0.28)] flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{guestSupportSending ? 'Sending...' : 'Send Message'}</span>
+              </button>
             </form>
           </div>
         </div>

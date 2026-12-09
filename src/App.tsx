@@ -1437,6 +1437,7 @@ export default function App() {
       setFirestoreRetryKey((k) => k + 1);
       setNavTab('home');
       setAdminViewOpen(false);
+      setSupportModalOpen(false);
       soundEngine.playBetConfirm();
       showToast(`Welcome back, ${res.user.nickname}!`);
       return null;
@@ -1478,6 +1479,7 @@ export default function App() {
       setFirestoreRetryKey((k) => k + 1);
       setNavTab('home');
       setAdminViewOpen(true);
+      setSupportModalOpen(false);
       soundEngine.playBetConfirm();
       showToast('Admin Panel unlocked!');
       return null;
@@ -1525,6 +1527,7 @@ export default function App() {
       setFirestoreRetryKey((k) => k + 1);
       setNavTab('home');
       setAdminViewOpen(false);
+      setSupportModalOpen(false);
       soundEngine.playWin();
       showToast(
         res.duplicateDeviceRestricted || res.user.balance <= 0
@@ -2211,6 +2214,38 @@ export default function App() {
     [reauthenticateActiveSession]
   );
 
+  const handleSendGuestSupportMessage = useCallback(
+    async ({
+      mobile,
+      text,
+    }: {
+      mobile: string;
+      text: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
+      if (cleanMobile.length !== 10) {
+        return { ok: false, error: 'Please enter a valid 10-digit mobile number.' };
+      }
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return { ok: false, error: 'Please describe your login or account issue.' };
+      }
+      const res = await sendSupportMessageInFirestore({
+        userMobile: cleanMobile,
+        userUid: 'guest',
+        userNickname: `Login Help (${cleanMobile.slice(-4)})`,
+        sender: 'user',
+        text: trimmed,
+      });
+      if (res.ok) {
+        soundEngine.playBetConfirm();
+        showToast('Message sent to Support Team! They will assist you shortly.');
+      }
+      return { ok: res.ok, error: res.error };
+    },
+    [showToast]
+  );
+
   const handleMarkSupportThreadRead = useCallback((userMobile: string) => {
     const cleanMobile = userMobile.replace(/\D/g, '').slice(-10) || userMobile;
     const unreadIds = supportMessagesRef.current
@@ -2471,6 +2506,13 @@ export default function App() {
           onLogin={handleLogin}
           onRegister={handleRegister}
           onAdminLogin={handleAdminLogin}
+          supportModalOpen={supportModalOpen && !session.currentUserMobile}
+          onOpenSupport={() => {
+            soundEngine.playClick();
+            setSupportModalOpen(true);
+          }}
+          onCloseSupport={() => setSupportModalOpen(false)}
+          onSendGuestSupport={handleSendGuestSupportMessage}
         />
       </>
     );
