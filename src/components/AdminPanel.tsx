@@ -27,13 +27,18 @@ import {
   Headphones,
   Send,
   ChevronRight,
+  ChevronDown,
   QrCode,
+  Sparkles,
 } from 'lucide-react';
 import {
   ForcedResultsMap,
   GameModeId,
   PaymentRequest,
   PeriodPresetsMap,
+  PromoBannerItem,
+  PromoBannerTarget,
+  PromoConfig,
   SiteConfig,
   SupportMessage,
   UserAccount,
@@ -52,6 +57,14 @@ import {
 } from '../utils/gameLogic';
 import { NumberBall } from './NumberBall';
 import { DEFAULT_WEBSITE_URL, useWebsiteQrCode } from './WebsiteQrModal';
+import {
+  calculateDepositBonus,
+  DEFAULT_HERO_GIF_URL,
+  DEFAULT_PROMO_BANNERS,
+  DEFAULT_PROMO_CONFIG,
+  sanitizePromoBanners,
+  sanitizePromoConfig,
+} from '../services/firestoreSync';
 import {
   isConfiguredAdminMobile,
   sanitizeSafeQrImageUrl,
@@ -253,7 +266,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     siteConfig.qrUrl ?? siteConfig.upiQrUrl ?? ''
   );
   const [draftSupportWhatsapp, setDraftSupportWhatsapp] = useState(
-    siteConfig.supportWhatsapp ?? '9571157445'
+    siteConfig.supportWhatsapp ?? ''
   );
   const [draftSupportTelegram, setDraftSupportTelegram] = useState(
     siteConfig.supportTelegram ?? ''
@@ -264,6 +277,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [draftWebsiteQrUrl, setDraftWebsiteQrUrl] = useState(
     siteConfig.websiteQrUrl ?? ''
   );
+  const [draftHeroBannerGifUrl, setDraftHeroBannerGifUrl] = useState(
+    siteConfig.heroBannerGifUrl || DEFAULT_HERO_GIF_URL
+  );
+  const [draftPromoBanners, setDraftPromoBanners] = useState<PromoBannerItem[]>(() => {
+    const cleaned = sanitizePromoBanners(siteConfig.promoBanners);
+    return cleaned.length > 0 ? cleaned : DEFAULT_PROMO_BANNERS;
+  });
+  const [draftPromoConfig, setDraftPromoConfig] = useState<PromoConfig>(() =>
+    sanitizePromoConfig(siteConfig.promoConfig ?? DEFAULT_PROMO_CONFIG)
+  );
+  const [promoEditorOpen, setPromoEditorOpen] = useState(false);
   const [uploadingQr, setUploadingQr] = useState(false);
   const [uploadingWebsiteQr, setUploadingWebsiteQr] = useState(false);
   const qrFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -339,6 +363,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftSupportTelegram(siteConfig.supportTelegram ?? '');
     setDraftWebsiteUrl(siteConfig.websiteUrl || DEFAULT_WEBSITE_URL);
     setDraftWebsiteQrUrl(siteConfig.websiteQrUrl ?? '');
+    setDraftHeroBannerGifUrl(siteConfig.heroBannerGifUrl || DEFAULT_HERO_GIF_URL);
+    const cleanedBanners = sanitizePromoBanners(siteConfig.promoBanners);
+    setDraftPromoBanners(
+      cleanedBanners.length > 0 ? cleanedBanners : DEFAULT_PROMO_BANNERS
+    );
+    setDraftPromoConfig(
+      sanitizePromoConfig(siteConfig.promoConfig ?? DEFAULT_PROMO_CONFIG)
+    );
   }, [siteConfig]);
 
   // Period info for controlMode (Current + Next)
@@ -713,6 +745,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         ? overrides.websiteQrOverride
         : draftWebsiteQrUrl
     );
+    const cleanedHeroGif =
+      sanitizeSafeQrImageUrl(draftHeroBannerGifUrl) || DEFAULT_HERO_GIF_URL;
+    const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
     return {
       siteName: cleanedName,
       announcement: draftAnnouncement.trim(),
@@ -725,6 +760,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       supportTelegram: cleanedTelegram ? sanitizeSupportTelegramUrl(cleanedTelegram) : '',
       websiteUrl: cleanedWebsiteUrl,
       websiteQrUrl: cleanedWebsiteQr,
+      heroBannerGifUrl: cleanedHeroGif,
+      promoBanners:
+        cleanedPromoBanners.length > 0 ? cleanedPromoBanners : DEFAULT_PROMO_BANNERS,
+      promoConfig: sanitizePromoConfig(draftPromoConfig),
     };
   };
 
@@ -889,7 +928,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (rawWhatsappInput && !sanitizeSupportWhatsapp(rawWhatsappInput)) {
       setSettingsFeedback({
         type: 'error',
-        text: 'Please enter a valid WhatsApp number (e.g. 9571157445) or wa.me link.',
+        text: 'Please enter a valid WhatsApp link or leave blank.',
       });
       return;
     }
@@ -941,12 +980,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  // Explicit defense-in-depth Admin role verification
-  const verifiedAdmin =
-    isConfiguredAdminMobile(currentAdminId) ||
-    users.some(
-      (u) => u.mobile === currentAdminId && u.role === 'admin' && u.status === 'active'
-    );
+  // Explicit defense-in-depth Admin role verification (strictly 9571157445)
+  const verifiedAdmin = isConfiguredAdminMobile(currentAdminId);
   if (!verifiedAdmin) {
     return (
       <div className="min-h-screen bg-[#11131A] flex items-center justify-center p-4">
@@ -1800,6 +1835,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {displayedRequests.map((req) => {
                   const isDep = req.type === 'deposit';
                   const reqUser = users.find((u) => u.mobile === req.userId);
+                  const depositBonusPreview =
+                    isDep && req.status === 'pending'
+                      ? calculateDepositBonus(req.amount, reqUser, siteConfig.promoConfig)
+                      : null;
                   return (
                     <div
                       key={req.id}
@@ -1854,6 +1893,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </span>
                       </div>
 
+                      {/* Auto-Bonus Breakdown Preview Badge for Pending Deposits */}
+                      {req.status === 'pending' && isDep && depositBonusPreview && (
+                        <div className="rounded-xl bg-emerald-50 border border-emerald-200/90 px-3 py-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+                              Auto Bonus Preview
+                            </span>
+                            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-800">
+                              {depositBonusPreview.bonusType === 'first_deposit'
+                                ? 'First Deposit Bonus'
+                                : depositBonusPreview.bonusType === 'daily_reload'
+                                ? 'Daily Reload'
+                                : 'No Bonus Slab'}
+                            </span>
+                          </div>
+                          <div className="font-mono-num text-[11px] font-extrabold text-emerald-950 leading-snug">
+                            Deposit: ₹{req.amount} + Auto Bonus: ₹
+                            {depositBonusPreview.bonusAmount} = Total Credit: ₹
+                            {depositBonusPreview.totalCredit}
+                          </div>
+                        </div>
+                      )}
+
                       {req.status === 'pending' && !isDep && (
                         <div className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-2.5 py-1.5">
                           Balance already held from user wallet. Approve marks paid; Reject refunds automatically.
@@ -1887,14 +1949,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </div>
                       ) : (
                         <div
-                          className={`text-xs font-extrabold text-center py-1.5 rounded-lg ${
+                          className={`text-xs font-extrabold text-center py-1.5 px-2 rounded-lg ${
                             req.status === 'approved'
                               ? 'bg-emerald-50 text-emerald-700'
                               : 'bg-red-50 text-red-600'
                           }`}
                         >
                           {req.status === 'approved'
-                            ? 'Approved'
+                            ? isDep && (req.bonusCredited ?? 0) > 0
+                              ? `Approved · Credited ₹${
+                                  req.totalCredited ??
+                                  req.amount + (req.bonusCredited ?? 0)
+                                } (incl. ₹${req.bonusCredited} Auto Bonus)`
+                              : 'Approved'
                             : isDep
                             ? 'Rejected'
                             : 'Rejected (Refunded to Wallet)'}
@@ -2320,17 +2387,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Support WhatsApp Number
+                    Support WhatsApp Link (Optional / Hidden in Player UI)
                   </label>
                   <input
                     type="text"
                     value={draftSupportWhatsapp}
                     onChange={(e) => setDraftSupportWhatsapp(e.target.value)}
-                    placeholder="e.g. 9571157445 (leave blank to hide)"
+                    placeholder="Leave blank (In-App Live Chat + Telegram active)"
                     className="w-full h-10 px-3.5 rounded-xl bg-[#F5F6FA] border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
                   />
                   <p className="text-[10.5px] text-slate-400 mt-1">
-                    10-digit India number or full international digits / wa.me link.
+                    Personal mobile numbers are kept hidden inside the player Support Team modal.
                   </p>
                 </div>
 
@@ -2463,6 +2530,600 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                   </div>
                 </div>
+              </div>
+
+              {/* Collapsible 8 Banners & Bonus Amounts Editor */}
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setPromoEditorOpen((v) => !v)}
+                  className="w-full rounded-xl bg-gradient-to-r from-[#181B24] to-[#262C3D] hover:brightness-110 px-3.5 py-2.5 text-white flex items-center justify-between gap-2 transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
+                    <div className="text-left min-w-0">
+                      <div className="text-xs font-extrabold text-amber-300 truncate">
+                        Banners &amp; Bonus Amounts Editor
+                      </div>
+                      <div className="text-[10px] text-slate-300 truncate">
+                        Hero GIF • Home Slider • First Deposit • 7-Day • Rebate • Streak
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-amber-300 shrink-0 transition-transform duration-200 ${
+                      promoEditorOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {promoEditorOpen && (
+                  <div className="space-y-4 rounded-2xl bg-[#F8F9FC] border border-slate-200/90 p-3">
+                    {/* 0A. Hero GIF / Front Page Artwork URL */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-extrabold text-slate-900">
+                          Hero GIF / Front Image URL
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setDraftHeroBannerGifUrl(DEFAULT_HERO_GIF_URL)}
+                          className="h-6 px-2 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-extrabold transition cursor-pointer"
+                        >
+                          Use Royal GIF
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={draftHeroBannerGifUrl}
+                        onChange={(e) => setDraftHeroBannerGifUrl(e.target.value)}
+                        placeholder={DEFAULT_HERO_GIF_URL}
+                        className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
+                      />
+                      {sanitizeSafeQrImageUrl(draftHeroBannerGifUrl) && (
+                        <div className="flex items-center gap-2.5 p-2 rounded-xl bg-white border border-slate-200">
+                          <img
+                            src={sanitizeSafeQrImageUrl(draftHeroBannerGifUrl)}
+                            alt="Hero GIF Preview"
+                            referrerPolicy="no-referrer"
+                            className="w-12 h-16 rounded-lg object-cover bg-[#260407] shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-extrabold text-emerald-700">
+                              Splash &amp; Front Page Artwork Active
+                            </div>
+                            <div className="text-[10px] text-slate-500 leading-snug">
+                              Displayed full-bleed on the 2-second Splash Screen and Login/Register page.
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 0B. Home Promotional Banners List */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-extrabold text-slate-900">
+                          Home Promotional Slider Banners
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftPromoBanners((prev) => [
+                              ...prev,
+                              {
+                                id: `banner_${Date.now()}`,
+                                title: 'New Royal Bonus Offer',
+                                subtitle: 'Deposit now and enjoy instant bonus credits',
+                                imageUrl: '',
+                                targetTab: 'activity',
+                              },
+                            ])
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Banner</span>
+                        </button>
+                      </div>
+
+                      <div className="space-y-2">
+                        {draftPromoBanners.map((banner, idx) => (
+                          <div
+                            key={banner.id || idx}
+                            className="rounded-xl bg-white border border-slate-200 p-2.5 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                                Slide #{idx + 1}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Remove promo banner"
+                                onClick={() =>
+                                  setDraftPromoBanners((prev) =>
+                                    prev.filter((_, i) => i !== idx)
+                                  )
+                                }
+                                className="h-6 px-2 rounded-md bg-red-50 hover:bg-red-100 text-red-600 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Remove</span>
+                              </button>
+                            </div>
+                            <input
+                              type="text"
+                              value={banner.title}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDraftPromoBanners((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, title: val } : row
+                                  )
+                                );
+                              }}
+                              placeholder="Banner Title"
+                              className="w-full h-8 px-2.5 rounded-lg bg-[#F8F9FC] border border-slate-200 text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                            />
+                            <input
+                              type="text"
+                              value={banner.subtitle}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDraftPromoBanners((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, subtitle: val } : row
+                                  )
+                                );
+                              }}
+                              placeholder="Banner Subtitle"
+                              className="w-full h-8 px-2.5 rounded-lg bg-[#F8F9FC] border border-slate-200 text-[11px] font-medium text-slate-700 focus:outline-none focus:border-red-400"
+                            />
+                            <div className="grid grid-cols-[1fr_115px] gap-1.5">
+                              <input
+                                type="text"
+                                value={banner.imageUrl ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setDraftPromoBanners((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, imageUrl: val } : row
+                                    )
+                                  );
+                                }}
+                                placeholder="Image/GIF URL (optional)"
+                                className="h-8 px-2.5 rounded-lg bg-[#F8F9FC] border border-slate-200 text-[11px] text-slate-700 focus:outline-none focus:border-red-400"
+                              />
+                              <select
+                                value={banner.targetTab}
+                                onChange={(e) => {
+                                  const val = e.target.value as PromoBannerTarget;
+                                  setDraftPromoBanners((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, targetTab: val } : row
+                                    )
+                                  );
+                                }}
+                                className="h-8 px-2 rounded-lg bg-[#F8F9FC] border border-slate-200 text-[11px] font-bold text-slate-800 focus:outline-none focus:border-red-400"
+                              >
+                                <option value="first_deposit">First Deposit</option>
+                                <option value="activity">Activity Tab</option>
+                                <option value="deposit">Deposit Modal</option>
+                                <option value="promotion">Promotion Tab</option>
+                              </select>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 1. First Deposit Bonus Slabs */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-extrabold text-slate-900">
+                          1. First Deposit Bonus Slabs
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftPromoConfig((prev) => ({
+                              ...prev,
+                              firstDepositSlabs: [
+                                ...prev.firstDepositSlabs,
+                                { target: 500, bonus: 38, wagerMultiplier: 1 },
+                              ],
+                            }))
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Slab</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-[1fr_1fr_68px_32px] gap-1.5 text-[10px] font-bold text-slate-500 px-0.5">
+                        <span>Target (₹)</span>
+                        <span>Bonus (₹)</span>
+                        <span>Wager (x)</span>
+                        <span />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {draftPromoConfig.firstDepositSlabs.map((slab, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-[1fr_1fr_68px_32px] gap-1.5 items-center"
+                          >
+                            <input
+                              type="number"
+                              min={1}
+                              value={slab.target}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  firstDepositSlabs: prev.firstDepositSlabs.map((row, i) =>
+                                    i === idx ? { ...row, target: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              value={slab.bonus}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  firstDepositSlabs: prev.firstDepositSlabs.map((row, i) =>
+                                    i === idx ? { ...row, bonus: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-emerald-700 focus:outline-none focus:border-red-400"
+                            />
+                            <input
+                              type="number"
+                              min={1}
+                              step="0.5"
+                              value={slab.wagerMultiplier}
+                              onChange={(e) => {
+                                const val = Math.max(1, Number(e.target.value) || 1);
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  firstDepositSlabs: prev.firstDepositSlabs.map((row, i) =>
+                                    i === idx ? { ...row, wagerMultiplier: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 text-center focus:outline-none focus:border-red-400"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Remove deposit slab"
+                              onClick={() =>
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  firstDepositSlabs: prev.firstDepositSlabs.filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                }))
+                              }
+                              className="h-9 w-8 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 flex items-center justify-center transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 2. Daily Reload Deposit Bonus */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="text-xs font-extrabold text-slate-900">
+                        2. Daily Reload Deposit Bonus
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                            Reload Bonus (%)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step="0.5"
+                            value={draftPromoConfig.dailyReloadPercent}
+                            onChange={(e) =>
+                              setDraftPromoConfig((prev) => ({
+                                ...prev,
+                                dailyReloadPercent: Math.max(
+                                  0,
+                                  Number(e.target.value) || 0
+                                ),
+                              }))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                            Max Reload Cap (₹)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={draftPromoConfig.dailyReloadMax}
+                            onChange={(e) =>
+                              setDraftPromoConfig((prev) => ({
+                                ...prev,
+                                dailyReloadMax: Math.max(0, Number(e.target.value) || 0),
+                              }))
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 3. Daily Wager Rebate Slabs */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-extrabold text-slate-900">
+                          3. Daily Wager Rebate Slabs
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftPromoConfig((prev) => ({
+                              ...prev,
+                              wagerRebateSlabs: [
+                                ...prev.wagerRebateSlabs,
+                                { wagerTarget: 10000, cashback: 128 },
+                              ],
+                            }))
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Slab</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-[1fr_1fr_32px] gap-1.5 text-[10px] font-bold text-slate-500 px-0.5">
+                        <span>Wager Target (₹)</span>
+                        <span>Cashback (₹)</span>
+                        <span />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {draftPromoConfig.wagerRebateSlabs.map((slab, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-[1fr_1fr_32px] gap-1.5 items-center"
+                          >
+                            <input
+                              type="number"
+                              min={1}
+                              value={slab.wagerTarget}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  wagerRebateSlabs: prev.wagerRebateSlabs.map((row, i) =>
+                                    i === idx ? { ...row, wagerTarget: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              value={slab.cashback}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  wagerRebateSlabs: prev.wagerRebateSlabs.map((row, i) =>
+                                    i === idx ? { ...row, cashback: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-emerald-700 focus:outline-none focus:border-red-400"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Remove wager rebate slab"
+                              onClick={() =>
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  wagerRebateSlabs: prev.wagerRebateSlabs.filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                }))
+                              }
+                              className="h-9 w-8 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 flex items-center justify-center transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 4. 7-Day Check-In Rewards */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="text-xs font-extrabold text-slate-900">
+                        4. 7-Day Check-In Rewards (₹)
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {Array.from({ length: 7 }, (_, dayIdx) => (
+                          <div key={dayIdx}>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                              Day {dayIdx + 1}
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draftPromoConfig.checkInRewards[dayIdx] ?? 0}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => {
+                                  const next = [...prev.checkInRewards];
+                                  next[dayIdx] = val;
+                                  return { ...prev, checkInRewards: next };
+                                });
+                              }}
+                              className="w-full h-9 px-2 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 5. Referral Bonus & 3-Level Commissions */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="text-xs font-extrabold text-slate-900">
+                        5. Referral Bonus &amp; Level Commissions
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                          Referral Bonus Per User (₹)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={draftPromoConfig.referralBonusPerUser}
+                          onChange={(e) =>
+                            setDraftPromoConfig((prev) => ({
+                              ...prev,
+                              referralBonusPerUser: Math.max(
+                                0,
+                                Number(e.target.value) || 0
+                              ),
+                            }))
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-emerald-700 focus:outline-none focus:border-red-400"
+                        />
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(['L1 (%)', 'L2 (%)', 'L3 (%)'] as const).map((label, lvlIdx) => (
+                          <div key={label}>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                              {label}
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.1"
+                              value={draftPromoConfig.levelCommissions[lvlIdx]}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => {
+                                  const next: [number, number, number] = [
+                                    ...prev.levelCommissions,
+                                  ];
+                                  next[lvlIdx] = val;
+                                  return { ...prev, levelCommissions: next };
+                                });
+                              }}
+                              className="w-full h-9 px-2 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 6. WinGo Win Streak Rewards */}
+                    <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-extrabold text-slate-900">
+                          6. Win Streak Bonus Slabs
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftPromoConfig((prev) => ({
+                              ...prev,
+                              winStreakSlabs: [
+                                ...prev.winStreakSlabs,
+                                { streak: 15, reward: 2888 },
+                              ],
+                            }))
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Slab</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-[1fr_1fr_32px] gap-1.5 text-[10px] font-bold text-slate-500 px-0.5">
+                        <span>Consecutive Wins</span>
+                        <span>Reward (₹)</span>
+                        <span />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {draftPromoConfig.winStreakSlabs.map((slab, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-[1fr_1fr_32px] gap-1.5 items-center"
+                          >
+                            <input
+                              type="number"
+                              min={1}
+                              value={slab.streak}
+                              onChange={(e) => {
+                                const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  winStreakSlabs: prev.winStreakSlabs.map((row, i) =>
+                                    i === idx ? { ...row, streak: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-slate-900 focus:outline-none focus:border-red-400"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              value={slab.reward}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  winStreakSlabs: prev.winStreakSlabs.map((row, i) =>
+                                    i === idx ? { ...row, reward: val } : row
+                                  ),
+                                }));
+                              }}
+                              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 font-mono-num text-xs font-bold text-emerald-700 focus:outline-none focus:border-red-400"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Remove win streak slab"
+                              onClick={() =>
+                                setDraftPromoConfig((prev) => ({
+                                  ...prev,
+                                  winStreakSlabs: prev.winStreakSlabs.filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                }))
+                              }
+                              className="h-9 w-8 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 flex items-center justify-center transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {settingsFeedback && (

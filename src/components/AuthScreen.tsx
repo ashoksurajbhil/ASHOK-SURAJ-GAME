@@ -15,23 +15,23 @@ import {
   UserPlus,
   LogIn,
   Headphones,
-  MessageCircle,
   Send,
   ExternalLink,
   CheckCircle2,
+  Sparkles,
 } from 'lucide-react';
 import { Language, SiteConfig } from '../types/game';
 import { formatINR } from '../utils/gameLogic';
 import { t } from '../utils/i18n';
 import {
-  buildWhatsAppSupportUrl,
   getLoginRateLimitState,
   MAX_LOGIN_ATTEMPTS,
   recordFailedLoginAttempt,
   resetLoginRateLimit,
+  sanitizeSafeQrImageUrl,
   sanitizeSupportTelegramUrl,
 } from '../utils/security';
-import { BrandLogo } from './BrandLogo';
+import { DEFAULT_HERO_GIF_URL } from '../services/firestoreSync';
 
 const LOGIN_HELP_CHIPS = [
   'Forgot Password',
@@ -71,7 +71,6 @@ interface AuthScreenProps {
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   siteConfig,
   language,
-  rememberedMobile,
   rememberDefault,
   onToggleLanguage,
   onLogin,
@@ -94,8 +93,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     initialInviteCode ? 'register' : 'login'
   );
 
-  // Login fields (never pre-populate plaintext passwords from localStorage)
-  const [loginMobile, setLoginMobile] = useState(rememberedMobile);
+  // Strict guardrail: NEVER pre-fill any mobile number or password in Login/Register inputs
+  const [loginMobile, setLoginMobile] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPass, setShowLoginPass] = useState(false);
   const [remember, setRemember] = useState(rememberDefault);
@@ -108,7 +107,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     () => getLoginRateLimitState().attempts
   );
 
-  // Register fields
+  // Register fields (always empty on mount)
   const [regMobile, setRegMobile] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirm, setRegConfirm] = useState('');
@@ -120,7 +119,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Direct Admin Panel Access modal state
+  // Direct Admin Panel Access modal state (never pre-filled)
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [adminMobile, setAdminMobile] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
@@ -128,12 +127,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminSubmitting, setAdminSubmitting] = useState(false);
 
-  // Logged-out Support Modal ("Login / Account Help") form state
+  // Logged-out Support Modal ("Login / Account Help") form state (never pre-filled)
   const [guestSupportMobile, setGuestSupportMobile] = useState('');
   const [guestSupportText, setGuestSupportText] = useState('');
   const [guestSupportError, setGuestSupportError] = useState<string | null>(null);
   const [guestSupportSent, setGuestSupportSent] = useState(false);
   const [guestSupportSending, setGuestSupportSending] = useState(false);
+
+  // Hero animated GIF state with graceful fallback
+  const resolvedHeroGifUrl =
+    sanitizeSafeQrImageUrl(siteConfig.heroBannerGifUrl) || DEFAULT_HERO_GIF_URL;
+  const [heroImgSrc, setHeroImgSrc] = useState(resolvedHeroGifUrl);
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  useEffect(() => {
+    setHeroImgSrc(resolvedHeroGifUrl);
+    setHeroImgFailed(false);
+  }, [resolvedHeroGifUrl]);
 
   // Live 1-second countdown during login lockout
   useEffect(() => {
@@ -246,12 +256,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const openAdminModal = () => {
     setAdminError(null);
-    if (!adminMobile) {
-      const candidate = sanitizeMobile(loginMobile || rememberedMobile);
-      if (candidate.length === 10) {
-        setAdminMobile(candidate);
-      }
-    }
+    setAdminMobile('');
     setAdminPassword('');
     setShowAdminPass(false);
     setAdminModalOpen(true);
@@ -316,24 +321,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const isLockedOut = lockSeconds > 0;
   const brandName = siteConfig.siteName?.trim() || 'ASHOK SURAJ GAME';
-
-  const guestWhatsappUrl = buildWhatsAppSupportUrl(
-    siteConfig.supportWhatsapp?.trim() || '9571157445',
-    `Hi ${brandName} Support Team, I need help with Login / Registration.${
-      guestSupportMobile.length === 10 ? ` Mobile: ${guestSupportMobile}` : ''
-    }`
-  );
   const guestTelegramUrl = sanitizeSupportTelegramUrl(siteConfig.supportTelegram);
 
   const handleOpenSupportClick = () => {
     setGuestSupportError(null);
     setGuestSupportSent(false);
-    if (!guestSupportMobile) {
-      const candidate = sanitizeMobile(loginMobile || regMobile || rememberedMobile);
-      if (candidate.length === 10) {
-        setGuestSupportMobile(candidate);
-      }
-    }
     onOpenSupport();
   };
 
@@ -374,7 +366,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         setGuestSupportText('');
       } else {
         setGuestSupportError(
-          res.error || 'Could not send message. Please try WhatsApp support above.'
+          res.error || 'Could not send message. Please try again in a moment.'
         );
       }
     } finally {
@@ -382,63 +374,93 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
+  const handleHeroImageError = () => {
+    if (heroImgSrc !== DEFAULT_HERO_GIF_URL) {
+      setHeroImgSrc(DEFAULT_HERO_GIF_URL);
+      return;
+    }
+    setHeroImgFailed(true);
+  };
+
   return (
-    <div className="min-h-screen bg-[#11131A] flex justify-center">
-      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] flex flex-col overflow-x-hidden">
-        {/* Red-and-White Gaming Header */}
-        <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-5 pt-4 pb-10 rounded-b-[28px] text-white relative overflow-hidden">
-          <div
-            className="pointer-events-none absolute -top-12 -right-12 w-40 h-40 rounded-full bg-white/10"
-            aria-hidden="true"
-          />
-
-          {/* Top Bar: Brand Logo + Direct Admin Button + Language Switch */}
-          <div className="relative z-10 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <BrandLogo alt={siteConfig.siteName} sizeClass="w-10 h-10" />
-              <span className="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
-                {siteConfig.siteName}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={openAdminModal}
-                aria-label="Admin Panel Access"
-                title="Admin Panel Access"
-                className="h-9 px-2.5 rounded-full bg-[#181A20]/90 hover:bg-[#181A20] border border-amber-400/50 active:scale-95 text-amber-300 text-xs font-extrabold flex items-center gap-1.5 shadow-sm transition cursor-pointer"
-              >
-                <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>Admin</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onToggleLanguage}
-                className="h-9 px-2.5 rounded-full bg-white/15 hover:bg-white/25 active:scale-95 text-white text-xs font-bold flex items-center gap-1 transition cursor-pointer"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span>{language === 'en' ? 'EN' : 'हिन्दी'}</span>
-              </button>
-            </div>
+    <div className="min-h-screen bg-[#110305] flex justify-center">
+      <div className="w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.65)] flex flex-col overflow-x-hidden">
+        {/* Full-Bleed Animated Royal Girl & Tiger GIF Hero Banner */}
+        <div className="relative bg-gradient-to-b from-[#3A060A] via-[#5A0B11] to-[#260407] text-white overflow-hidden rounded-b-[28px] shadow-[0_10px_30px_rgba(68,8,12,0.45)]">
+          {/* Top-right Language Switch ONLY (Admin badge strictly hidden while logged out) */}
+          <div className="absolute top-3 right-3 z-20 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleLanguage}
+              className="h-8 px-2.5 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md border border-amber-300/35 active:scale-95 text-amber-100 text-[11px] font-extrabold flex items-center gap-1 shadow-md transition cursor-pointer"
+            >
+              <Globe className="w-3.5 h-3.5 text-amber-300" />
+              <span>{language === 'en' ? 'EN' : 'हिन्दी'}</span>
+            </button>
           </div>
 
-          <div className="relative z-10 mt-5">
-            <h1 className="text-2xl font-black tracking-tight">
-              {tab === 'login' ? t(language, 'login') : t(language, 'register')}
-            </h1>
-            <p className="text-xs text-white/85 mt-1 leading-relaxed">
-              {tab === 'login'
-                ? 'Please log in with your registered mobile number and password.'
-                : `Create an account to receive a ${formatINR(siteConfig.welcomeBonus)} welcome bonus instantly.`}
-            </p>
-          </div>
+          {!heroImgFailed ? (
+            <div className="relative w-full aspect-[4/4.35] max-h-[390px] bg-[#240406] overflow-hidden">
+              <img
+                src={heroImgSrc}
+                alt={`${brandName} Royal Hero`}
+                referrerPolicy="no-referrer"
+                onError={handleHeroImageError}
+                className="w-full h-full object-cover object-top select-none"
+              />
+              {/* Bottom royal crimson fade into title & tagline strip */}
+              <div
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-[#240406] via-[#240406]/85 to-transparent"
+                aria-hidden="true"
+              />
+              <div className="absolute inset-x-0 bottom-0 z-10 px-4 pb-8 pt-2 text-center">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-400/15 border border-amber-300/40 text-amber-200 text-[10px] font-extrabold uppercase tracking-wider mb-1">
+                  <Crown className="w-3 h-3 text-amber-300" />
+                  <span>Official Royal Edition</span>
+                </div>
+                <h1 className="text-xl font-black tracking-tight bg-gradient-to-b from-[#FFF3B0] via-[#FFD15C] to-[#D98A1A] bg-clip-text text-transparent drop-shadow-[0_2px_6px_rgba(0,0,0,0.8)]">
+                  {brandName}
+                </h1>
+                <p className="text-xs font-bold text-white/95 tracking-wide drop-shadow-sm mt-0.5">
+                  Withdraw fast, safe and stable
+                </p>
+              </div>
+            </div>
+          ) : (
+            /* Rich Royal Crimson-and-Gold Fallback Artwork if GIF unavailable */
+            <div className="relative px-5 pt-12 pb-12 text-center bg-gradient-to-br from-[#6D0C14] via-[#4A060C] to-[#240306]">
+              <div
+                className="pointer-events-none absolute -top-12 -left-10 w-44 h-44 rounded-full bg-amber-400/15 blur-2xl"
+                aria-hidden="true"
+              />
+              <div
+                className="pointer-events-none absolute -bottom-12 -right-10 w-44 h-44 rounded-full bg-red-500/20 blur-2xl"
+                aria-hidden="true"
+              />
+              <div className="relative z-10 flex flex-col items-center">
+                <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-amber-300 via-amber-400 to-amber-600 p-0.5 shadow-[0_6px_22px_rgba(251,191,36,0.45)] mb-3">
+                  <div className="w-full h-full rounded-[14px] bg-[#3B060B] flex items-center justify-center">
+                    <Crown className="w-7 h-7 text-amber-300" />
+                  </div>
+                </div>
+                <h1 className="text-2xl font-black tracking-tight bg-gradient-to-b from-[#FFF3B0] via-[#FFD15C] to-[#D98A1A] bg-clip-text text-transparent">
+                  {brandName}
+                </h1>
+                <p className="mt-1.5 text-xs font-bold text-white/95 tracking-wide">
+                  Withdraw fast, safe and stable
+                </p>
+                <div className="mt-2.5 inline-flex items-center gap-1 text-[11px] font-bold text-amber-200">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                  <span>Instant WinGo • 24/7 Live Payouts</span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Mode Tabs */}
-        <div className="px-4 -mt-5 relative z-10">
-          <div className="bg-white rounded-2xl p-1.5 shadow-[0_6px_20px_rgba(24,26,32,0.08)] border border-slate-100 grid grid-cols-2 gap-1.5">
+        {/* Mode Tabs (Log In / Register) */}
+        <div className="px-4 -mt-5 relative z-20">
+          <div className="bg-white rounded-2xl p-1.5 shadow-[0_8px_24px_rgba(24,26,32,0.12)] border border-amber-200/60 grid grid-cols-2 gap-1.5">
             <button
               type="button"
               onClick={() => {
@@ -447,7 +469,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               }}
               className={`h-11 rounded-xl text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer ${
                 tab === 'login'
-                  ? 'bg-gradient-to-r from-[#F95959] to-[#E52B2B] text-white shadow-sm'
+                  ? 'bg-gradient-to-r from-[#DF2626] via-[#E83232] to-[#C81B22] text-white shadow-sm'
                   : 'text-slate-500 hover:bg-slate-50'
               }`}
             >
@@ -463,7 +485,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               }}
               className={`h-11 rounded-xl text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer ${
                 tab === 'register'
-                  ? 'bg-gradient-to-r from-[#F95959] to-[#E52B2B] text-white shadow-sm'
+                  ? 'bg-gradient-to-r from-[#DF2626] via-[#E83232] to-[#C81B22] text-white shadow-sm'
                   : 'text-slate-500 hover:bg-slate-50'
               }`}
             >
@@ -474,8 +496,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </div>
 
         {/* Form Card */}
-        <div className="px-4 mt-4 pb-20 flex-1">
-          <div className="bg-white rounded-2xl p-5 shadow-[0_4px_18px_rgba(0,0,0,0.04)] border border-slate-100">
+        <div className="px-4 mt-4 pb-24 flex-1">
+          <div className="bg-white rounded-2xl p-5 shadow-[0_4px_18px_rgba(0,0,0,0.05)] border border-slate-100">
             {/* Brute-force lockout banner */}
             {tab === 'login' && isLockedOut && (
               <div className="mb-4 flex items-center gap-2.5 text-xs font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-3.5 py-3">
@@ -514,8 +536,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="tel"
                       inputMode="numeric"
-                      autoComplete="tel"
-                      placeholder="Enter 10-digit mobile number"
+                      autoComplete="off"
+                      placeholder="Enter Mobile Number"
                       value={loginMobile}
                       onChange={(e) => setLoginMobile(sanitizeMobile(e.target.value))}
                       className="flex-1 h-12 px-3.5 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -533,7 +555,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type={showLoginPass ? 'text' : 'password'}
                       autoComplete="current-password"
-                      placeholder="Enter password"
+                      placeholder="Enter Password"
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
                       className="flex-1 h-12 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -553,7 +575,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </div>
                 </div>
 
-                {/* Remember Mobile Checkbox */}
+                {/* Keep Session Signed In Checkbox */}
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
@@ -571,7 +593,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     >
                       {remember && <Check className="w-3.5 h-3.5 stroke-[3]" />}
                     </span>
-                    <span>Remember mobile number</span>
+                    <span>Keep me signed in</span>
                   </button>
 
                   {failedAttempts > 0 && !isLockedOut && (
@@ -610,7 +632,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <button
                       type="button"
                       onClick={openAdminModal}
-                      className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-slate-900 transition py-1 px-2 rounded-lg cursor-pointer"
+                      className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-400 hover:text-slate-800 transition py-1 px-2 rounded-lg cursor-pointer"
                     >
                       <ShieldCheck className="w-3.5 h-3.5 text-amber-600" />
                       <span>Admin Panel Access</span>
@@ -645,8 +667,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="tel"
                       inputMode="numeric"
-                      autoComplete="tel"
-                      placeholder="10-digit mobile number"
+                      autoComplete="off"
+                      placeholder="Enter Mobile Number"
                       value={regMobile}
                       onChange={(e) => setRegMobile(sanitizeMobile(e.target.value))}
                       className="flex-1 h-11 px-3.5 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -664,7 +686,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type={showRegPass ? 'text' : 'password'}
                       autoComplete="new-password"
-                      placeholder="Minimum 6 characters"
+                      placeholder="Enter Password (min 6 chars)"
                       value={regPassword}
                       onChange={(e) => setRegPassword(e.target.value)}
                       className="flex-1 h-11 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -694,7 +716,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type={showRegConfirm ? 'text' : 'password'}
                       autoComplete="new-password"
-                      placeholder="Re-enter password"
+                      placeholder="Re-enter Password"
                       value={regConfirm}
                       onChange={(e) => setRegConfirm(e.target.value)}
                       className="flex-1 h-11 px-3.5 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -779,7 +801,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
 
           {/* Compact 18+ & Responsible Gaming / Terms Notice */}
-          <div className="mt-4 bg-white/80 border border-slate-200/80 rounded-2xl px-3.5 py-3 flex items-start gap-2.5">
+          <div className="mt-4 bg-white/85 border border-slate-200/80 rounded-2xl px-3.5 py-3 flex items-start gap-2.5">
             <span className="shrink-0 w-7 h-7 rounded-full bg-red-600 text-white font-mono-num text-[11px] font-black flex items-center justify-center">
               18+
             </span>
@@ -788,7 +810,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 18+ Only · Responsible Gaming:
               </span>{' '}
               By logging in or registering, you confirm you are at least 18 years old and
-              agree to our Platform Terms & Privacy Policy. Please play responsibly.
+              agree to our Platform Terms &amp; Privacy Policy. Please play responsibly.
             </p>
           </div>
         </div>
@@ -803,7 +825,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           aria-label="Admin Panel Access"
         >
           <div className="w-full max-w-sm rounded-2xl bg-white shadow-2xl overflow-hidden border border-slate-200">
-            {/* Dark Obsidian + Gold Modal Header */}
             <div className="bg-gradient-to-r from-[#181A20] via-[#222632] to-[#181A20] px-5 py-4 text-white flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center shrink-0">
@@ -864,8 +885,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <input
                     type="tel"
                     inputMode="numeric"
-                    autoComplete="username"
-                    placeholder="Enter 10-digit Admin mobile"
+                    autoComplete="off"
+                    placeholder="Enter Mobile Number"
                     value={adminMobile}
                     onChange={(e) => setAdminMobile(sanitizeMobile(e.target.value))}
                     className="flex-1 h-11 px-3 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -882,7 +903,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <input
                     type={showAdminPass ? 'text' : 'password'}
                     autoComplete="current-password"
-                    placeholder="Enter Admin password"
+                    placeholder="Enter Password"
                     value={adminPassword}
                     onChange={(e) => setAdminPassword(e.target.value)}
                     className="flex-1 h-11 px-3 bg-transparent text-sm font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
@@ -942,7 +963,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </button>
       </div>
 
-      {/* Logged-Out Customer Support Modal */}
+      {/* Logged-Out Customer Support Modal (In-App Live Help + Official Telegram ONLY — zero phone numbers) */}
       {supportModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
@@ -988,57 +1009,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             </div>
 
-            {/* Direct 1-Tap Contact Buttons (WhatsApp & Telegram) */}
-            {(guestWhatsappUrl || guestTelegramUrl) && (
+            {/* Official Telegram Channel (if configured — no personal phone numbers ever displayed) */}
+            {guestTelegramUrl && (
               <div className="px-4 pt-3.5 pb-3 bg-white border-b border-slate-100 shrink-0">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-2">
-                  Instant Direct Contact
+                  Official Telegram Support
                 </div>
-                <div
-                  className={`grid gap-2 ${
-                    guestWhatsappUrl && guestTelegramUrl ? 'grid-cols-2' : 'grid-cols-1'
-                  }`}
+                <a
+                  href={guestTelegramUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full h-10 px-3 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1A84B8] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
                 >
-                  {guestWhatsappUrl && (
-                    <a
-                      href={guestWhatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-10 px-3 rounded-xl bg-gradient-to-r from-[#17B15E] to-[#129A50] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
-                    >
-                      <MessageCircle className="w-4 h-4 shrink-0" />
-                      <span className="truncate">Chat on WhatsApp</span>
-                      <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
-                    </a>
-                  )}
-                  {guestTelegramUrl && (
-                    <a
-                      href={guestTelegramUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-10 px-3 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1A84B8] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
-                    >
-                      <Send className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">Join Telegram</span>
-                      <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
-                    </a>
-                  )}
-                </div>
+                  <Send className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Join Official Telegram</span>
+                  <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
+                </a>
               </div>
             )}
 
-            {/* Login / Account Help Form */}
+            {/* In-App Login / Account Help Form */}
             <form
               onSubmit={handleGuestSupportSubmit}
               className="p-4 space-y-3.5 overflow-y-auto"
             >
               <div>
                 <h3 className="text-xs font-extrabold text-slate-900">
-                  Login / Account Help
+                  In-App Live Support (Login / Account Help)
                 </h3>
                 <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
-                  Having trouble signing in or creating an account? Send your mobile
-                  number and issue directly to our Support Team.
+                  Having trouble signing in or creating an account? Send your registered
+                  mobile number and issue directly to our Support Team.
                 </p>
               </div>
 
@@ -1074,59 +1075,51 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </div>
               )}
 
-              {/* 10-Digit Mobile Number */}
               <div>
-                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
-                  <Phone className="w-3.5 h-3.5 text-red-500" />
-                  <span>10-Digit Mobile Number</span>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Your Registered Mobile Number
                 </label>
                 <div className="flex items-center rounded-xl bg-white border border-slate-200 focus-within:border-red-400 focus-within:ring-2 focus-within:ring-red-100 overflow-hidden transition">
-                  <span className="px-3 h-11 flex items-center font-mono-num text-sm font-extrabold text-slate-700 border-r border-slate-200 bg-slate-100/70">
+                  <span className="px-3 h-10 flex items-center font-mono-num text-xs font-extrabold text-slate-700 border-r border-slate-200 bg-slate-50">
                     +91
                   </span>
                   <input
                     type="tel"
                     inputMode="numeric"
-                    placeholder="Enter your 10-digit mobile number"
+                    autoComplete="off"
+                    placeholder="Enter Mobile Number"
                     value={guestSupportMobile}
-                    onChange={(e) => {
-                      setGuestSupportMobile(sanitizeMobile(e.target.value));
-                      setGuestSupportError(null);
-                    }}
-                    className="flex-1 h-11 px-3 bg-transparent font-mono-num text-sm font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                    onChange={(e) =>
+                      setGuestSupportMobile(sanitizeMobile(e.target.value))
+                    }
+                    className="flex-1 h-10 px-3 bg-transparent font-mono-num text-xs font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
                   />
                 </div>
               </div>
 
-              {/* Problem Description */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Problem Description
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Describe Your Issue
                 </label>
                 <textarea
                   rows={3}
                   maxLength={500}
-                  placeholder="Describe your login or registration problem..."
                   value={guestSupportText}
-                  onChange={(e) => {
-                    setGuestSupportText(e.target.value);
-                    setGuestSupportError(null);
-                  }}
-                  className="w-full px-3 py-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:border-red-400 focus:ring-2 focus:ring-red-100 resize-none transition"
+                  onChange={(e) => setGuestSupportText(e.target.value)}
+                  placeholder="Tell us what issue you are facing with login or registration..."
+                  className="w-full p-3 rounded-xl bg-white border border-slate-200 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-400 focus:ring-2 focus:ring-red-100 resize-none transition"
                 />
               </div>
 
               <button
                 type="submit"
-                disabled={
-                  guestSupportSending ||
-                  guestSupportMobile.length !== 10 ||
-                  !guestSupportText.trim()
-                }
-                className="w-full h-11 rounded-xl bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs shadow-[0_6px_16px_rgba(229,43,43,0.28)] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                disabled={guestSupportSending}
+                className="w-full h-11 rounded-full bg-gradient-to-r from-[#F95959] to-[#E52B2B] hover:brightness-105 active:scale-[0.98] disabled:opacity-55 text-white font-extrabold text-xs shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>{guestSupportSending ? 'Sending...' : 'Send Message'}</span>
+                <span>
+                  {guestSupportSending ? 'Sending to Support...' : 'Send to Support Team'}
+                </span>
               </button>
             </form>
           </div>

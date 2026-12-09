@@ -69,6 +69,7 @@ export interface WalletTransaction {
   balanceAfter: number;
   title: string;
   subtitle: string;
+  status?: PaymentRequestStatus;
   timestamp: number;
 }
 
@@ -117,6 +118,10 @@ export interface UserAccount {
   role: UserRole;
   status: UserStatus;
   balance: number;
+  firstDepositBonusClaimed?: boolean;
+  totalDeposited?: number;
+  totalBonusReceived?: number;
+  requiredWager?: number;
   createdAt: number;
   claimedMissions?: Record<string, string[]>;
   activity: ActivityState;
@@ -135,8 +140,55 @@ export interface PaymentRequest {
   reference: string; // 12-digit UTR (deposit) or UPI / Bank Account details (withdraw)
   method?: 'upi' | 'bank';
   status: PaymentRequestStatus;
+  bonusCredited?: number;
+  totalCredited?: number;
+  bonusType?: 'first_deposit' | 'daily_reload' | null;
+  bonusTitle?: string;
   createdAt: number;
+  approvedAt?: number;
   processedAt?: number;
+}
+
+export interface FirstDepositSlab {
+  target: number;
+  bonus: number;
+  wagerMultiplier: number;
+}
+
+export interface WagerRebateSlab {
+  wagerTarget: number;
+  cashback: number;
+}
+
+export interface WinStreakSlab {
+  streak: number;
+  reward: number;
+}
+
+export interface PromoConfig {
+  firstDepositSlabs: FirstDepositSlab[];
+  dailyReloadPercent: number;
+  dailyReloadMax: number;
+  wagerRebateSlabs: WagerRebateSlab[];
+  checkInRewards: number[];
+  referralBonusPerUser: number;
+  levelCommissions: [number, number, number];
+  winStreakSlabs: WinStreakSlab[];
+}
+
+export type PromoBannerTarget =
+  | 'activity'
+  | 'deposit'
+  | 'promotion'
+  | 'first_deposit';
+
+export interface PromoBannerItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  imageUrl?: string;
+  badge?: string;
+  targetTab: PromoBannerTarget;
 }
 
 export interface SiteConfig {
@@ -151,6 +203,9 @@ export interface SiteConfig {
   supportTelegram?: string;
   websiteUrl?: string;
   websiteQrUrl?: string;
+  heroBannerGifUrl?: string;
+  promoBanners?: PromoBannerItem[];
+  promoConfig?: PromoConfig;
 }
 
 export type SupportSender = 'user' | 'admin';

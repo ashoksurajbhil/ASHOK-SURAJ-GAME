@@ -4,16 +4,12 @@ import {
   Headphones,
   X,
   Send,
-  MessageCircle,
   ExternalLink,
   ShieldCheck,
   AlertCircle,
 } from 'lucide-react';
 import { SiteConfig, SupportMessage, UserAccount } from '../types/game';
-import {
-  buildWhatsAppSupportUrl,
-  sanitizeSupportTelegramUrl,
-} from '../utils/security';
+import { sanitizeSupportTelegramUrl } from '../utils/security';
 
 interface CustomerSupportModalProps {
   isOpen: boolean;
@@ -56,11 +52,6 @@ export const CustomerSupportModal: React.FC<CustomerSupportModalProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const brandName = siteConfig.siteName?.trim() || 'ASHOK SURAJ GAME';
-
-  const whatsappUrl = useMemo(() => {
-    const prefill = `Hi ${brandName} Support Team, I need help. My UID: ${currentUser.uid}, Mobile: ${currentUser.mobile}`;
-    return buildWhatsAppSupportUrl(siteConfig.supportWhatsapp, prefill);
-  }, [siteConfig.supportWhatsapp, brandName, currentUser.uid, currentUser.mobile]);
 
   const telegramUrl = useMemo(
     () => sanitizeSupportTelegramUrl(siteConfig.supportTelegram),
@@ -156,42 +147,19 @@ export const CustomerSupportModal: React.FC<CustomerSupportModalProps> = ({
               </div>
             </div>
 
-            {/* Direct Contact Buttons (WhatsApp & Telegram) */}
-            {(whatsappUrl || telegramUrl) && (
-              <div className="px-3.5 pt-3 pb-2 bg-white border-b border-slate-100 shrink-0">
-                <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-2">
-                  Instant Direct Contact
-                </div>
-                <div
-                  className={`grid gap-2 ${
-                    whatsappUrl && telegramUrl ? 'grid-cols-2' : 'grid-cols-1'
-                  }`}
+            {/* Direct Official Telegram Link (Personal Phone Numbers Strictly Hidden) */}
+            {telegramUrl && (
+              <div className="px-3.5 pt-3 pb-2.5 bg-white border-b border-slate-100 shrink-0">
+                <a
+                  href={telegramUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full h-10 px-3 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1A84B8] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
                 >
-                  {whatsappUrl && (
-                    <a
-                      href={whatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-10 px-3 rounded-xl bg-gradient-to-r from-[#17B15E] to-[#129A50] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
-                    >
-                      <MessageCircle className="w-4 h-4 shrink-0" />
-                      <span className="truncate">Chat on WhatsApp</span>
-                      <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
-                    </a>
-                  )}
-                  {telegramUrl && (
-                    <a
-                      href={telegramUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-10 px-3 rounded-xl bg-gradient-to-r from-[#229ED9] to-[#1A84B8] hover:brightness-105 active:scale-[0.98] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
-                    >
-                      <Send className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">Join Telegram Support</span>
-                      <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
-                    </a>
-                  )}
-                </div>
+                  <Send className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Join Official Telegram Support</span>
+                  <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
+                </a>
               </div>
             )}
 

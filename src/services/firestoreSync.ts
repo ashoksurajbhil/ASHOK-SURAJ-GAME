@@ -43,13 +43,19 @@ import {
   PaymentRequestStatus,
   PaymentRequestType,
   PeriodPresetsMap,
+  FirstDepositSlab,
+  PromoBannerItem,
+  PromoBannerTarget,
+  PromoConfig,
   RoundResult,
   SiteConfig,
   SupportMessage,
   SupportSender,
   UserAccount,
   UserBet,
+  WagerRebateSlab,
   WalletTransaction,
+  WinStreakSlab,
 } from '../types/game';
 import {
   buildContinuousHistory,
@@ -106,6 +112,11 @@ export interface FirestoreTransactionDoc extends WalletTransaction {
   method?: 'upi' | 'bank';
   userUid?: string;
   userMobile?: string;
+  bonusCredited?: number;
+  totalCredited?: number;
+  bonusType?: 'first_deposit' | 'daily_reload' | null;
+  bonusTitle?: string;
+  approvedAt?: number;
   processedAt?: number;
 }
 
@@ -138,6 +149,346 @@ function sanitizePeriodPresets(
   return cleaned;
 }
 
+export const DEFAULT_HERO_GIF_URL = '/assets/aistudio/1796832712915_0ec08654.gif';
+
+export const DEFAULT_PROMO_BANNERS: PromoBannerItem[] = [
+  {
+    id: 'banner-first-deposit',
+    title: 'Extra First Deposit Bonus',
+    subtitle: 'Deposit ₹1,000+ & get up to ₹588 instant bonus (1x wager)',
+    imageUrl: '',
+    badge: 'FIRST DEPOSIT',
+    targetTab: 'first_deposit',
+  },
+  {
+    id: 'banner-7day-attendance',
+    title: '7-Day Consecutive Attendance',
+    subtitle: 'Check in daily (IST) to claim Day 1 ₹18 up to Day 7 ₹588',
+    imageUrl: '',
+    badge: 'DAILY CHECK-IN',
+    targetTab: 'activity',
+  },
+  {
+    id: 'banner-refer-earn',
+    title: 'Refer & Earn + 3-Level Agent',
+    subtitle: 'Invite friends for ₹100 bonus + lifetime team commission',
+    imageUrl: '',
+    badge: 'REFER & EARN',
+    targetTab: 'promotion',
+  },
+];
+
+export function sanitizePromoBanners(raw?: unknown): PromoBannerItem[] {
+  if (!Array.isArray(raw)) {
+    return DEFAULT_PROMO_BANNERS.map((b) => ({ ...b }));
+  }
+  const allowedTargets: PromoBannerTarget[] = [
+    'activity',
+    'deposit',
+    'promotion',
+    'first_deposit',
+  ];
+  const parsed: PromoBannerItem[] = raw
+    .map((item, idx): PromoBannerItem | null => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 80) : '';
+      const subtitle =
+        typeof obj.subtitle === 'string' ? obj.subtitle.trim().slice(0, 140) : '';
+      if (!title) return null;
+      const rawTarget = typeof obj.targetTab === 'string' ? obj.targetTab : 'activity';
+      const targetTab: PromoBannerTarget = allowedTargets.includes(
+        rawTarget as PromoBannerTarget
+      )
+        ? (rawTarget as PromoBannerTarget)
+        : 'activity';
+      const safeImg = sanitizeSafeQrImageUrl(
+        typeof obj.imageUrl === 'string' ? obj.imageUrl : ''
+      );
+      return {
+        id:
+          typeof obj.id === 'string' && obj.id.trim()
+            ? obj.id.trim().slice(0, 48)
+            : `banner-${idx + 1}`,
+        title,
+        subtitle,
+        imageUrl: safeImg,
+        badge:
+          typeof obj.badge === 'string' && obj.badge.trim()
+            ? obj.badge.trim().slice(0, 24)
+            : undefined,
+        targetTab,
+      };
+    })
+    .filter((b): b is PromoBannerItem => b !== null);
+
+  return parsed.length > 0 ? parsed : DEFAULT_PROMO_BANNERS.map((b) => ({ ...b }));
+}
+
+export const DEFAULT_PROMO_CONFIG: PromoConfig = {
+  firstDepositSlabs: [
+    { target: 50000, bonus: 588, wagerMultiplier: 1 },
+    { target: 10000, bonus: 288, wagerMultiplier: 1 },
+    { target: 5000, bonus: 188, wagerMultiplier: 1 },
+    { target: 1000, bonus: 68, wagerMultiplier: 1 },
+  ],
+  dailyReloadPercent: 5,
+  dailyReloadMax: 1000,
+  wagerRebateSlabs: [
+    { wagerTarget: 5000, cashback: 58 },
+    { wagerTarget: 25000, cashback: 388 },
+    { wagerTarget: 100000, cashback: 2500 },
+  ],
+  checkInRewards: [18, 28, 58, 88, 128, 228, 588],
+  referralBonusPerUser: 100,
+  levelCommissions: [0.6, 0.3, 0.1],
+  winStreakSlabs: [
+    { streak: 5, reward: 188 },
+    { streak: 8, reward: 588 },
+    { streak: 12, reward: 1888 },
+  ],
+};
+
+export function sanitizePromoConfig(raw?: unknown): PromoConfig {
+  const cloneDefaults = (): PromoConfig => ({
+    firstDepositSlabs: DEFAULT_PROMO_CONFIG.firstDepositSlabs.map((s) => ({ ...s })),
+    dailyReloadPercent: DEFAULT_PROMO_CONFIG.dailyReloadPercent,
+    dailyReloadMax: DEFAULT_PROMO_CONFIG.dailyReloadMax,
+    wagerRebateSlabs: DEFAULT_PROMO_CONFIG.wagerRebateSlabs.map((s) => ({ ...s })),
+    checkInRewards: [...DEFAULT_PROMO_CONFIG.checkInRewards],
+    referralBonusPerUser: DEFAULT_PROMO_CONFIG.referralBonusPerUser,
+    levelCommissions: [...DEFAULT_PROMO_CONFIG.levelCommissions] as [
+      number,
+      number,
+      number,
+    ],
+    winStreakSlabs: DEFAULT_PROMO_CONFIG.winStreakSlabs.map((s) => ({ ...s })),
+  });
+
+  if (!raw || typeof raw !== 'object') {
+    return cloneDefaults();
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const firstDepositSlabs: FirstDepositSlab[] = Array.isArray(obj.firstDepositSlabs)
+    ? obj.firstDepositSlabs
+        .map((item): FirstDepositSlab | null => {
+          if (!item || typeof item !== 'object') return null;
+          const s = item as Record<string, unknown>;
+          const target = Number(s.target);
+          const bonus = Number(s.bonus);
+          const wagerMultiplier = Number(s.wagerMultiplier);
+          if (!Number.isFinite(target) || target <= 0 || !Number.isFinite(bonus) || bonus < 0) {
+            return null;
+          }
+          return {
+            target: roundCurrency(target),
+            bonus: roundCurrency(bonus),
+            wagerMultiplier:
+              Number.isFinite(wagerMultiplier) && wagerMultiplier > 0
+                ? roundCurrency(wagerMultiplier)
+                : 1,
+          };
+        })
+        .filter((s): s is FirstDepositSlab => s !== null)
+    : DEFAULT_PROMO_CONFIG.firstDepositSlabs.map((s) => ({ ...s }));
+
+  const rawReloadPercent = Number(obj.dailyReloadPercent);
+  const dailyReloadPercent =
+    obj.dailyReloadPercent !== undefined && Number.isFinite(rawReloadPercent)
+      ? Math.max(0, roundCurrency(rawReloadPercent))
+      : DEFAULT_PROMO_CONFIG.dailyReloadPercent;
+
+  const rawReloadMax = Number(obj.dailyReloadMax);
+  const dailyReloadMax =
+    obj.dailyReloadMax !== undefined && Number.isFinite(rawReloadMax) && rawReloadMax > 0
+      ? roundCurrency(rawReloadMax)
+      : DEFAULT_PROMO_CONFIG.dailyReloadMax;
+
+  const wagerRebateSlabs: WagerRebateSlab[] = Array.isArray(obj.wagerRebateSlabs)
+    ? obj.wagerRebateSlabs
+        .map((item): WagerRebateSlab | null => {
+          if (!item || typeof item !== 'object') return null;
+          const s = item as Record<string, unknown>;
+          const wagerTarget = Number(s.wagerTarget);
+          const cashback = Number(s.cashback);
+          if (
+            !Number.isFinite(wagerTarget) ||
+            wagerTarget <= 0 ||
+            !Number.isFinite(cashback) ||
+            cashback < 0
+          ) {
+            return null;
+          }
+          return {
+            wagerTarget: roundCurrency(wagerTarget),
+            cashback: roundCurrency(cashback),
+          };
+        })
+        .filter((s): s is WagerRebateSlab => s !== null)
+    : DEFAULT_PROMO_CONFIG.wagerRebateSlabs.map((s) => ({ ...s }));
+
+  const checkInRewards: number[] = Array.isArray(obj.checkInRewards)
+    ? Array.from({ length: 7 }, (_, i) => {
+        const val = Number((obj.checkInRewards as unknown[])[i]);
+        return Number.isFinite(val) && val >= 0
+          ? roundCurrency(val)
+          : DEFAULT_PROMO_CONFIG.checkInRewards[i];
+      })
+    : [...DEFAULT_PROMO_CONFIG.checkInRewards];
+
+  const rawRefBonus = Number(obj.referralBonusPerUser);
+  const referralBonusPerUser =
+    obj.referralBonusPerUser !== undefined && Number.isFinite(rawRefBonus)
+      ? Math.max(0, roundCurrency(rawRefBonus))
+      : DEFAULT_PROMO_CONFIG.referralBonusPerUser;
+
+  const rawLevels = Array.isArray(obj.levelCommissions) ? obj.levelCommissions : [];
+  const levelCommissions: [number, number, number] = [0, 1, 2].map((i) => {
+    const val = Number(rawLevels[i]);
+    return Number.isFinite(val) && val >= 0
+      ? Math.round((val + Number.EPSILON) * 100) / 100
+      : DEFAULT_PROMO_CONFIG.levelCommissions[i];
+  }) as [number, number, number];
+
+  const winStreakSlabs: WinStreakSlab[] = Array.isArray(obj.winStreakSlabs)
+    ? obj.winStreakSlabs
+        .map((item): WinStreakSlab | null => {
+          if (!item || typeof item !== 'object') return null;
+          const s = item as Record<string, unknown>;
+          const streak = Math.floor(Number(s.streak));
+          const reward = Number(s.reward);
+          if (!Number.isFinite(streak) || streak <= 0 || !Number.isFinite(reward) || reward < 0) {
+            return null;
+          }
+          return {
+            streak,
+            reward: roundCurrency(reward),
+          };
+        })
+        .filter((s): s is WinStreakSlab => s !== null)
+    : DEFAULT_PROMO_CONFIG.winStreakSlabs.map((s) => ({ ...s }));
+
+  return {
+    firstDepositSlabs,
+    dailyReloadPercent,
+    dailyReloadMax,
+    wagerRebateSlabs,
+    checkInRewards,
+    referralBonusPerUser,
+    levelCommissions,
+    winStreakSlabs,
+  };
+}
+
+export interface DepositBonusResult {
+  bonusAmount: number;
+  bonusType: 'first_deposit' | 'daily_reload' | null;
+  bonusTitle: string;
+  wagerMultiplier: number;
+  totalCredit: number;
+}
+
+/**
+ * Computes automated deposit bonus from `siteConfig.promoConfig`:
+ * - First Deposit (one-time per account): highest qualifying slab in `firstDepositSlabs`
+ * - Subsequent Deposits: `dailyReloadPercent` capped at `dailyReloadMax || 1000`
+ */
+export function calculateDepositBonus(
+  depositAmount: number,
+  userDoc?: Pick<UserAccount, 'firstDepositBonusClaimed'> | null,
+  promoConfig?: PromoConfig | null
+): DepositBonusResult {
+  const safeAmount =
+    typeof depositAmount === 'number' && Number.isFinite(depositAmount) && depositAmount > 0
+      ? roundCurrency(depositAmount)
+      : 0;
+
+  if (safeAmount <= 0) {
+    return {
+      bonusAmount: 0,
+      bonusType: null,
+      bonusTitle: '',
+      wagerMultiplier: 1,
+      totalCredit: safeAmount,
+    };
+  }
+
+  const cfg = promoConfig ? sanitizePromoConfig(promoConfig) : DEFAULT_PROMO_CONFIG;
+
+  // 1. First Deposit Bonus (One-Time Per Account)
+  if (!userDoc?.firstDepositBonusClaimed) {
+    const sortedSlabs = [...(cfg.firstDepositSlabs ?? [])]
+      .filter(
+        (slab) =>
+          slab &&
+          typeof slab.target === 'number' &&
+          Number.isFinite(slab.target) &&
+          slab.target > 0 &&
+          typeof slab.bonus === 'number' &&
+          Number.isFinite(slab.bonus) &&
+          slab.bonus > 0
+      )
+      .sort((a, b) => b.target - a.target);
+
+    const matchedSlab = sortedSlabs.find((slab) => safeAmount >= slab.target);
+    if (matchedSlab) {
+      const bonusAmount = roundCurrency(Math.max(0, matchedSlab.bonus));
+      const wagerMultiplier =
+        typeof matchedSlab.wagerMultiplier === 'number' &&
+        Number.isFinite(matchedSlab.wagerMultiplier) &&
+        matchedSlab.wagerMultiplier > 0
+          ? matchedSlab.wagerMultiplier
+          : 1;
+      return {
+        bonusAmount,
+        bonusType: 'first_deposit',
+        bonusTitle: 'Extra First Deposit Bonus',
+        wagerMultiplier,
+        totalCredit: roundCurrency(safeAmount + bonusAmount),
+      };
+    }
+
+    return {
+      bonusAmount: 0,
+      bonusType: null,
+      bonusTitle: '',
+      wagerMultiplier: 1,
+      totalCredit: safeAmount,
+    };
+  }
+
+  // 2. Subsequent Deposits (Daily Reload Bonus)
+  if (userDoc.firstDepositBonusClaimed === true && cfg.dailyReloadPercent > 0) {
+    const maxCap =
+      typeof cfg.dailyReloadMax === 'number' &&
+      Number.isFinite(cfg.dailyReloadMax) &&
+      cfg.dailyReloadMax > 0
+        ? cfg.dailyReloadMax
+        : 1000;
+    const bonusAmount = roundCurrency(
+      Math.min(Math.floor((safeAmount * cfg.dailyReloadPercent) / 100), maxCap)
+    );
+    if (bonusAmount > 0) {
+      return {
+        bonusAmount,
+        bonusType: 'daily_reload',
+        bonusTitle: 'Daily Reload Deposit Bonus',
+        wagerMultiplier: 1,
+        totalCredit: roundCurrency(safeAmount + bonusAmount),
+      };
+    }
+  }
+
+  return {
+    bonusAmount: 0,
+    bonusType: null,
+    bonusTitle: '',
+    wagerMultiplier: 1,
+    totalCredit: safeAmount,
+  };
+}
+
 export const DEFAULT_SITE_CONFIG: SiteConfig = {
   siteName: 'ASHOK SURAJ GAME',
   announcement:
@@ -147,10 +498,13 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   upiName: 'ASHOK SURAJ GAME',
   upiQrUrl: '',
   qrUrl: '',
-  supportWhatsapp: '9571157445',
+  supportWhatsapp: '',
   supportTelegram: '',
   websiteUrl: 'https://ashok-suraj-game.vercel.app',
   websiteQrUrl: '',
+  heroBannerGifUrl: DEFAULT_HERO_GIF_URL,
+  promoBanners: DEFAULT_PROMO_BANNERS,
+  promoConfig: DEFAULT_PROMO_CONFIG,
 };
 
 function normalizeUserDoc(
@@ -226,6 +580,19 @@ function normalizeUserDoc(
     role: data.role === 'admin' ? 'admin' : 'user',
     status: blocked ? 'blocked' : 'active',
     balance: roundCurrency(Math.max(0, Number.isFinite(rawBal) ? rawBal : 0)),
+    firstDepositBonusClaimed: data.firstDepositBonusClaimed === true,
+    totalDeposited:
+      typeof data.totalDeposited === 'number' && Number.isFinite(data.totalDeposited)
+        ? Math.max(0, roundCurrency(data.totalDeposited))
+        : 0,
+    totalBonusReceived:
+      typeof data.totalBonusReceived === 'number' && Number.isFinite(data.totalBonusReceived)
+        ? Math.max(0, roundCurrency(data.totalBonusReceived))
+        : 0,
+    requiredWager:
+      typeof data.requiredWager === 'number' && Number.isFinite(data.requiredWager)
+        ? Math.max(0, roundCurrency(data.requiredWager))
+        : 0,
     createdAt: typeof data.createdAt === 'number' ? data.createdAt : getServerNowMs(),
     activity: {
       checkInStreak:
@@ -351,18 +718,18 @@ export async function bootstrapFirestoreDefaults(): Promise<void> {
       }
     }
 
-    // Revoke admin role from previous/legacy default accounts if present (never DEFAULT_ADMIN_MOBILE)
-    for (const oldMobile of ['9999999999', '9571157545']) {
-      if (oldMobile === DEFAULT_ADMIN_MOBILE) continue;
-      try {
-        const oldAdminRef = doc(db, 'users', oldMobile);
-        const oldSnap = await getDoc(oldAdminRef);
-        if (oldSnap.exists() && (oldSnap.data() as { role?: unknown }).role === 'admin') {
-          await updateDoc(oldAdminRef, { role: 'user' });
+    // Revoke admin role from any non-configured legacy admin accounts (only DEFAULT_ADMIN_MOBILE keeps admin)
+    try {
+      const adminSnap = await getDocs(
+        query(collection(db, 'users'), where('role', '==', 'admin'))
+      );
+      for (const docSnap of adminSnap.docs) {
+        if (!isConfiguredAdminMobile(docSnap.id)) {
+          await updateDoc(docSnap.ref, { role: 'user' }).catch(() => {});
         }
-      } catch {
-        // Non-fatal
       }
+    } catch {
+      // Non-fatal
     }
   } catch (error) {
     reportFirestoreError(error, OperationType.WRITE, `users/${DEFAULT_ADMIN_MOBILE}`);
@@ -871,8 +1238,21 @@ function splitTransactionDocs(
         amount: roundCurrency(Math.abs(raw.amount)),
         reference: raw.reference || '',
         method: raw.method === 'bank' ? 'bank' : 'upi',
-        status: raw.requestStatus || 'pending',
+        status: raw.requestStatus || raw.status || 'pending',
+        ...(typeof raw.bonusCredited === 'number' && Number.isFinite(raw.bonusCredited)
+          ? { bonusCredited: roundCurrency(Math.max(0, raw.bonusCredited)) }
+          : {}),
+        ...(typeof raw.totalCredited === 'number' && Number.isFinite(raw.totalCredited)
+          ? { totalCredited: roundCurrency(Math.max(0, raw.totalCredited)) }
+          : {}),
+        ...(raw.bonusType === 'first_deposit' || raw.bonusType === 'daily_reload'
+          ? { bonusType: raw.bonusType }
+          : {}),
+        ...(typeof raw.bonusTitle === 'string' && raw.bonusTitle
+          ? { bonusTitle: raw.bonusTitle }
+          : {}),
         createdAt: raw.timestamp,
+        ...(typeof raw.approvedAt === 'number' ? { approvedAt: raw.approvedAt } : {}),
         processedAt: raw.processedAt,
       });
     } else {
@@ -884,6 +1264,7 @@ function splitTransactionDocs(
         balanceAfter: raw.balanceAfter,
         title: raw.title,
         subtitle: raw.subtitle,
+        ...(raw.status ? { status: raw.status } : {}),
         timestamp: raw.timestamp,
       });
     }
@@ -1053,6 +1434,12 @@ export function subscribeToSettings(
           websiteQrUrl: sanitizeSafeQrImageUrl(
             typeof d.websiteQrUrl === 'string' ? d.websiteQrUrl : ''
           ),
+          heroBannerGifUrl:
+            sanitizeSafeQrImageUrl(
+              typeof d.heroBannerGifUrl === 'string' ? d.heroBannerGifUrl : ''
+            ) || DEFAULT_HERO_GIF_URL,
+          promoBanners: sanitizePromoBanners(d.promoBanners),
+          promoConfig: sanitizePromoConfig(d.promoConfig),
         },
         settingsPresets
       );
@@ -1412,8 +1799,7 @@ export async function adminDirectLoginInFirestore(
   }
 
   const isConfigured = isConfiguredAdminMobile(cleanMobile);
-  const isAdmin = isConfigured || res.user.role === 'admin';
-  if (!isAdmin) {
+  if (!isConfigured) {
     return {
       error: 'This account does not have Administrator privileges.',
       countAsFailure: true,
@@ -1421,9 +1807,7 @@ export async function adminDirectLoginInFirestore(
   }
 
   // Ensure configured Admin doc (`users/9571157445`) has `{ role: 'admin', status: 'active', blocked: false }`
-  if (isConfigured) {
-    await ensureConfiguredAdminRoleInFirestore(cleanMobile);
-  }
+  await ensureConfiguredAdminRoleInFirestore(cleanMobile);
 
   return {
     user: {
@@ -2714,19 +3098,11 @@ export async function verifyAdminRoleInFirestore(
 ): Promise<boolean> {
   const cleanMobile = adminMobile.replace(/\D/g, '').slice(-10);
   if (!cleanMobile || !/^\d{10}$/.test(cleanMobile)) return false;
-  if (isConfiguredAdminMobile(cleanMobile)) {
-    await ensureConfiguredAdminRoleInFirestore(cleanMobile);
-    return true;
-  }
-  try {
-    const userRef = doc(db, 'users', cleanMobile);
-    const snap = await withTimeout(getDoc(userRef), 6000);
-    if (!snap.exists()) return false;
-    const u = normalizeUserDoc(snap.id, snap.data() as Record<string, unknown>);
-    return u.role === 'admin' && u.status === 'active';
-  } catch {
+  if (!isConfiguredAdminMobile(cleanMobile)) {
     return false;
   }
+  await ensureConfiguredAdminRoleInFirestore(cleanMobile);
+  return true;
 }
 
 /**
@@ -3427,7 +3803,8 @@ export async function processPaymentRequestInFirestore(
           return { ok: false, error: 'Payment request not found.' };
         }
         const req = reqSnap.data() as FirestoreTransactionDoc;
-        if (!req.isPaymentRequest || req.requestStatus !== 'pending') {
+        const currentReqStatus = req.requestStatus ?? req.status;
+        if (!req.isPaymentRequest || currentReqStatus !== 'pending') {
           return { ok: false, error: 'This request was already processed.' };
         }
 
@@ -3440,12 +3817,32 @@ export async function processPaymentRequestInFirestore(
         if (req.requestType === 'deposit' && action === 'approve') {
           const creditTxId = `tx-dep-ok-${requestId}`;
           const creditTxRef = doc(db, 'transactions', creditTxId);
-          const userSnap = await tx.get(userRef);
-          const creditTxSnap = await tx.get(creditTxRef);
+          const bonusTxId = `tx-dep-bonus-${requestId}`;
+          const bonusTxRef = doc(db, 'transactions', bonusTxId);
+          const settingsRef = doc(db, 'settings', 'global');
+
+          const [userSnap, creditTxSnap, bonusTxSnap, settingsSnap] = await Promise.all([
+            tx.get(userRef),
+            tx.get(creditTxRef),
+            tx.get(bonusTxRef),
+            tx.get(settingsRef),
+          ]);
 
           const u = userSnap.exists()
             ? normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>)
             : null;
+
+          const livePromoConfig = settingsSnap.exists()
+            ? sanitizePromoConfig(
+                (settingsSnap.data() as Record<string, unknown>).promoConfig
+              )
+            : DEFAULT_PROMO_CONFIG;
+          const bonusCalc = calculateDepositBonus(amt, u, livePromoConfig);
+          const bonusAmount = bonusCalc.bonusAmount;
+          const totalCredited = roundCurrency(amt + bonusAmount);
+          const wagerIncrement = roundCurrency(
+            amt * 1 + bonusAmount * bonusCalc.wagerMultiplier
+          );
 
           const referrerMobile =
             u && u.referredBy && /^\d{10}$/.test(u.referredBy) && u.referredBy !== req.userId
@@ -3456,20 +3853,60 @@ export async function processPaymentRequestInFirestore(
 
           // 2. ALL ATOMIC WRITES TOGETHER
           if (u && !creditTxSnap.exists()) {
-            const nextBal = roundCurrency(u.balance + amt);
-            tx.update(userRef, { balance: nextBal });
+            const balanceAfterDeposit = roundCurrency(u.balance + amt);
+            const nextBal = roundCurrency(u.balance + totalCredited);
+            const nextTotalDeposited = roundCurrency((u.totalDeposited ?? 0) + amt);
+            const nextTotalBonusReceived = roundCurrency(
+              (u.totalBonusReceived ?? 0) + bonusAmount
+            );
+            const nextRequiredWager = roundCurrency(
+              (u.requiredWager ?? 0) + wagerIncrement
+            );
 
+            const userUpdates: Record<string, unknown> = {
+              balance: nextBal,
+              totalDeposited: nextTotalDeposited,
+              totalBonusReceived: nextTotalBonusReceived,
+              requiredWager: nextRequiredWager,
+            };
+            if (bonusCalc.bonusType === 'first_deposit') {
+              userUpdates.firstDepositBonusClaimed = true;
+            }
+            tx.update(userRef, userUpdates);
+
+            // Transaction 1: Approved Deposit
             const creditTx: FirestoreTransactionDoc = {
               id: creditTxId,
               userId: req.userId,
               type: 'deposit',
               amount: amt,
-              balanceAfter: nextBal,
+              balanceAfter: balanceAfterDeposit,
+              status: 'approved',
               title: 'Deposit Approved',
               subtitle: `UTR: ${req.reference || ''}`,
               timestamp: now,
             };
             tx.set(creditTxRef, creditTx);
+
+            // Transaction 2: Auto Bonus (only when bonusAmount > 0)
+            if (bonusAmount > 0 && !bonusTxSnap.exists()) {
+              const bonusTx: FirestoreTransactionDoc = {
+                id: bonusTxId,
+                userId: req.userId,
+                type: 'bonus',
+                amount: bonusAmount,
+                balanceAfter: nextBal,
+                status: 'approved',
+                title: bonusCalc.bonusTitle,
+                subtitle: `${
+                  bonusCalc.bonusType === 'first_deposit'
+                    ? 'First Deposit Bonus'
+                    : 'Daily Reload'
+                } on ₹${amt.toFixed(0)} deposit · ${bonusCalc.wagerMultiplier}x wager`,
+                timestamp: now + 1,
+              };
+              tx.set(bonusTxRef, bonusTx);
+            }
 
             // Credit 5% deposit referral commission only when user's device is not duplicate-flagged
             if (
@@ -3515,14 +3952,29 @@ export async function processPaymentRequestInFirestore(
             }
           }
 
-          tx.update(reqRef, { requestStatus: nextStatus, processedAt: now });
+          tx.update(reqRef, {
+            requestStatus: nextStatus,
+            status: nextStatus,
+            bonusCredited: bonusAmount,
+            totalCredited,
+            ...(bonusCalc.bonusType
+              ? { bonusType: bonusCalc.bonusType, bonusTitle: bonusCalc.bonusTitle }
+              : {}),
+            approvedAt: now,
+            processedAt: now,
+          });
           return {
             ok: true,
             utrToSync:
               req.reference && /^\d{12}$/.test(req.reference)
                 ? { utr: req.reference, status: nextStatus }
                 : undefined,
-            toastText: `Approved deposit of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`,
+            toastText:
+              bonusAmount > 0
+                ? `Approved ₹${amt.toFixed(2)} + Auto Bonus ₹${bonusAmount.toFixed(
+                    2
+                  )} = Total ₹${totalCredited.toFixed(2)} for UID ${req.userUid || req.userId}`
+                : `Approved deposit of ₹${amt.toFixed(2)} for UID ${req.userUid || req.userId}`,
           };
         }
 
@@ -3885,8 +4337,12 @@ export async function claimCheckInInFirestore(
         // 1. ALL FIRESTORE READS STRICTLY BEFORE ANY WRITES
         const userRef = doc(db, 'users', mobile);
         const checkinTxRef = doc(db, 'transactions', checkinTxId);
-        const snap = await tx.get(userRef);
-        const checkinTxSnap = await tx.get(checkinTxRef);
+        const settingsRef = doc(db, 'settings', 'global');
+        const [snap, checkinTxSnap, settingsSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(checkinTxRef),
+          tx.get(settingsRef),
+        ]);
 
         if (!snap.exists()) {
           return { ok: false, error: 'Your session has expired. Please log in again.' };
@@ -3912,7 +4368,15 @@ export async function claimCheckInInFirestore(
             ? 1
             : u.activity.checkInStreak + 1
           : 1;
-        const reward = DAILY_CHECKIN_REWARDS[nextStreak - 1];
+        const livePromo = settingsSnap.exists()
+          ? sanitizePromoConfig(
+              (settingsSnap.data() as Record<string, unknown>).promoConfig
+            )
+          : DEFAULT_PROMO_CONFIG;
+        const reward =
+          livePromo.checkInRewards[nextStreak - 1] ??
+          DAILY_CHECKIN_REWARDS[nextStreak - 1] ??
+          18;
         const nextBal = roundCurrency(u.balance + reward);
 
         // 2. ALL ATOMIC WRITES TOGETHER
@@ -4164,6 +4628,8 @@ export async function saveGlobalSettingsInFirestore(
   const safeWebsiteUrl =
     sanitizeWebsiteUrl(config.websiteUrl) || DEFAULT_SITE_CONFIG.websiteUrl || 'https://ashok-suraj-game.vercel.app';
   const safeWebsiteQrUrl = sanitizeSafeQrImageUrl(config.websiteQrUrl ?? '');
+  const safeHeroBannerGifUrl =
+    sanitizeSafeQrImageUrl(config.heroBannerGifUrl ?? '') || DEFAULT_HERO_GIF_URL;
   const payload = {
     siteName: config.siteName.trim() || DEFAULT_SITE_CONFIG.siteName,
     announcement: config.announcement,
@@ -4176,6 +4642,9 @@ export async function saveGlobalSettingsInFirestore(
     supportTelegram: safeTelegram,
     websiteUrl: safeWebsiteUrl,
     websiteQrUrl: safeWebsiteQrUrl,
+    heroBannerGifUrl: safeHeroBannerGifUrl,
+    promoBanners: sanitizePromoBanners(config.promoBanners),
+    promoConfig: sanitizePromoConfig(config.promoConfig),
     updatedAt: now,
   };
 

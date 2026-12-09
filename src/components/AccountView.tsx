@@ -130,8 +130,8 @@ export const AccountView: React.FC<AccountViewProps> = ({
     <div className="pb-6">
       {/* Profile Hero */}
       <div className="bg-gradient-to-br from-[#DF2626] via-[#EC3A35] to-[#F95959] px-4 pt-6 pb-12 rounded-b-[28px] text-white">
-        {/* Prominent Admin Panel Button for Admin Role */}
-        {(currentUser.role === 'admin' || isConfiguredAdminMobile(currentUser.mobile)) && (
+        {/* Prominent Admin Panel Button strictly for configured Admin */}
+        {isConfiguredAdminMobile(currentUser.mobile) && (
           <button
             type="button"
             onClick={onOpenAdminPanel}

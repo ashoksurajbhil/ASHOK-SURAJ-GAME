@@ -8,6 +8,7 @@ import {
   NavTab,
   PaymentRequest,
   PeriodPresetsMap,
+  PromoBannerTarget,
   ResultPopupData,
   RoundResult,
   SiteConfig,
@@ -22,6 +23,7 @@ import {
   formatINR,
   GAME_MODES,
   generateRoundResult,
+  getIstDateKey,
   getPeriodInfoForTime,
   getServerNowMs,
   INITIAL_MARQUEE_WINNERS,
@@ -31,7 +33,10 @@ import {
   syncServerTimeFromHttpHeader,
 } from './utils/gameLogic';
 import { soundEngine } from './utils/sound';
-import { getOrCreateDeviceId, isConfiguredAdminMobile } from './utils/security';
+import {
+  getOrCreateDeviceId,
+  isConfiguredAdminMobile,
+} from './utils/security';
 import {
   auth,
   authEmailToMobile,
@@ -97,6 +102,13 @@ import { ResultModal } from './components/ResultModal';
 import { HowToPlayModal } from './components/HowToPlayModal';
 import { CustomerSupportModal } from './components/CustomerSupportModal';
 import { WebsiteQrModal } from './components/WebsiteQrModal';
+import { PostLoginGifSplash } from './components/PostLoginGifSplash';
+import { WelcomePopupModal } from './components/WelcomePopupModal';
+import { HomePromoSlider } from './components/HomePromoSlider';
+import {
+  FIRST_DEPOSIT_DISMISS_STORAGE_KEY,
+  FirstDepositBonusModal,
+} from './components/FirstDepositBonusModal';
 import {
   DepositWithdrawModal,
   PaymentSubmitPayload,
@@ -218,6 +230,9 @@ export default function App() {
   const [howToPlayOpen, setHowToPlayOpen] = useState<boolean>(false);
   const [supportModalOpen, setSupportModalOpen] = useState<boolean>(false);
   const [websiteQrModalOpen, setWebsiteQrModalOpen] = useState<boolean>(false);
+  const [justLoggedIn, setJustLoggedIn] = useState<boolean>(false);
+  const [welcomePopupOpen, setWelcomePopupOpen] = useState<boolean>(false);
+  const [firstDepositModalOpen, setFirstDepositModalOpen] = useState<boolean>(false);
   const [walletModalMode, setWalletModalMode] = useState<'deposit' | 'withdraw' | null>(null);
   const [resultPopup, setResultPopup] = useState<ResultPopupData | null>(null);
   const [recentWinMarquee, setRecentWinMarquee] = useState<string[]>(INITIAL_MARQUEE_WINNERS);
@@ -242,6 +257,8 @@ export default function App() {
   const overdueSettleLockRef = useRef<boolean>(false);
   const lastOverdueSettleAtRef = useRef<number>(0);
   const adminOpenLockRef = useRef<boolean>(false);
+  const prevSessionMobileRef = useRef<string | null>(session.currentUserMobile);
+  const postLoginSequenceShownRef = useRef<string>('');
   const toastTimerRef = useRef<number | null>(null);
   const adminViewOpenRef = useRef<boolean>(adminViewOpen);
   adminViewOpenRef.current = adminViewOpen;
@@ -417,8 +434,7 @@ export default function App() {
   // ============================================================================
   const hasActiveSession = Boolean(session.currentUserMobile || authUid);
   const shouldLoadAdminFeeds = Boolean(
-    session.currentUserMobile &&
-      (isConfiguredAdminMobile(session.currentUserMobile) || activeUserRole === 'admin')
+    session.currentUserMobile && isConfiguredAdminMobile(session.currentUserMobile)
   );
 
   const reauthenticateActiveSession = useCallback(async (): Promise<boolean> => {
@@ -589,7 +605,7 @@ export default function App() {
             (liveUser) => {
               markLiveReadSucceeded();
               setActiveUserRole(
-                isConfiguredAdminMobile(liveUser.mobile) ? 'admin' : liveUser.role
+                isConfiguredAdminMobile(liveUser.mobile) ? 'admin' : 'user'
               );
               setUsers((prev) =>
                 prev.some((u) => u.mobile === liveUser.mobile)
@@ -1040,13 +1056,11 @@ export default function App() {
     return null;
   }, [users, session.currentUserMobile, usersLoaded, adminViewOpen, activeUserRole]);
 
-  // Display Admin header badge & Home dashboard card whenever logged in as configured Admin or admin role
+  // Display Admin header badge & Home dashboard card strictly for configured Admin (9571157445)
   const isCurrentUserAdmin = Boolean(
     session.currentUserMobile &&
       (isConfiguredAdminMobile(session.currentUserMobile) ||
-        isConfiguredAdminMobile(currentUser?.mobile) ||
-        activeUserRole === 'admin' ||
-        currentUser?.role === 'admin')
+        isConfiguredAdminMobile(currentUser?.mobile))
   );
 
   // Auto-Admin Role Safeguard: if the configured Admin mobile logs in / restores session
@@ -1217,6 +1231,67 @@ export default function App() {
       void triggerOverdueSettlement(false, serverNow);
     }
   }, [currentUser, navTab, connectionStatus, allBets, triggerOverdueSettlement]);
+
+  // Post-Login Sequence (NEVER plays before login):
+  // Step 1: 2.5s Royal GIF Splash (PostLoginGifSplash) -> Step 2: WelcomePopupModal -> Step 3: FirstDepositBonusModal
+  useEffect(() => {
+    const prevMobile = prevSessionMobileRef.current;
+    const nextMobile = session.currentUserMobile;
+    prevSessionMobileRef.current = nextMobile;
+
+    if (!nextMobile) {
+      setJustLoggedIn(false);
+      return;
+    }
+
+    if (
+      !prevMobile &&
+      nextMobile &&
+      !adminViewOpen &&
+      postLoginSequenceShownRef.current !== nextMobile
+    ) {
+      postLoginSequenceShownRef.current = nextMobile;
+      setWelcomePopupOpen(false);
+      setFirstDepositModalOpen(false);
+      setJustLoggedIn(true);
+    }
+  }, [session.currentUserMobile, adminViewOpen]);
+
+  const handleFinishPostLoginGif = useCallback(() => {
+    setJustLoggedIn(false);
+    setWelcomePopupOpen(true);
+  }, []);
+
+  const handleConfirmWelcomePopup = useCallback(() => {
+    soundEngine.playClick();
+    setWelcomePopupOpen(false);
+    const todayIst = getIstDateKey(getServerNowMs());
+    let dismissedToday = false;
+    try {
+      dismissedToday =
+        localStorage.getItem(FIRST_DEPOSIT_DISMISS_STORAGE_KEY) === todayIst;
+    } catch {
+      dismissedToday = false;
+    }
+    if (!dismissedToday) {
+      setFirstDepositModalOpen(true);
+    }
+  }, []);
+
+  const handlePromoBannerTarget = useCallback((target: PromoBannerTarget) => {
+    soundEngine.playClick();
+    if (target === 'first_deposit') {
+      setFirstDepositModalOpen(true);
+    } else if (target === 'deposit') {
+      setWalletModalMode('deposit');
+    } else if (target === 'promotion') {
+      setNavTab('promotion');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      setNavTab('activity');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
 
   // Compute live period info for active mode
   const activePeriodInfo = useMemo(
@@ -1417,7 +1492,7 @@ export default function App() {
       silentAuthRetriedRef.current = false;
       sessionAuthCredRef.current = { mobile: res.user.mobile, password };
       setActiveUserRole(
-        isConfiguredAdminMobile(res.user.mobile) ? 'admin' : res.user.role
+        isConfiguredAdminMobile(res.user.mobile) ? 'admin' : 'user'
       );
       setConnectionStatus('online');
       setUsersLoaded(true);
@@ -1438,6 +1513,11 @@ export default function App() {
       setNavTab('home');
       setAdminViewOpen(false);
       setSupportModalOpen(false);
+      // Trigger Step 1 of post-login sequence: 2.5s Royal GIF -> Welcome -> First Deposit
+      postLoginSequenceShownRef.current = res.user.mobile;
+      setWelcomePopupOpen(false);
+      setFirstDepositModalOpen(false);
+      setJustLoggedIn(true);
       soundEngine.playBetConfirm();
       showToast(`Welcome back, ${res.user.nickname}!`);
       return null;
@@ -1528,6 +1608,11 @@ export default function App() {
       setNavTab('home');
       setAdminViewOpen(false);
       setSupportModalOpen(false);
+      // Trigger Step 1 of post-login sequence: 2.5s Royal GIF -> Welcome -> First Deposit
+      postLoginSequenceShownRef.current = res.user.mobile;
+      setWelcomePopupOpen(false);
+      setFirstDepositModalOpen(false);
+      setJustLoggedIn(true);
       soundEngine.playWin();
       showToast(
         res.duplicateDeviceRestricted || res.user.balance <= 0
@@ -1559,6 +1644,11 @@ export default function App() {
     setAdminViewOpen(false);
     setSupportModalOpen(false);
     setWebsiteQrModalOpen(false);
+    setJustLoggedIn(false);
+    setWelcomePopupOpen(false);
+    setFirstDepositModalOpen(false);
+    postLoginSequenceShownRef.current = '';
+    prevSessionMobileRef.current = null;
     setBetSelection(null);
     setResultPopup(null);
     setWalletModalMode(null);
@@ -1826,13 +1916,6 @@ export default function App() {
     if (!rawMobile) return null;
     const mobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
     if (isConfiguredAdminMobile(mobile)) return mobile;
-    const liveUser = usersRef.current.find((u) => u.mobile === mobile);
-    if (
-      (liveUser && liveUser.role === 'admin' && liveUser.status === 'active') ||
-      activeUserRoleRef.current === 'admin'
-    ) {
-      return mobile;
-    }
     showToast('Unauthorized: verified admin privileges required.', 'info');
     return null;
   }, [showToast]);
@@ -1842,19 +1925,11 @@ export default function App() {
     if (!rawMobile) return;
     const mobile = rawMobile.replace(/\D/g, '').slice(-10) || rawMobile;
 
-    const liveUser = usersRef.current.find((u) => u.mobile === mobile);
-    const alreadyVerifiedAdmin =
-      isConfiguredAdminMobile(mobile) ||
-      activeUserRoleRef.current === 'admin' ||
-      (liveUser?.role === 'admin' && liveUser.status !== 'blocked');
-
-    if (alreadyVerifiedAdmin) {
+    if (isConfiguredAdminMobile(mobile)) {
       setActiveUserRole('admin');
       soundEngine.playClick();
       setAdminViewOpen(true);
-      if (isConfiguredAdminMobile(mobile)) {
-        void ensureConfiguredAdminRoleInFirestore(mobile);
-      }
+      void ensureConfiguredAdminRoleInFirestore(mobile);
       return;
     }
 
@@ -2102,11 +2177,7 @@ export default function App() {
       newPassword: string;
     }): Promise<{ ok: boolean; error?: string }> => {
       const mobile = currentUserMobileRef.current;
-      const liveUser = mobile ? usersRef.current.find((u) => u.mobile === mobile) : null;
-      const isAllowed = Boolean(
-        mobile &&
-          (isConfiguredAdminMobile(mobile) || (liveUser && liveUser.role === 'admin'))
-      );
+      const isAllowed = Boolean(mobile && isConfiguredAdminMobile(mobile));
       if (!mobile || !isAllowed) {
         return { ok: false, error: 'Unauthorized: admin access required.' };
       }
@@ -2489,7 +2560,7 @@ export default function App() {
     );
   }
 
-  // ROUTE 1: LOGIN / REGISTER SCREEN
+  // ROUTE 1: LOGIN / REGISTER SCREEN (renders immediately with zero pre-login splash)
   if (!currentUser) {
     return (
       <>
@@ -2537,6 +2608,14 @@ export default function App() {
     <div className="min-h-screen bg-[#11131A] flex justify-center">
       {toastOverlay}
 
+      {/* Post-Login Step 1: 2.5s Full-Screen Royal Girl & Tiger Animated GIF Splash */}
+      <PostLoginGifSplash
+        isOpen={justLoggedIn}
+        siteConfig={siteConfig}
+        durationMs={2500}
+        onFinish={handleFinishPostLoginGif}
+      />
+
       <div className="relative w-full max-w-md mx-auto min-h-screen bg-[#F5F6FA] shadow-[0_0_60px_rgba(0,0,0,0.45)] pb-20 overflow-x-hidden">
         {connectionBanner}
         {/* TAB 1: HOME (WINGO GAME LOBBY) */}
@@ -2577,6 +2656,11 @@ export default function App() {
                 soundEngine.playClick();
                 setWalletModalMode('withdraw');
               }}
+            />
+
+            <HomePromoSlider
+              siteConfig={siteConfig}
+              onSelectTarget={handlePromoBannerTarget}
             />
 
             <GameModeTabs
@@ -2658,12 +2742,30 @@ export default function App() {
         {/* TAB 2: ACTIVITY */}
         {navTab === 'activity' && (
           <ActivityView
+            currentUser={currentUser}
             activity={currentUser.activity}
             userBets={currentUserBets}
+            siteConfig={siteConfig}
             nowMs={nowMs}
             language={session.preferences.language}
             onClaimCheckIn={handleClaimCheckIn}
             onClaimMission={handleClaimMission}
+            onOpenDeposit={() => {
+              soundEngine.playClick();
+              setWalletModalMode('deposit');
+            }}
+            onOpenFirstDepositModal={() => {
+              soundEngine.playClick();
+              setFirstDepositModalOpen(true);
+            }}
+            onNavigatePromotion={() => {
+              soundEngine.playClick();
+              setNavTab('promotion');
+            }}
+            onNavigateHome={() => {
+              soundEngine.playClick();
+              setNavTab('home');
+            }}
           />
         )}
 
@@ -2808,6 +2910,34 @@ export default function App() {
           siteConfig={siteConfig}
           onClose={() => setWebsiteQrModalOpen(false)}
           onCopy={handleCopy}
+        />
+
+        {/* Post-Login Popup 1: Welcome Announcement & Official Links */}
+        <WelcomePopupModal
+          isOpen={welcomePopupOpen}
+          siteConfig={siteConfig}
+          onConfirm={handleConfirmWelcomePopup}
+          onOpenSupport={() => {
+            soundEngine.playClick();
+            setWelcomePopupOpen(false);
+            setSupportModalOpen(true);
+          }}
+        />
+
+        {/* Post-Login Popup 2: Extra First Deposit Bonus Modal */}
+        <FirstDepositBonusModal
+          isOpen={firstDepositModalOpen}
+          siteConfig={siteConfig}
+          alreadyClaimed={currentUser.firstDepositBonusClaimed === true}
+          totalDeposited={currentUser.totalDeposited ?? 0}
+          todayIstDate={getIstDateKey(nowMs)}
+          onClose={() => setFirstDepositModalOpen(false)}
+          onDepositNow={() => setWalletModalMode('deposit')}
+          onOpenActivity={() => {
+            soundEngine.playClick();
+            setNavTab('activity');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
         />
 
         {/* Deposit / Withdraw Request Modal */}
