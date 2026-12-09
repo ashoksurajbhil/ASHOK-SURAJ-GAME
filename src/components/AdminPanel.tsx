@@ -403,6 +403,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftTigerImageUrl(siteConfig.tigerImageUrl ?? '');
     setDraftDragonWinGifUrl(siteConfig.dragonWinGifUrl ?? '');
     setDraftTigerWinGifUrl(siteConfig.tigerWinGifUrl ?? '');
+    setDragonTigerArenaGifUrl((siteConfig as any).dragonTigerArenaGifUrl ?? '');
+    setDragonTigerArenaGifUrl(siteConfig.dragonTigerArenaGifUrl ?? '');
+    
     const cleanedBanners = sanitizePromoBanners(siteConfig.promoBanners);
     setDraftPromoBanners(
       cleanedBanners.length > 0 ? cleanedBanners : DEFAULT_PROMO_BANNERS
@@ -414,7 +417,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Period info for controlMode (Current + Next)
   const controlPeriodInfo = useMemo(
-    () => getPeriodInfoForTime(controlMode, nowMs),
+    () => getPeriod gtInfoForTime(controlMode, nowMs),
     [controlMode, nowMs]
   );
   const nextPeriodInfo = useMemo(
@@ -790,6 +793,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const cleanedTigerImageUrl = sanitizeSafeQrImageUrl(draftTigerImageUrl);
     const cleanedDragonWinGifUrl = sanitizeSafeQrImageUrl(draftDragonWinGifUrl);
     const cleanedTigerWinGifUrl = sanitizeSafeQrImageUrl(draftTigerWinGifUrl);
+    const cleanedDragonTigerArenaGifUrl = sanitizeSafeQrImageUrl(dragonTigerArenaGifUrl);
+    
     const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
     return {
       siteName: cleanedName,
@@ -808,6 +813,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       tigerImageUrl: cleanedTigerImageUrl,
       dragonWinGifUrl: cleanedDragonWinGifUrl,
       tigerWinGifUrl: cleanedTigerWinGifUrl,
+      dragonTigerArenaGifUrl: cleanedDragonTigerArenaGifUrl,
       promoBanners:
         cleanedPromoBanners.length > 0 ? cleanedPromoBanners : DEFAULT_PROMO_BANNERS,
       promoConfig: sanitizePromoConfig(draftPromoConfig),
