@@ -417,7 +417,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Period info for controlMode (Current + Next)
   const controlPeriodInfo = useMemo(
-    () => getPeriod gtInfoForTime(controlMode, nowMs),
+    () => getPeriodInfoForTime(controlMode, nowMs),
     [controlMode, nowMs]
   );
   const nextPeriodInfo = useMemo(
