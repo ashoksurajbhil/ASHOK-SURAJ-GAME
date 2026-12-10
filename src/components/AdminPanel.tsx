@@ -403,8 +403,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftTigerImageUrl(siteConfig.tigerImageUrl ?? '');
     setDraftDragonWinGifUrl(siteConfig.dragonWinGifUrl ?? '');
     setDraftTigerWinGifUrl(siteConfig.tigerWinGifUrl ?? '');
-    setDragonTigerArenaGifUrl((siteConfig as any).dragonTigerArenaGifUrl ?? '');
-    setDragonTigerArenaGifUrl(siteConfig.dragonTigerArenaGifUrl ?? '');
     
     const cleanedBanners = sanitizePromoBanners(siteConfig.promoBanners);
     setDraftPromoBanners(
@@ -793,9 +791,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const cleanedTigerImageUrl = sanitizeSafeQrImageUrl(draftTigerImageUrl);
     const cleanedDragonWinGifUrl = sanitizeSafeQrImageUrl(draftDragonWinGifUrl);
     const cleanedTigerWinGifUrl = sanitizeSafeQrImageUrl(draftTigerWinGifUrl);
-    const cleanedDragonTigerArenaGifUrl = sanitizeSafeQrImageUrl(dragonTigerArenaGifUrl);
+
     
-    const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
+     const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
     return {
       siteName: cleanedName,
       announcement: draftAnnouncement.trim(),
@@ -813,7 +811,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       tigerImageUrl: cleanedTigerImageUrl,
       dragonWinGifUrl: cleanedDragonWinGifUrl,
       tigerWinGifUrl: cleanedTigerWinGifUrl,
-      dragonTigerArenaGifUrl: cleanedDragonTigerArenaGifUrl,
       promoBanners:
         cleanedPromoBanners.length > 0 ? cleanedPromoBanners : DEFAULT_PROMO_BANNERS,
       promoConfig: sanitizePromoConfig(draftPromoConfig),
