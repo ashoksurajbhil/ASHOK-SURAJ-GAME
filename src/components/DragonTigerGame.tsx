@@ -633,11 +633,7 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
     className="w-full h-44 object-contain mx-auto"
   />
 </div>
-   
-  />
-</div>
-        
-        {/* Top Bar: Period ID + Phase + Live Countdown */}
+   {/* Top Bar: Period ID + Phase + Live Countdown */}
         <div className="relative z-10 flex items-center justify-between gap-2 pb-3 border-b border-amber-300/15">
           <div>
             <div className="flex items-center gap-1.5">
