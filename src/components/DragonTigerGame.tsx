@@ -66,16 +66,29 @@ interface DragonTigerGameProps {
 const EmblemArtwork: React.FC<{
   side: 'dragon' | 'tiger';
   src?: string;
+  fallbackSrc?: string;
   sizeClass?: string;
   isActiveWinner?: boolean;
-}> = ({ side, src, sizeClass = 'w-14 h-14', isActiveWinner = false }) => {
-  const [failed, setFailed] = useState(false);
+}> = ({
+  side,
+  src,
+  fallbackSrc,
+  sizeClass = 'w-14 h-14',
+  isActiveWinner = false,
+}) => {
+  const [imgStage, setImgStage] = useState<'primary' | 'fallback' | 'svg'>('primary');
 
   useEffect(() => {
-    setFailed(false);
-  }, [src]);
+    setImgStage('primary');
+  }, [src, fallbackSrc]);
 
   const isDragon = side === 'dragon';
+  const activeSrc =
+    imgStage === 'primary'
+      ? src
+      : imgStage === 'fallback'
+      ? fallbackSrc
+      : undefined;
 
   return (
     <div
@@ -90,12 +103,16 @@ const EmblemArtwork: React.FC<{
       }`}
     >
       <div className="w-full h-full rounded-[14px] overflow-hidden bg-[#1D0408] flex items-center justify-center">
-        {src && !failed ? (
+        {activeSrc ? (
           <img
-            src={src}
+            src={activeSrc}
             alt={isDragon ? 'Fire Dragon' : 'Royal Golden Tiger'}
             referrerPolicy="no-referrer"
-            onError={() => setFailed(true)}
+            onError={() =>
+              setImgStage((prev) =>
+                prev === 'primary' && fallbackSrc ? 'fallback' : 'svg'
+              )
+            }
             className="w-full h-full object-cover select-none"
           />
         ) : isDragon ? (
@@ -151,6 +168,7 @@ const PlayingCardSlot: React.FC<{
   label: 'DRAGON' | 'TIGER';
   accent: 'crimson' | 'emerald';
   artworkSrc?: string;
+  fallbackArtworkSrc?: string;
   card: PlayingCard | null;
   revealed: boolean;
   isWinner: boolean;
@@ -160,6 +178,7 @@ const PlayingCardSlot: React.FC<{
   label,
   accent,
   artworkSrc,
+  fallbackArtworkSrc,
   card,
   revealed,
   isWinner,
@@ -175,6 +194,7 @@ const PlayingCardSlot: React.FC<{
         <EmblemArtwork
           side={isCrimson ? 'dragon' : 'tiger'}
           src={artworkSrc}
+          fallbackSrc={fallbackArtworkSrc}
           sizeClass="w-14 h-14"
           isActiveWinner={isWinner}
         />
@@ -189,7 +209,7 @@ const PlayingCardSlot: React.FC<{
 
       {/* 3D Flip Card Container */}
       <div
-        className="relative w-[104px] h-[142px]"
+        className="relative w-[114px] sm:w-[122px] h-[156px]"
         style={{ perspective: '900px' }}
       >
         <motion.div
@@ -221,7 +241,7 @@ const PlayingCardSlot: React.FC<{
 
           {/* Card Front (Revealed 52-Card Face) */}
           <div
-            className={`absolute inset-0 rounded-2xl bg-gradient-to-b from-white via-[#FFFDF8] to-[#F3EFE6] border-2 p-2.5 flex flex-col justify-between shadow-[0_12px_28px_rgba(0,0,0,0.5)] ${
+            className={`absolute inset-0 rounded-2xl bg-gradient-to-b from-white via-[#FFFDF8] to-[#F3EFE6] border-2 p-2 flex flex-col justify-between shadow-[0_12px_28px_rgba(0,0,0,0.5)] ${
               isWinner
                 ? 'border-amber-400 ring-2 ring-amber-300/80 shadow-[0_0_26px_rgba(251,191,36,0.55)]'
                 : isTie
@@ -240,10 +260,10 @@ const PlayingCardSlot: React.FC<{
                     card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
                   }`}
                 >
-                  <span className="font-mono-num tabular-nums text-3xl font-black">
+                  <span className="font-mono-num tabular-nums text-3xl font-black leading-none">
                     {card.label}
                   </span>
-                  <span className="text-sm leading-none mt-0.5">{card.symbol}</span>
+                  <span className="text-base leading-none mt-0.5">{card.symbol}</span>
                 </div>
 
                 <div
@@ -255,14 +275,14 @@ const PlayingCardSlot: React.FC<{
                 </div>
 
                 <div
-                  className={`flex items-end justify-between leading-none ${
+                  className={`flex items-end justify-between gap-1 leading-none ${
                     card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
                   }`}
                 >
-                  <span className="text-sm font-bold text-slate-400 tabular-nums">
+                  <span className="text-sm font-bold text-slate-600 tabular-nums leading-none whitespace-nowrap">
                     Val {card.rank}
                   </span>
-                  <span className="font-mono-num tabular-nums text-2xl font-black">
+                  <span className="font-mono-num tabular-nums text-2xl font-black leading-none whitespace-nowrap">
                     {card.label}
                     {card.symbol}
                   </span>
@@ -276,7 +296,7 @@ const PlayingCardSlot: React.FC<{
   );
 };
 
-/** GIF-Style Animated Winner Celebration Overlay with Coin Shower & Optional Custom Winner GIF */
+/** GIF-Style Animated Winner Celebration Overlay with Coin Shower & Winner GIF */
 const WinnerCelebrationOverlay: React.FC<{
   result: DragonTigerRoundResult;
   dragonSrc: string;
@@ -296,18 +316,20 @@ const WinnerCelebrationOverlay: React.FC<{
   playerRoundStake,
   playerWasRefundOnly,
 }) => {
-  const [customGifError, setCustomGifError] = useState(false);
+  const [winGifError, setWinGifError] = useState(false);
 
-  const customWinGif =
+  const dragonWinGif = sanitizeSafeQrImageUrl(dragonWinGifUrl) || '/dragon.gif';
+  const tigerWinGif = sanitizeSafeQrImageUrl(tigerWinGifUrl) || '/tiger.gif';
+  const activeWinGif =
     result.winner === 'dragon'
-      ? sanitizeSafeQrImageUrl(dragonWinGifUrl)
+      ? dragonWinGif
       : result.winner === 'tiger'
-      ? sanitizeSafeQrImageUrl(tigerWinGifUrl)
+      ? tigerWinGif
       : '';
 
   useEffect(() => {
-    setCustomGifError(false);
-  }, [result.period, customWinGif]);
+    setWinGifError(false);
+  }, [result.period, activeWinGif]);
 
   const isDragon = result.winner === 'dragon';
   const isTiger = result.winner === 'tiger';
@@ -320,7 +342,7 @@ const WinnerCelebrationOverlay: React.FC<{
       animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0, scale: 0.95 }}
       transition={{ duration: 0.25 }}
-      className={`pointer-events-none absolute inset-0 z-20 rounded-2xl overflow-hidden flex flex-col items-center justify-center px-4 text-center backdrop-blur-[2px] ${
+      className={`pointer-events-none absolute inset-0 z-20 rounded-2xl overflow-hidden flex flex-col items-center justify-center px-4 py-3 text-center backdrop-blur-[2px] ${
         isDragon
           ? 'bg-[radial-gradient(circle_at_center,rgba(185,21,34,0.88)_0%,rgba(45,4,8,0.92)_75%)]'
           : isTiger
@@ -366,17 +388,17 @@ const WinnerCelebrationOverlay: React.FC<{
         }`}
       />
 
-      {/* Roaring Winner Emblem (Custom Admin Winner GIF if configured, else Built-in Animated Loop) */}
+      {/* Roaring Winner Emblem (/dragon.gif or /tiger.gif or Admin GIF, with Built-in Animated Loop Fallback) */}
       <div className="relative z-10 flex items-center justify-center">
-        {customWinGif && !customGifError ? (
+        {activeWinGif && !winGifError ? (
           <motion.img
-            src={customWinGif}
+            src={activeWinGif}
             alt={isDragon ? 'Dragon Wins' : 'Tiger Wins'}
             referrerPolicy="no-referrer"
-            onError={() => setCustomGifError(true)}
-            animate={{ scale: [0.96, 1.05, 0.96] }}
+            onError={() => setWinGifError(true)}
+            animate={{ scale: [0.96, 1.04, 0.96] }}
             transition={{ duration: 0.9, repeat: Infinity, ease: 'easeInOut' }}
-            className="w-60 h-60 rounded-2xl object-contain border-2 border-amber-300 shadow-[0_0_30px_rgba(251,191,36,0.7)] bg-black/30"
+            className="w-60 h-60 rounded-2xl object-contain mx-auto border-2 border-amber-300 shadow-[0_0_30px_rgba(251,191,36,0.7)] bg-black/30"
           />
         ) : isTie ? (
           <div className="flex items-center justify-center gap-2">
@@ -384,7 +406,13 @@ const WinnerCelebrationOverlay: React.FC<{
               animate={{ x: [0, 6, 0], rotate: [-4, 2, -4] }}
               transition={{ duration: 0.7, repeat: Infinity, ease: 'easeInOut' }}
             >
-              <EmblemArtwork side="dragon" src={dragonSrc} sizeClass="w-20 h-20" isActiveWinner />
+              <EmblemArtwork
+                side="dragon"
+                src={dragonSrc}
+                fallbackSrc={fireDragonArt}
+                sizeClass="w-24 h-24"
+                isActiveWinner
+              />
             </motion.div>
             <motion.div
               animate={{ scale: [1, 1.25, 1], rotate: [0, 12, -12, 0] }}
@@ -397,13 +425,19 @@ const WinnerCelebrationOverlay: React.FC<{
               animate={{ x: [0, -6, 0], rotate: [4, -2, 4] }}
               transition={{ duration: 0.7, repeat: Infinity, ease: 'easeInOut' }}
             >
-              <EmblemArtwork side="tiger" src={tigerSrc} sizeClass="w-20 h-20" isActiveWinner />
+              <EmblemArtwork
+                side="tiger"
+                src={tigerSrc}
+                fallbackSrc={royalTigerArt}
+                sizeClass="w-24 h-24"
+                isActiveWinner
+              />
             </motion.div>
           </div>
         ) : (
           <motion.div
             animate={{
-              scale: [1, 1.12, 1.04, 1.14, 1],
+              scale: [1, 1.1, 1.03, 1.12, 1],
               rotate: [0, -3, 3, -2, 0],
             }}
             transition={{ duration: 0.95, repeat: Infinity, ease: 'easeInOut' }}
@@ -412,6 +446,7 @@ const WinnerCelebrationOverlay: React.FC<{
             <EmblemArtwork
               side={isDragon ? 'dragon' : 'tiger'}
               src={isDragon ? dragonSrc : tigerSrc}
+              fallbackSrc={isDragon ? fireDragonArt : royalTigerArt}
               sizeClass="w-48 h-48"
               isActiveWinner
             />
@@ -432,7 +467,7 @@ const WinnerCelebrationOverlay: React.FC<{
       <motion.div
         animate={{ scale: [1, 1.04, 1] }}
         transition={{ duration: 0.8, repeat: Infinity, ease: 'easeInOut' }}
-        className={`relative z-10 mt-3 px-4 py-1.5 rounded-full font-black text-sm tracking-wide shadow-[0_6px_22px_rgba(0,0,0,0.45)] border ${
+        className={`relative z-10 mt-2.5 px-4 py-1.5 rounded-full font-black text-sm tracking-wide shadow-[0_6px_22px_rgba(0,0,0,0.45)] border ${
           isDragon
             ? 'bg-gradient-to-r from-[#DC2626] via-[#F59E0B] to-[#DC2626] text-white border-amber-200'
             : isTiger
@@ -448,7 +483,7 @@ const WinnerCelebrationOverlay: React.FC<{
       </motion.div>
 
       {/* Dealt Cards Scoreline */}
-      <div className="relative z-10 mt-2 font-mono-num tabular-nums text-[11.5px] font-extrabold text-amber-100 bg-black/45 px-3 py-1 rounded-full border border-white/15">
+      <div className="relative z-10 mt-1.5 font-mono-num tabular-nums text-[11.5px] font-extrabold text-amber-100 bg-black/45 px-3 py-1 rounded-full border border-white/15">
         Dragon {result.dragonCard.label}
         {result.dragonCard.symbol} ({result.dragonCard.rank}) vs Tiger{' '}
         {result.tigerCard.label}
@@ -460,7 +495,7 @@ const WinnerCelebrationOverlay: React.FC<{
         <motion.div
           initial={{ y: 8, opacity: 0 }}
           animate={{ y: 0, opacity: 1 }}
-          className="relative z-10 mt-2.5 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-emerald-400 text-[#022C22] font-mono-num tabular-nums text-xs font-black shadow-[0_0_20px_rgba(52,211,153,0.75)]"
+          className="relative z-10 mt-2 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-emerald-400 text-[#022C22] font-mono-num tabular-nums text-xs font-black shadow-[0_0_20px_rgba(52,211,153,0.75)]"
         >
           <Trophy className="w-3.5 h-3.5" />
           <span>
@@ -496,9 +531,9 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
   const isBettingOpen = periodInfo.phase === 'betting';
 
   const resolvedDragonArt =
-    sanitizeSafeQrImageUrl(siteConfig.dragonImageUrl) || fireDragonArt;
+    sanitizeSafeQrImageUrl(siteConfig.dragonImageUrl) || '/dragon.png';
   const resolvedTigerArt =
-    sanitizeSafeQrImageUrl(siteConfig.tigerImageUrl) || royalTigerArt;
+    sanitizeSafeQrImageUrl(siteConfig.tigerImageUrl) || '/tiger.png';
 
   // Find official settled result for current period from live Firestore history if available
   const historyMatchForPeriod = useMemo(
@@ -626,14 +661,16 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
           className="pointer-events-none absolute -top-14 left-1/2 -translate-x-1/2 w-72 h-32 rounded-full bg-amber-400/12 blur-2xl"
           aria-hidden="true"
         />
-     <div className="relative z-10 w-full rounded-xl overflow-hidden border border-amber-400/50 bg-[#240101] mb-3">
-  <img
-    src="/dragon-tiger-arena.gif"
-    alt="Dragon vs Tiger Live Arena"
-    className="w-full h-44 object-contain mx-auto"
-  />
-</div>
-   {/* Top Bar: Period ID + Phase + Live Countdown */}
+        {/* Top Arena GIF Banner */}
+        <div className="relative z-10 w-full rounded-xl overflow-hidden border border-amber-400/50 bg-[#240101] mb-3">
+          <img
+            src="/dragon-tiger-arena.gif"
+            alt="Dragon vs Tiger Live Arena"
+            className="w-full h-44 object-contain mx-auto"
+          />
+        </div>
+
+        {/* Top Bar: Period ID + Phase + Live Countdown */}
         <div className="relative z-10 flex items-center justify-between gap-2 pb-3 border-b border-amber-300/15">
           <div>
             <div className="flex items-center gap-1.5">
@@ -693,12 +730,13 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
         </div>
 
         {/* Centerpiece Arena: Fire Dragon vs Royal Golden Tiger + 3D Cards + Celebratory Winner Overlay */}
-        <div className="relative z-10 mt-4 rounded-2xl bg-black/25 border border-amber-300/15 px-2.5 py-3.5 overflow-hidden">
+        <div className="relative z-10 mt-4 rounded-2xl bg-black/25 border border-amber-300/15 px-2.5 py-4 min-h-[376px] flex flex-col justify-center overflow-hidden">
           <div className="flex items-center justify-between gap-2">
             <PlayingCardSlot
               label="DRAGON"
               accent="crimson"
               artworkSrc={resolvedDragonArt}
+              fallbackArtworkSrc={fireDragonArt}
               card={activeReveal?.dragonCard ?? null}
               revealed={Boolean(activeReveal)}
               isWinner={activeReveal?.winner === 'dragon'}
@@ -723,6 +761,7 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
               label="TIGER"
               accent="emerald"
               artworkSrc={resolvedTigerArt}
+              fallbackArtworkSrc={royalTigerArt}
               card={activeReveal?.tigerCard ?? null}
               revealed={Boolean(activeReveal)}
               isWinner={activeReveal?.winner === 'tiger'}

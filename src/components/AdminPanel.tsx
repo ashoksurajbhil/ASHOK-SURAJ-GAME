@@ -403,7 +403,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setDraftTigerImageUrl(siteConfig.tigerImageUrl ?? '');
     setDraftDragonWinGifUrl(siteConfig.dragonWinGifUrl ?? '');
     setDraftTigerWinGifUrl(siteConfig.tigerWinGifUrl ?? '');
-    
     const cleanedBanners = sanitizePromoBanners(siteConfig.promoBanners);
     setDraftPromoBanners(
       cleanedBanners.length > 0 ? cleanedBanners : DEFAULT_PROMO_BANNERS
@@ -791,9 +790,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const cleanedTigerImageUrl = sanitizeSafeQrImageUrl(draftTigerImageUrl);
     const cleanedDragonWinGifUrl = sanitizeSafeQrImageUrl(draftDragonWinGifUrl);
     const cleanedTigerWinGifUrl = sanitizeSafeQrImageUrl(draftTigerWinGifUrl);
-
-    
-     const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
+    const cleanedPromoBanners = sanitizePromoBanners(draftPromoBanners);
     return {
       siteName: cleanedName,
       announcement: draftAnnouncement.trim(),
@@ -2877,7 +2874,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             type="text"
                             value={draftDragonWinGifUrl}
                             onChange={(e) => setDraftDragonWinGifUrl(e.target.value)}
-                            placeholder="Optional https://... or /dragon-win.gif"
+                            placeholder="Optional https://... or /dragon.gif"
                             className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
                           />
                         </div>
@@ -2890,7 +2887,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             type="text"
                             value={draftTigerWinGifUrl}
                             onChange={(e) => setDraftTigerWinGifUrl(e.target.value)}
-                            placeholder="Optional https://... or /tiger-win.gif"
+                            placeholder="Optional https://... or /tiger.gif"
                             className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-900 focus:outline-none focus:border-red-400"
                           />
                         </div>
