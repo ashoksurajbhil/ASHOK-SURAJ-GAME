@@ -412,7 +412,7 @@ const WinnerCelebrationOverlay: React.FC<{
             <EmblemArtwork
               side={isDragon ? 'dragon' : 'tiger'}
               src={isDragon ? dragonSrc : tigerSrc}
-              sizeClass="w-24 h-24"
+              sizeClass="w-48 h-48"
               isActiveWinner
             />
             {isTiger && (
