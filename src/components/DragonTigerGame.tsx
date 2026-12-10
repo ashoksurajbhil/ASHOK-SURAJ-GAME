@@ -240,7 +240,7 @@ const PlayingCardSlot: React.FC<{
                     card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
                   }`}
                 >
-                  <span className="font-mono-num tabular-nums text-xl font-black">
+                  <span className="font-mono-num tabular-nums text-3xl font-black">
                     {card.label}
                   </span>
                   <span className="text-sm leading-none mt-0.5">{card.symbol}</span>
@@ -259,10 +259,10 @@ const PlayingCardSlot: React.FC<{
                     card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
                   }`}
                 >
-                  <span className="text-[9px] font-bold text-slate-400 tabular-nums">
+                  <span className="text-sm font-bold text-slate-400 tabular-nums">
                     Val {card.rank}
                   </span>
-                  <span className="font-mono-num tabular-nums text-base font-black">
+                  <span className="font-mono-num tabular-nums text-2xl font-black">
                     {card.label}
                     {card.symbol}
                   </span>
@@ -357,7 +357,7 @@ const WinnerCelebrationOverlay: React.FC<{
       <motion.div
         animate={{ scale: [0.85, 1.3, 0.85], opacity: [0.55, 0.15, 0.55] }}
         transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut' }}
-        className={`absolute w-44 h-44 rounded-full border-2 ${
+        className={`absolute w-64 h-64 rounded-full border-2 ${
           isDragon
             ? 'border-amber-300/70 shadow-[0_0_50px_rgba(239,68,68,0.8)]'
             : isTiger
@@ -376,7 +376,7 @@ const WinnerCelebrationOverlay: React.FC<{
             onError={() => setCustomGifError(true)}
             animate={{ scale: [0.96, 1.05, 0.96] }}
             transition={{ duration: 0.9, repeat: Infinity, ease: 'easeInOut' }}
-            className="w-28 h-28 rounded-2xl object-contain border-2 border-amber-300 shadow-[0_0_30px_rgba(251,191,36,0.7)] bg-black/30"
+            className="w-60 h-60 rounded-2xl object-contain border-2 border-amber-300 shadow-[0_0_30px_rgba(251,191,36,0.7)] bg-black/30"
           />
         ) : isTie ? (
           <div className="flex items-center justify-center gap-2">
