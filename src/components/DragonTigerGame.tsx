@@ -316,7 +316,7 @@ const WinnerCelebrationOverlay: React.FC<{
       ? dragonWinGif
       : result.winner === 'tiger'
       ? tigerWinGif
-      : '';
+      : '/dragon-tiger-arena.gif';
 
   useEffect(() => {
     setWinGifError(false);
@@ -333,13 +333,13 @@ const WinnerCelebrationOverlay: React.FC<{
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.2 }}
-      className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm px-4"
+      className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm px-4"
     >
       <motion.div
         initial={{ scale: 0.9, opacity: 0 }}
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.94, opacity: 0 }}
-        transition={{ duration: 0.25 }}
+        transition={{ duration: 0.22 }}
         className={`relative w-full max-w-sm rounded-3xl overflow-hidden flex flex-col items-center justify-center px-5 py-6 text-center border-2 shadow-[0_24px_60px_rgba(0,0,0,0.85)] ${
           isDragon
             ? 'border-amber-300/75 bg-[radial-gradient(circle_at_center,rgba(185,21,34,0.95)_0%,rgba(45,4,8,0.97)_78%)]'
@@ -348,62 +348,51 @@ const WinnerCelebrationOverlay: React.FC<{
             : 'border-amber-200/80 bg-[radial-gradient(circle_at_center,rgba(180,83,9,0.96)_0%,rgba(36,12,4,0.98)_78%)]'
         }`}
       >
-      {/* Animated Flying Gold Rupee Coin Shower */}
-      {COIN_PARTICLES.map((coin) => (
-        <motion.div
-          key={coin.id}
-          initial={{ y: -36, x: 0, opacity: 0, rotate: 0, scale: 0.7 }}
-          animate={{
-            y: ['-15%', '120%'],
-            x: [0, coin.drift, -coin.drift * 0.6],
-            opacity: [0, 1, 1, 0],
-            rotate: [0, 180, 360],
-            scale: [0.85, 1.05, 0.9],
-          }}
-          transition={{
-            duration: coin.dur,
-            delay: coin.delay,
-            repeat: Infinity,
-            ease: 'easeIn',
-          }}
-          style={{ left: coin.left, width: coin.size, height: coin.size }}
-          className="absolute top-0 rounded-full bg-gradient-to-br from-[#FFF7C2] via-[#FBBF24] to-[#B45309] border border-amber-100 shadow-[0_0_10px_rgba(251,191,36,0.75)] flex items-center justify-center text-[10px] font-black text-[#4A1C03]"
-        >
-          ₹
-        </motion.div>
-      ))}
+        {/* Animated Flying Gold Rupee Coin Shower */}
+        {COIN_PARTICLES.map((coin) => (
+          <motion.div
+            key={coin.id}
+            initial={{ y: -36, x: 0, opacity: 0, rotate: 0, scale: 0.7 }}
+            animate={{
+              y: ['-15%', '120%'],
+              x: [0, coin.drift, -coin.drift * 0.6],
+              opacity: [0, 1, 1, 0],
+              rotate: [0, 180, 360],
+              scale: [0.85, 1.05, 0.9],
+            }}
+            transition={{
+              duration: coin.dur,
+              delay: coin.delay,
+              repeat: Infinity,
+              ease: 'easeIn',
+            }}
+            style={{ left: coin.left, width: coin.size, height: coin.size }}
+            className="absolute top-0 rounded-full bg-gradient-to-br from-[#FFF7C2] via-[#FBBF24] to-[#B45309] border border-amber-100 shadow-[0_0_10px_rgba(251,191,36,0.75)] flex items-center justify-center text-[10px] font-black text-[#4A1C03]"
+          >
+            ₹
+          </motion.div>
+        ))}
 
-      {/* Expanding Flame / Lightning Aura Rings */}
-      <motion.div
-        animate={{ scale: [0.85, 1.3, 0.85], opacity: [0.55, 0.15, 0.55] }}
-        transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut' }}
-        className={`absolute w-64 h-64 rounded-full border-2 ${
-          isDragon
-            ? 'border-amber-300/70 shadow-[0_0_50px_rgba(239,68,68,0.8)]'
-            : isTiger
-            ? 'border-amber-300/80 shadow-[0_0_50px_rgba(251,191,36,0.85)]'
-            : 'border-amber-200/80 shadow-[0_0_50px_rgba(245,158,11,0.85)]'
-        }`}
-      />
+        {/* Top Pill Badge */}
+        <div className="relative z-10 mb-3 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-black/50 border border-amber-300/60 text-[11px] font-black tracking-[0.18em] text-amber-200 shadow-md">
+          <Swords className="w-3.5 h-3.5 text-amber-300" />
+          <span>DRAGON VS TIGER</span>
+        </div>
 
-      {/* Roaring Winner Emblem (/dragon.gif or /tiger.gif or Admin GIF, with Built-in Animated Loop Fallback) */}
-      <div className="relative z-10 flex items-center justify-center">
-        {activeWinGif && !winGifError ? (
-          <motion.img
-            src={activeWinGif}
-            alt={isDragon ? 'Dragon Wins' : 'Tiger Wins'}
-            referrerPolicy="no-referrer"
-            onError={() => setWinGifError(true)}
-            animate={{ scale: [0.96, 1.04, 0.96] }}
-            transition={{ duration: 0.9, repeat: Infinity, ease: 'easeInOut' }}
-            className="w-60 h-60 rounded-2xl object-contain mx-auto border-2 border-amber-300 shadow-[0_0_30px_rgba(251,191,36,0.7)] bg-black/30"
-          />
-        ) : isTie ? (
-          <div className="flex items-center justify-center gap-2">
-            <motion.div
-              animate={{ x: [0, 6, 0], rotate: [-4, 2, -4] }}
-              transition={{ duration: 0.7, repeat: Infinity, ease: 'easeInOut' }}
-            >
+        {/* Large Winner GIF Box (w-64 h-64) with Clean Fallback */}
+        <div className="relative z-10 w-64 h-64 rounded-2xl overflow-hidden border-2 border-amber-300 shadow-[0_0_32px_rgba(251,191,36,0.65)] bg-black/45 flex items-center justify-center mx-auto">
+          {activeWinGif && !winGifError ? (
+            <motion.img
+              src={activeWinGif}
+              alt={isDragon ? 'Dragon Wins' : isTiger ? 'Tiger Wins' : 'Tie Match'}
+              referrerPolicy="no-referrer"
+              onError={() => setWinGifError(true)}
+              animate={{ scale: [0.98, 1.03, 0.98] }}
+              transition={{ duration: 0.85, repeat: Infinity, ease: 'easeInOut' }}
+              className="w-full h-full object-contain"
+            />
+          ) : isTie ? (
+            <div className="flex items-center justify-center gap-2">
               <EmblemArtwork
                 side="dragon"
                 src={dragonSrc}
@@ -411,18 +400,9 @@ const WinnerCelebrationOverlay: React.FC<{
                 sizeClass="w-24 h-24"
                 isActiveWinner
               />
-            </motion.div>
-            <motion.div
-              animate={{ scale: [1, 1.25, 1], rotate: [0, 12, -12, 0] }}
-              transition={{ duration: 0.7, repeat: Infinity }}
-              className="w-10 h-10 rounded-full bg-gradient-to-b from-amber-200 to-amber-500 text-[#3B1602] flex items-center justify-center shadow-[0_0_24px_rgba(251,191,36,0.9)]"
-            >
-              <Swords className="w-5 h-5" />
-            </motion.div>
-            <motion.div
-              animate={{ x: [0, -6, 0], rotate: [4, -2, 4] }}
-              transition={{ duration: 0.7, repeat: Infinity, ease: 'easeInOut' }}
-            >
+              <div className="w-10 h-10 rounded-full bg-gradient-to-b from-amber-200 to-amber-500 text-[#3B1602] flex items-center justify-center shadow-[0_0_24px_rgba(251,191,36,0.9)]">
+                <Swords className="w-5 h-5" />
+              </div>
               <EmblemArtwork
                 side="tiger"
                 src={tigerSrc}
@@ -430,79 +410,63 @@ const WinnerCelebrationOverlay: React.FC<{
                 sizeClass="w-24 h-24"
                 isActiveWinner
               />
-            </motion.div>
-          </div>
-        ) : (
+            </div>
+          ) : (
+            <div className="relative">
+              <EmblemArtwork
+                side={isDragon ? 'dragon' : 'tiger'}
+                src={isDragon ? dragonSrc : tigerSrc}
+                fallbackSrc={isDragon ? fireDragonArt : royalTigerArt}
+                sizeClass="w-48 h-48"
+                isActiveWinner
+              />
+              {isTiger && (
+                <span className="absolute -top-2 -right-2 w-7 h-7 rounded-full bg-amber-300 text-[#3B1602] flex items-center justify-center shadow-lg">
+                  <Zap className="w-4 h-4 fill-current" />
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Bold Winner Headline */}
+        <motion.div
+          animate={{ scale: [1, 1.04, 1] }}
+          transition={{ duration: 0.75, repeat: Infinity, ease: 'easeInOut' }}
+          className={`relative z-10 mt-3.5 px-5 py-1.5 rounded-full font-black text-base tracking-wide shadow-[0_6px_22px_rgba(0,0,0,0.45)] border ${
+            isDragon
+              ? 'bg-gradient-to-r from-[#DC2626] via-[#F59E0B] to-[#DC2626] text-white border-amber-200'
+              : isTiger
+              ? 'bg-gradient-to-r from-[#059669] via-[#FBBF24] to-[#059669] text-[#171204] border-amber-100'
+              : 'bg-gradient-to-r from-[#F59E0B] via-[#FEF08A] to-[#F59E0B] text-[#3B1602] border-white'
+          }`}
+        >
+          {isDragon ? 'DRAGON WINS!' : isTiger ? 'TIGER WINS!' : 'TIE MATCH!'}
+        </motion.div>
+
+        {/* Dealt Cards Scoreline */}
+        <div className="relative z-10 mt-2 font-mono-num tabular-nums text-[11.5px] font-extrabold text-amber-100 bg-black/45 px-3 py-1 rounded-full border border-white/15">
+          Dragon {result.dragonCard.label}
+          {result.dragonCard.symbol} ({result.dragonCard.rank}) vs Tiger{' '}
+          {result.tigerCard.label}
+          {result.tigerCard.symbol} ({result.tigerCard.rank})
+        </div>
+
+        {/* Player Payout Badge (if player placed a bet in this round) */}
+        {playerRoundStake > 0 && playerRoundPayout > 0 && (
           <motion.div
-            animate={{
-              scale: [1, 1.1, 1.03, 1.12, 1],
-              rotate: [0, -3, 3, -2, 0],
-            }}
-            transition={{ duration: 0.95, repeat: Infinity, ease: 'easeInOut' }}
-            className="relative"
+            initial={{ y: 8, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            className="relative z-10 mt-2 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-emerald-400 text-[#022C22] font-mono-num tabular-nums text-xs font-black shadow-[0_0_20px_rgba(52,211,153,0.75)]"
           >
-            <EmblemArtwork
-              side={isDragon ? 'dragon' : 'tiger'}
-              src={isDragon ? dragonSrc : tigerSrc}
-              fallbackSrc={isDragon ? fireDragonArt : royalTigerArt}
-              sizeClass="w-48 h-48"
-              isActiveWinner
-            />
-            {isTiger && (
-              <motion.span
-                animate={{ opacity: [0.3, 1, 0.3], scale: [0.9, 1.2, 0.9] }}
-                transition={{ duration: 0.55, repeat: Infinity }}
-                className="absolute -top-2 -right-2 w-7 h-7 rounded-full bg-amber-300 text-[#3B1602] flex items-center justify-center shadow-lg"
-              >
-                <Zap className="w-4 h-4 fill-current" />
-              </motion.span>
-            )}
+            <Trophy className="w-3.5 h-3.5" />
+            <span>
+              {playerWasRefundOnly
+                ? `50% TIE REFUND +${formatINR(playerRoundPayout)}`
+                : `YOU WON +${formatINR(playerRoundPayout)}!`}
+            </span>
           </motion.div>
         )}
-      </div>
-
-      {/* Celebratory Winner Banner */}
-      <motion.div
-        animate={{ scale: [1, 1.04, 1] }}
-        transition={{ duration: 0.8, repeat: Infinity, ease: 'easeInOut' }}
-        className={`relative z-10 mt-2.5 px-4 py-1.5 rounded-full font-black text-sm tracking-wide shadow-[0_6px_22px_rgba(0,0,0,0.45)] border ${
-          isDragon
-            ? 'bg-gradient-to-r from-[#DC2626] via-[#F59E0B] to-[#DC2626] text-white border-amber-200'
-            : isTiger
-            ? 'bg-gradient-to-r from-[#059669] via-[#FBBF24] to-[#059669] text-[#171204] border-amber-100'
-            : 'bg-gradient-to-r from-[#F59E0B] via-[#FEF08A] to-[#F59E0B] text-[#3B1602] border-white'
-        }`}
-      >
-        {isDragon
-          ? '🐉 DRAGON WINS!'
-          : isTiger
-          ? '🐯 TIGER WINS!'
-          : '⚔️ TIE! 9X PAYOUT'}
-      </motion.div>
-
-      {/* Dealt Cards Scoreline */}
-      <div className="relative z-10 mt-1.5 font-mono-num tabular-nums text-[11.5px] font-extrabold text-amber-100 bg-black/45 px-3 py-1 rounded-full border border-white/15">
-        Dragon {result.dragonCard.label}
-        {result.dragonCard.symbol} ({result.dragonCard.rank}) vs Tiger{' '}
-        {result.tigerCard.label}
-        {result.tigerCard.symbol} ({result.tigerCard.rank})
-      </div>
-
-      {/* Player Payout Badge (if player placed a bet in this round) */}
-      {playerRoundStake > 0 && playerRoundPayout > 0 && (
-        <motion.div
-          initial={{ y: 8, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          className="relative z-10 mt-2 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-emerald-400 text-[#022C22] font-mono-num tabular-nums text-xs font-black shadow-[0_0_20px_rgba(52,211,153,0.75)]"
-        >
-          <Trophy className="w-3.5 h-3.5" />
-          <span>
-            {playerWasRefundOnly
-              ? `50% TIE REFUND +${formatINR(playerRoundPayout)}`
-              : `YOU WON +${formatINR(playerRoundPayout)}!`}
-          </span>
-        </motion.div>
-      )}
       </motion.div>
     </motion.div>
   );
@@ -525,15 +489,10 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
   );
   const [dragonCardOpened, setDragonCardOpened] = useState(false);
   const [tigerCardOpened, setTigerCardOpened] = useState(false);
-  const [showWinnerPopup, setShowWinnerPopup] = useState(false);
-  const [activeWinnerOverlay, setActiveWinnerOverlay] = useState<{
-    result: DragonTigerRoundResult;
-    playerRoundPayout: number;
-    playerRoundStake: number;
-    playerWasRefundOnly: boolean;
-  } | null>(null);
+  const [bigWinPopup, setBigWinPopup] = useState<DragonTigerRoundResult | null>(null);
   const triggeredRevealPeriodRef = useRef<string>('');
-  const waitingWinnerForPeriodRef = useRef<string | null>(null);
+  const lastPopupPeriodRef = useRef<string>('');
+  const popupTimersRef = useRef<number[]>([]);
   const betLockRef = useRef<boolean>(false);
 
   const periodInfo = useMemo(() => getDragonTigerPeriodInfo(nowMs), [nowMs]);
@@ -596,9 +555,9 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
     return { dragon, tiger, tie, total: dragon + tiger + tie };
   }, [userBets, periodInfo.period]);
 
-  // Compute player's payout for the active revealed round so the celebration badge displays instantly
-  const playerRevealOutcome = useMemo(() => {
-    if (!activeReveal) {
+  // Compute player's payout for the active bigWinPopup round
+  const popupPlayerOutcome = useMemo(() => {
+    if (!bigWinPopup) {
       return { stake: 0, payout: 0, refundOnly: false };
     }
     let stake = 0;
@@ -606,102 +565,60 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
     let hadWin = false;
     let hadRefund = false;
     for (const b of userBets) {
-      if (b.period !== activeReveal.period) continue;
+      if (b.period !== bigWinPopup.period) continue;
       stake += b.amount;
-      const evalRes = evaluateDragonTigerBet(b.side, b.amount, activeReveal.winner);
+      const evalRes = evaluateDragonTigerBet(b.side, b.amount, bigWinPopup.winner);
       payout += evalRes.payout;
       if (evalRes.status === 'won') hadWin = true;
       if (evalRes.status === 'refund') hadRefund = true;
     }
     return { stake, payout, refundOnly: !hadWin && hadRefund };
-  }, [activeReveal, userBets]);
+  }, [bigWinPopup, userBets]);
 
-  const latestRevealSnapshotRef = useRef<{
-    result: DragonTigerRoundResult | null;
-    playerRoundPayout: number;
-    playerRoundStake: number;
-    playerWasRefundOnly: boolean;
-  }>({
-    result: null,
-    playerRoundPayout: 0,
-    playerRoundStake: 0,
-    playerWasRefundOnly: false,
-  });
-
-  latestRevealSnapshotRef.current = {
-    result: activeReveal,
-    playerRoundPayout: playerRevealOutcome.payout,
-    playerRoundStake: playerRevealOutcome.stake,
-    playerWasRefundOnly: playerRevealOutcome.refundOnly,
-  };
-
-  // Sequential card reveal triggered strictly once per period: Dragon (0ms) -> Tiger (1500ms) -> Winner Popup (3200ms)
+  // Clean up all timers on component unmount
   useEffect(() => {
-    if (!isResultPhase) {
-      waitingWinnerForPeriodRef.current = null;
+    return () => {
+      popupTimersRef.current.forEach((id) => window.clearTimeout(id));
+      popupTimersRef.current = [];
+    };
+  }, []);
+
+  // Reset face-down cards when entering the next period's betting phase (leaving any active 1.5s popup timer intact)
+  useEffect(() => {
+    if (isBettingOpen) {
       setDragonCardOpened(false);
       setTigerCardOpened(false);
-      return;
     }
+  }, [isBettingOpen, periodInfo.period]);
 
-    const targetPeriod = periodInfo.period;
-    waitingWinnerForPeriodRef.current = null;
+  // Sequential card reveal & 1.5-second Winner GIF popup triggered ONLY ONCE per settled period:
+  // 0ms: Dragon opens -> 1000ms: Tiger opens -> 2000ms: Big Winner GIF opens -> 3500ms: Popup auto-closes
+  useEffect(() => {
+    if (isBettingOpen || !activeReveal) return;
+    if (lastPopupPeriodRef.current === activeReveal.period) return;
+
+    lastPopupPeriodRef.current = activeReveal.period;
+    popupTimersRef.current.forEach((id) => window.clearTimeout(id));
+    popupTimersRef.current = [];
+
+    const roundResult = activeReveal;
     setDragonCardOpened(true);
     setTigerCardOpened(false);
 
     const tigerTimer = window.setTimeout(() => {
       setTigerCardOpened(true);
-    }, 1500);
+    }, 1000);
 
-    const winnerTimer = window.setTimeout(() => {
-      const snap = latestRevealSnapshotRef.current;
-      if (snap.result && snap.result.period === targetPeriod) {
-        setActiveWinnerOverlay({
-          result: snap.result,
-          playerRoundPayout: snap.playerRoundPayout,
-          playerRoundStake: snap.playerRoundStake,
-          playerWasRefundOnly: snap.playerWasRefundOnly,
-        });
-        setShowWinnerPopup(true);
-      } else {
-        waitingWinnerForPeriodRef.current = targetPeriod;
-      }
-    }, 3200);
+    const openPopupTimer = window.setTimeout(() => {
+      setBigWinPopup(roundResult);
+    }, 2000);
 
-    return () => {
-      window.clearTimeout(tigerTimer);
-      window.clearTimeout(winnerTimer);
-    };
-  }, [isResultPhase, periodInfo.period]);
+    const closePopupTimer = window.setTimeout(() => {
+      setBigWinPopup(null);
+    }, 3500);
 
-  // If the 3200ms timer elapsed while the network result was still arriving, open immediately once it resolves
-  useEffect(() => {
-    if (
-      activeReveal &&
-      waitingWinnerForPeriodRef.current === activeReveal.period
-    ) {
-      waitingWinnerForPeriodRef.current = null;
-      setActiveWinnerOverlay({
-        result: activeReveal,
-        playerRoundPayout: playerRevealOutcome.payout,
-        playerRoundStake: playerRevealOutcome.stake,
-        playerWasRefundOnly: playerRevealOutcome.refundOnly,
-      });
-      setShowWinnerPopup(true);
-    }
-  }, [activeReveal, playerRevealOutcome]);
-
-  // Keep WinnerCelebrationOverlay mounted and visible for 2800ms even if next period's betting countdown has started
-  useEffect(() => {
-    if (!showWinnerPopup || !activeWinnerOverlay) return;
-    const hideTimer = window.setTimeout(() => {
-      setShowWinnerPopup(false);
-      setActiveWinnerOverlay(null);
-    }, 2800);
-    return () => {
-      window.clearTimeout(hideTimer);
-    };
-  }, [showWinnerPopup, activeWinnerOverlay]);
+    popupTimersRef.current = [tigerTimer, openPopupTimer, closePopupTimer];
+  }, [isBettingOpen, activeReveal]);
 
   // Recent history stats (Dragon / Tiger / Tie distribution)
   const trendStats = useMemo(() => {
@@ -827,8 +744,8 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
               fallbackArtworkSrc={fireDragonArt}
               card={activeReveal?.dragonCard ?? null}
               revealed={dragonCardOpened}
-              isWinner={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'dragon'}
-              isTie={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'tie'}
+              isWinner={(tigerCardOpened || Boolean(bigWinPopup)) && activeReveal?.winner === 'dragon'}
+              isTie={(tigerCardOpened || Boolean(bigWinPopup)) && activeReveal?.winner === 'tie'}
               delaySec={0}
             />
 
@@ -852,8 +769,8 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
               fallbackArtworkSrc={royalTigerArt}
               card={activeReveal?.tigerCard ?? null}
               revealed={tigerCardOpened}
-              isWinner={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'tiger'}
-              isTie={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'tie'}
+              isWinner={(tigerCardOpened || Boolean(bigWinPopup)) && activeReveal?.winner === 'tiger'}
+              isTie={(tigerCardOpened || Boolean(bigWinPopup)) && activeReveal?.winner === 'tie'}
               delaySec={0}
             />
           </div>
@@ -1121,18 +1038,18 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
         )}
       </div>
 
-      {/* GIF-Style Animated Celebratory Winner Overlay (Full-Screen Fixed Above Arena) */}
+      {/* Big 1.5-Second Winner GIF Popup (Shown After 2s Card Reveal Sequence) */}
       <AnimatePresence>
-        {showWinnerPopup && activeWinnerOverlay && (
+        {bigWinPopup && (
           <WinnerCelebrationOverlay
-            result={activeWinnerOverlay.result}
+            result={bigWinPopup}
             dragonSrc={resolvedDragonArt}
             tigerSrc={resolvedTigerArt}
             dragonWinGifUrl={siteConfig.dragonWinGifUrl}
             tigerWinGifUrl={siteConfig.tigerWinGifUrl}
-            playerRoundPayout={activeWinnerOverlay.playerRoundPayout}
-            playerRoundStake={activeWinnerOverlay.playerRoundStake}
-            playerWasRefundOnly={activeWinnerOverlay.playerWasRefundOnly}
+            playerRoundPayout={popupPlayerOutcome.payout}
+            playerRoundStake={popupPlayerOutcome.stake}
+            playerWasRefundOnly={popupPlayerOutcome.refundOnly}
           />
         )}
       </AnimatePresence>
