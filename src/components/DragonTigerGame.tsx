@@ -241,7 +241,7 @@ const PlayingCardSlot: React.FC<{
 
           {/* Card Front (Revealed 52-Card Face) */}
           <div
-            className={`absolute inset-0 rounded-2xl bg-gradient-to-b from-white via-[#FFFDF8] to-[#F3EFE6] border-2 p-2 flex flex-col justify-between shadow-[0_12px_28px_rgba(0,0,0,0.5)] ${
+            className={`absolute inset-0 w-full h-full rounded-2xl bg-gradient-to-b from-white to-slate-100 border-2 p-2.5 flex flex-col justify-between overflow-hidden shadow-[0_12px_28px_rgba(0,0,0,0.5)] ${
               isWinner
                 ? 'border-amber-400 ring-2 ring-amber-300/80 shadow-[0_0_26px_rgba(251,191,36,0.55)]'
                 : isTie
@@ -254,40 +254,31 @@ const PlayingCardSlot: React.FC<{
             }}
           >
             {card ? (
-              <>
-                <div
-                  className={`flex flex-col items-start leading-none ${
-                    card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
-                  }`}
-                >
-                  <span className="font-mono-num tabular-nums text-3xl font-black leading-none">
+              <div
+                className={`relative w-full h-full flex flex-col justify-between select-none ${
+                  card.color === 'red' ? 'text-[#D61F2C]' : 'text-[#0F172A]'
+                }`}
+              >
+                <div className="relative z-10 flex flex-col items-start leading-none">
+                  <span className="font-mono-num tabular-nums text-3xl sm:text-4xl font-black leading-none">
                     {card.label}
                   </span>
-                  <span className="text-base leading-none mt-0.5">{card.symbol}</span>
+                  <span className="text-2xl leading-none mt-0.5">{card.symbol}</span>
                 </div>
 
-                <div
-                  className={`text-center text-4xl leading-none select-none ${
-                    card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
-                  }`}
-                >
-                  {card.symbol}
-                </div>
-
-                <div
-                  className={`flex items-end justify-between gap-1 leading-none ${
-                    card.color === 'red' ? 'text-[#D61F2C]' : 'text-slate-900'
-                  }`}
-                >
-                  <span className="text-sm font-bold text-slate-600 tabular-nums leading-none whitespace-nowrap">
-                    Val {card.rank}
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <span className="text-5xl sm:text-6xl leading-none opacity-95">
+                    {card.symbol}
                   </span>
-                  <span className="font-mono-num tabular-nums text-2xl font-black leading-none whitespace-nowrap">
+                </div>
+
+                <div className="relative z-10 flex items-end justify-end leading-none">
+                  <span className="font-mono-num tabular-nums text-2xl sm:text-3xl font-black leading-none whitespace-nowrap">
                     {card.label}
                     {card.symbol}
                   </span>
                 </div>
-              </>
+              </div>
             ) : null}
           </div>
         </motion.div>
@@ -524,11 +515,16 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
   const [revealedResult, setRevealedResult] = useState<DragonTigerRoundResult | null>(
     null
   );
+  const [dragonCardOpened, setDragonCardOpened] = useState(false);
+  const [tigerCardOpened, setTigerCardOpened] = useState(false);
+  const [showWinnerPopup, setShowWinnerPopup] = useState(false);
   const triggeredRevealPeriodRef = useRef<string>('');
   const betLockRef = useRef<boolean>(false);
 
   const periodInfo = useMemo(() => getDragonTigerPeriodInfo(nowMs), [nowMs]);
   const isBettingOpen = periodInfo.phase === 'betting';
+  const timeLeftRef = useRef<number>(periodInfo.timeLeft);
+  timeLeftRef.current = periodInfo.timeLeft;
 
   const resolvedDragonArt =
     sanitizeSafeQrImageUrl(siteConfig.dragonImageUrl) || '/dragon.png';
@@ -580,6 +576,41 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
       ? historyMatchForPeriod ??
         (revealedResult?.period === periodInfo.period ? revealedResult : null)
       : null;
+
+  // Sequential card reveal with 2-second pauses: Dragon (0ms) -> Tiger (2000ms) -> Winner Popup (4000ms)
+  useEffect(() => {
+    if (!activeReveal?.period) {
+      setDragonCardOpened(false);
+      setTigerCardOpened(false);
+      setShowWinnerPopup(false);
+      return;
+    }
+
+    // Late-join edge case: if <= 2s remain in round, show both cards & winner immediately
+    if (timeLeftRef.current <= 2) {
+      setDragonCardOpened(true);
+      setTigerCardOpened(true);
+      setShowWinnerPopup(true);
+      return;
+    }
+
+    setDragonCardOpened(true);
+    setTigerCardOpened(false);
+    setShowWinnerPopup(false);
+
+    const tigerTimer = window.setTimeout(() => {
+      setTigerCardOpened(true);
+    }, 2000);
+
+    const winnerTimer = window.setTimeout(() => {
+      setShowWinnerPopup(true);
+    }, 4000);
+
+    return () => {
+      window.clearTimeout(tigerTimer);
+      window.clearTimeout(winnerTimer);
+    };
+  }, [activeReveal?.period]);
 
   // Player's live stakes placed in the current active period
   const currentRoundStakes = useMemo(() => {
@@ -738,9 +769,9 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
               artworkSrc={resolvedDragonArt}
               fallbackArtworkSrc={fireDragonArt}
               card={activeReveal?.dragonCard ?? null}
-              revealed={Boolean(activeReveal)}
-              isWinner={activeReveal?.winner === 'dragon'}
-              isTie={activeReveal?.winner === 'tie'}
+              revealed={dragonCardOpened}
+              isWinner={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'dragon'}
+              isTie={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'tie'}
               delaySec={0}
             />
 
@@ -763,16 +794,16 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
               artworkSrc={resolvedTigerArt}
               fallbackArtworkSrc={royalTigerArt}
               card={activeReveal?.tigerCard ?? null}
-              revealed={Boolean(activeReveal)}
-              isWinner={activeReveal?.winner === 'tiger'}
-              isTie={activeReveal?.winner === 'tie'}
-              delaySec={0.2}
+              revealed={tigerCardOpened}
+              isWinner={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'tiger'}
+              isTie={(tigerCardOpened || showWinnerPopup) && activeReveal?.winner === 'tie'}
+              delaySec={0}
             />
           </div>
 
-          {/* GIF-Style Animated Celebratory Winner Overlay (5-Second Reveal Phase) */}
+          {/* GIF-Style Animated Celebratory Winner Overlay (Shown After 2s Viewing of Both Cards) */}
           <AnimatePresence>
-            {activeReveal && (
+            {activeReveal && showWinnerPopup && (
               <WinnerCelebrationOverlay
                 result={activeReveal}
                 dragonSrc={resolvedDragonArt}

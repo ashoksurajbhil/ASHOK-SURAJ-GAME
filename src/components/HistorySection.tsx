@@ -580,7 +580,7 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                                   })`
                                 : 'Waiting for draw...',
                           },
-                          { label: 'Select', value: bet.selection.label },
+                          { label: 'Select', value: bet.selection?.label ?? '—' },
                           {
                             label: 'Status',
                             value: statusLabel,

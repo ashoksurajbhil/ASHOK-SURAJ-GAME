@@ -49,7 +49,10 @@ import {
   isConfiguredAdminMobile,
   sanitizeSafeQrImageUrl,
 } from './utils/security';
-import { seedDragonTigerHistory } from './utils/dragonTiger';
+import {
+  getDragonTigerPeriodInfo,
+  seedDragonTigerHistory,
+} from './utils/dragonTiger';
 import {
   auth,
   authEmailToMobile,
@@ -1257,16 +1260,32 @@ export default function App() {
   useEffect(() => {
     if (!currentUser || navTab !== 'home' || connectionStatus !== 'online') return;
     const serverNow = getServerNowMs();
-    const hasOverduePending = allBets.some(
+    const hasOverdueWinGo = allBets.some(
       (b) =>
         b.userId === currentUser.mobile &&
         b.status === 'pending' &&
+        Boolean(MODE_MAP[b.mode]) &&
         b.period < getPeriodInfoForTime(b.mode, serverNow).period
     );
-    if (hasOverduePending) {
+    const currentDtPeriod = getDragonTigerPeriodInfo(serverNow).period;
+    const hasOverdueDt = dragonTigerBets.some(
+      (b) =>
+        b.userId === currentUser.mobile &&
+        b.status === 'pending' &&
+        Boolean(b.period) &&
+        b.period < currentDtPeriod
+    );
+    if (hasOverdueWinGo || hasOverdueDt) {
       void triggerOverdueSettlement(false, serverNow);
     }
-  }, [currentUser, navTab, connectionStatus, allBets, triggerOverdueSettlement]);
+  }, [
+    currentUser,
+    navTab,
+    connectionStatus,
+    allBets,
+    dragonTigerBets,
+    triggerOverdueSettlement,
+  ]);
 
   // Eagerly preload the Royal Girl & Tiger GIF on mount so it renders with 0ms delay after login
   useEffect(() => {

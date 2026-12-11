@@ -1222,7 +1222,19 @@ export function subscribeToSubordinateBets(
     return onSnapshot(
       q,
       (snap) => {
-        const list = snap.docs.map((d) => d.data() as UserBet);
+        const list = snap.docs.map((d) => {
+          const raw = d.data() as UserBet & { amount?: number };
+          const safeTotal =
+            typeof raw.totalAmount === 'number' && Number.isFinite(raw.totalAmount)
+              ? raw.totalAmount
+              : typeof raw.amount === 'number' && Number.isFinite(raw.amount)
+              ? raw.amount
+              : 0;
+          return {
+            ...raw,
+            totalAmount: safeTotal,
+          } as UserBet;
+        });
         chunkResults.set(idx, list);
         emitMerged();
       },
@@ -2902,8 +2914,17 @@ export async function rollRoundAndSettleInFirestore(params: {
     const pendingSnap = await getDocs(pendingQ);
 
     const eligible = pendingSnap.docs
-      .map((d) => d.data() as UserBet)
-      .filter((b) => b.period <= finishedPeriod);
+      .map((d) => d.data() as UserBet & { gameType?: string })
+      .filter(
+        (b) =>
+          b &&
+          (b.mode as string) !== 'dragon_tiger' &&
+          b.gameType !== 'dragon_tiger' &&
+          !b.id?.startsWith('dt-') &&
+          Boolean(b.selection) &&
+          typeof b.selection.category === 'string' &&
+          b.period <= finishedPeriod
+      );
 
     for (const candidate of eligible) {
       try {
@@ -3001,7 +3022,18 @@ async function settleSingleBetAtomically(params: {
       const betRef = doc(db, 'bets', betId);
       const betSnap = await tx.get(betRef);
       if (!betSnap.exists()) return null;
-      const liveBet = betSnap.data() as UserBet;
+      const liveBet = betSnap.data() as UserBet & { gameType?: string };
+
+      // Strict guard: never evaluate Dragon Tiger or malformed bets as WinGo bets
+      if (
+        (liveBet.mode as string) === 'dragon_tiger' ||
+        liveBet.gameType === 'dragon_tiger' ||
+        betId.startsWith('dt-') ||
+        !liveBet.selection ||
+        typeof liveBet.selection.category !== 'string'
+      ) {
+        return null;
+      }
 
       // Strict atomic single-payout guard: abort immediately if not pending
       if (liveBet.status !== 'pending') {
@@ -3170,6 +3202,8 @@ export async function settleOverduePendingBetsInFirestore(
     let totalPayout = 0;
     const roundCache = new Map<string, RoundResult>();
     const modeStateCache = new Map<GameModeId, Partial<GameStateDoc> | null>();
+    const settledDtPeriods = new Set<string>();
+    const currentDtPeriod = getDragonTigerPeriodInfo(nowMs).period;
 
     const getModeStateCached = async (
       mode: GameModeId
@@ -3187,11 +3221,43 @@ export async function settleOverduePendingBetsInFirestore(
     };
 
     for (const d of snap.docs) {
-      const bet = d.data() as UserBet;
-      const mode: GameModeId =
-        bet.mode === '30s' || bet.mode === '1m' || bet.mode === '3m' || bet.mode === '5m'
-          ? bet.mode
-          : '1m';
+      const raw = d.data() as Partial<UserBet> & { gameType?: string };
+      const isDragonTiger =
+        (raw.mode as string) === 'dragon_tiger' ||
+        raw.gameType === 'dragon_tiger' ||
+        d.id.startsWith('dt-') ||
+        !raw.selection;
+
+      if (isDragonTiger) {
+        const dtPeriod = typeof raw.period === 'string' ? raw.period : '';
+        if (dtPeriod && dtPeriod < currentDtPeriod && !settledDtPeriods.has(dtPeriod)) {
+          settledDtPeriods.add(dtPeriod);
+          const dtRes = await settleDragonTigerRoundInFirestore({
+            period: dtPeriod,
+            userMobile: mobile,
+          });
+          if (dtRes.ok && dtRes.settledCount > 0) {
+            settledCount += dtRes.settledCount;
+            if (dtRes.totalPayout > 0) {
+              winsCount += 1;
+              totalPayout = roundCurrency(totalPayout + dtRes.totalPayout);
+            }
+          }
+        }
+        continue;
+      }
+
+      const bet = raw as UserBet;
+      if (
+        (bet.mode !== '30s' &&
+          bet.mode !== '1m' &&
+          bet.mode !== '3m' &&
+          bet.mode !== '5m') ||
+        typeof bet.selection?.category !== 'string'
+      ) {
+        continue;
+      }
+      const mode: GameModeId = bet.mode;
       const currentPeriod = getPeriodInfoForTime(mode, nowMs).period;
       if (bet.period >= currentPeriod) continue; // Still running
 
@@ -5376,7 +5442,12 @@ export async function settleDragonTigerRoundInFirestore(params: {
           const nextHistory = [
             officialResult,
             ...existingHistory.filter((r) => r.period !== params.period),
-          ].slice(0, 30);
+          ]
+            .sort((a, b) => b.period.localeCompare(a.period))
+            .slice(0, 30);
+
+          const currentDtPeriod = getDragonTigerPeriodInfo(now).period;
+          const isCurrentOrNewerRound = params.period >= currentDtPeriod;
 
           const remainingPresets = { ...gsPresets };
           delete remainingPresets[params.period];
@@ -5386,9 +5457,9 @@ export async function settleDragonTigerRoundInFirestore(params: {
             {
               mode: DT_DOC_ID,
               history: nextHistory,
-              forcedResult: null,
+              ...(isCurrentOrNewerRound ? { forcedResult: null } : {}),
               periodPresets: remainingPresets,
-              lastSettledPeriod: params.period,
+              ...(isCurrentOrNewerRound ? { lastSettledPeriod: params.period } : {}),
               updatedAt: now,
             },
             { merge: true }

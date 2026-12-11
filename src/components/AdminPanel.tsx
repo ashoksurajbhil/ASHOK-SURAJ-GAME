@@ -464,6 +464,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     for (const b of relevant) {
       vol.total += b.totalAmount;
+      if (!b.selection) continue;
       if (b.selection.category === 'color') {
         if (b.selection.value === 'green') vol.green += b.totalAmount;
         if (b.selection.value === 'violet') vol.violet += b.totalAmount;

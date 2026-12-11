@@ -375,17 +375,18 @@ export function evaluateBet(bet: UserBet, result: RoundResult): UserBet {
   const num = result.number;
   const resultSize: BetSize = getSizeForNumber(num);
   const resultColors: BetColor[] = getColorsForNumber(num);
+  const category = bet.selection?.category;
 
-  if (bet.selection.category === 'number') {
+  if (category === 'number') {
     const pickedNum = Number(bet.selection.value);
     if (Number.isInteger(pickedNum) && pickedNum === num) {
       multiplier = 9;
     }
-  } else if (bet.selection.category === 'size') {
+  } else if (category === 'size') {
     if (bet.selection.value === resultSize) {
       multiplier = 2;
     }
-  } else if (bet.selection.category === 'color') {
+  } else if (category === 'color') {
     const picked = bet.selection.value as BetColor;
     if (picked === 'violet') {
       if (num === 0 || num === 5) {
