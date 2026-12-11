@@ -34,6 +34,13 @@ jobs:
         run: |
           npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android
+
+      - name: Generate Custom App Icon
+        run: |
+          if [ -f "assets/icon-only.png" ]; then
+            npm install --legacy-peer-deps @capacitor/assets
+            npx capacitor-assets generate --android
+          fi
           npx cap sync android
 
       - name: Accept Android SDK Licenses
