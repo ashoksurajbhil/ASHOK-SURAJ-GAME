@@ -329,18 +329,25 @@ const WinnerCelebrationOverlay: React.FC<{
   return (
     <motion.div
       key={`dt-winner-${result.period}`}
-      initial={{ opacity: 0, scale: 0.92 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.95 }}
-      transition={{ duration: 0.25 }}
-      className={`pointer-events-none absolute inset-0 z-20 rounded-2xl overflow-hidden flex flex-col items-center justify-center px-4 py-3 text-center backdrop-blur-[2px] ${
-        isDragon
-          ? 'bg-[radial-gradient(circle_at_center,rgba(185,21,34,0.88)_0%,rgba(45,4,8,0.92)_75%)]'
-          : isTiger
-          ? 'bg-[radial-gradient(circle_at_center,rgba(6,95,70,0.88)_0%,rgba(4,34,26,0.92)_75%)]'
-          : 'bg-[radial-gradient(circle_at_center,rgba(180,83,9,0.9)_0%,rgba(36,12,4,0.94)_75%)]'
-      }`}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.2 }}
+      className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm px-4"
     >
+      <motion.div
+        initial={{ scale: 0.9, opacity: 0 }}
+        animate={{ scale: 1, opacity: 1 }}
+        exit={{ scale: 0.94, opacity: 0 }}
+        transition={{ duration: 0.25 }}
+        className={`relative w-full max-w-sm rounded-3xl overflow-hidden flex flex-col items-center justify-center px-5 py-6 text-center border-2 shadow-[0_24px_60px_rgba(0,0,0,0.85)] ${
+          isDragon
+            ? 'border-amber-300/75 bg-[radial-gradient(circle_at_center,rgba(185,21,34,0.95)_0%,rgba(45,4,8,0.97)_78%)]'
+            : isTiger
+            ? 'border-amber-300/75 bg-[radial-gradient(circle_at_center,rgba(6,95,70,0.95)_0%,rgba(4,34,26,0.97)_78%)]'
+            : 'border-amber-200/80 bg-[radial-gradient(circle_at_center,rgba(180,83,9,0.96)_0%,rgba(36,12,4,0.98)_78%)]'
+        }`}
+      >
       {/* Animated Flying Gold Rupee Coin Shower */}
       {COIN_PARTICLES.map((coin) => (
         <motion.div
@@ -496,6 +503,7 @@ const WinnerCelebrationOverlay: React.FC<{
           </span>
         </motion.div>
       )}
+      </motion.div>
     </motion.div>
   );
 };
@@ -518,13 +526,19 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
   const [dragonCardOpened, setDragonCardOpened] = useState(false);
   const [tigerCardOpened, setTigerCardOpened] = useState(false);
   const [showWinnerPopup, setShowWinnerPopup] = useState(false);
+  const [activeWinnerOverlay, setActiveWinnerOverlay] = useState<{
+    result: DragonTigerRoundResult;
+    playerRoundPayout: number;
+    playerRoundStake: number;
+    playerWasRefundOnly: boolean;
+  } | null>(null);
   const triggeredRevealPeriodRef = useRef<string>('');
+  const waitingWinnerForPeriodRef = useRef<string | null>(null);
   const betLockRef = useRef<boolean>(false);
 
   const periodInfo = useMemo(() => getDragonTigerPeriodInfo(nowMs), [nowMs]);
   const isBettingOpen = periodInfo.phase === 'betting';
-  const timeLeftRef = useRef<number>(periodInfo.timeLeft);
-  timeLeftRef.current = periodInfo.timeLeft;
+  const isResultPhase = periodInfo.phase === 'dealing';
 
   const resolvedDragonArt =
     sanitizeSafeQrImageUrl(siteConfig.dragonImageUrl) || '/dragon.png';
@@ -539,10 +553,8 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
 
   // Trigger synchronized reveal & settlement once the round enters the 5-second Dealing Cards phase
   useEffect(() => {
-    if (periodInfo.phase === 'betting') {
-      if (revealedResult && revealedResult.period !== periodInfo.period) {
-        setRevealedResult(null);
-      }
+    if (!isResultPhase) {
+      setRevealedResult((prev) => (prev && prev.period !== periodInfo.period ? null : prev));
       return;
     }
 
@@ -563,54 +575,12 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [
-    periodInfo.phase,
-    periodInfo.period,
-    historyMatchForPeriod,
-    onRevealRound,
-    revealedResult,
-  ]);
+  }, [isResultPhase, periodInfo.period, historyMatchForPeriod, onRevealRound]);
 
-  const activeReveal =
-    periodInfo.phase === 'dealing'
-      ? historyMatchForPeriod ??
-        (revealedResult?.period === periodInfo.period ? revealedResult : null)
-      : null;
-
-  // Sequential card reveal with 2-second pauses: Dragon (0ms) -> Tiger (2000ms) -> Winner Popup (4000ms)
-  useEffect(() => {
-    if (!activeReveal?.period) {
-      setDragonCardOpened(false);
-      setTigerCardOpened(false);
-      setShowWinnerPopup(false);
-      return;
-    }
-
-    // Late-join edge case: if <= 2s remain in round, show both cards & winner immediately
-    if (timeLeftRef.current <= 2) {
-      setDragonCardOpened(true);
-      setTigerCardOpened(true);
-      setShowWinnerPopup(true);
-      return;
-    }
-
-    setDragonCardOpened(true);
-    setTigerCardOpened(false);
-    setShowWinnerPopup(false);
-
-    const tigerTimer = window.setTimeout(() => {
-      setTigerCardOpened(true);
-    }, 2000);
-
-    const winnerTimer = window.setTimeout(() => {
-      setShowWinnerPopup(true);
-    }, 4000);
-
-    return () => {
-      window.clearTimeout(tigerTimer);
-      window.clearTimeout(winnerTimer);
-    };
-  }, [activeReveal?.period]);
+  const activeReveal = isResultPhase
+    ? historyMatchForPeriod ??
+      (revealedResult?.period === periodInfo.period ? revealedResult : null)
+    : null;
 
   // Player's live stakes placed in the current active period
   const currentRoundStakes = useMemo(() => {
@@ -645,6 +615,93 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
     }
     return { stake, payout, refundOnly: !hadWin && hadRefund };
   }, [activeReveal, userBets]);
+
+  const latestRevealSnapshotRef = useRef<{
+    result: DragonTigerRoundResult | null;
+    playerRoundPayout: number;
+    playerRoundStake: number;
+    playerWasRefundOnly: boolean;
+  }>({
+    result: null,
+    playerRoundPayout: 0,
+    playerRoundStake: 0,
+    playerWasRefundOnly: false,
+  });
+
+  latestRevealSnapshotRef.current = {
+    result: activeReveal,
+    playerRoundPayout: playerRevealOutcome.payout,
+    playerRoundStake: playerRevealOutcome.stake,
+    playerWasRefundOnly: playerRevealOutcome.refundOnly,
+  };
+
+  // Sequential card reveal triggered strictly once per period: Dragon (0ms) -> Tiger (1500ms) -> Winner Popup (3200ms)
+  useEffect(() => {
+    if (!isResultPhase) {
+      waitingWinnerForPeriodRef.current = null;
+      setDragonCardOpened(false);
+      setTigerCardOpened(false);
+      return;
+    }
+
+    const targetPeriod = periodInfo.period;
+    waitingWinnerForPeriodRef.current = null;
+    setDragonCardOpened(true);
+    setTigerCardOpened(false);
+
+    const tigerTimer = window.setTimeout(() => {
+      setTigerCardOpened(true);
+    }, 1500);
+
+    const winnerTimer = window.setTimeout(() => {
+      const snap = latestRevealSnapshotRef.current;
+      if (snap.result && snap.result.period === targetPeriod) {
+        setActiveWinnerOverlay({
+          result: snap.result,
+          playerRoundPayout: snap.playerRoundPayout,
+          playerRoundStake: snap.playerRoundStake,
+          playerWasRefundOnly: snap.playerWasRefundOnly,
+        });
+        setShowWinnerPopup(true);
+      } else {
+        waitingWinnerForPeriodRef.current = targetPeriod;
+      }
+    }, 3200);
+
+    return () => {
+      window.clearTimeout(tigerTimer);
+      window.clearTimeout(winnerTimer);
+    };
+  }, [isResultPhase, periodInfo.period]);
+
+  // If the 3200ms timer elapsed while the network result was still arriving, open immediately once it resolves
+  useEffect(() => {
+    if (
+      activeReveal &&
+      waitingWinnerForPeriodRef.current === activeReveal.period
+    ) {
+      waitingWinnerForPeriodRef.current = null;
+      setActiveWinnerOverlay({
+        result: activeReveal,
+        playerRoundPayout: playerRevealOutcome.payout,
+        playerRoundStake: playerRevealOutcome.stake,
+        playerWasRefundOnly: playerRevealOutcome.refundOnly,
+      });
+      setShowWinnerPopup(true);
+    }
+  }, [activeReveal, playerRevealOutcome]);
+
+  // Keep WinnerCelebrationOverlay mounted and visible for 2800ms even if next period's betting countdown has started
+  useEffect(() => {
+    if (!showWinnerPopup || !activeWinnerOverlay) return;
+    const hideTimer = window.setTimeout(() => {
+      setShowWinnerPopup(false);
+      setActiveWinnerOverlay(null);
+    }, 2800);
+    return () => {
+      window.clearTimeout(hideTimer);
+    };
+  }, [showWinnerPopup, activeWinnerOverlay]);
 
   // Recent history stats (Dragon / Tiger / Tie distribution)
   const trendStats = useMemo(() => {
@@ -800,22 +857,6 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
               delaySec={0}
             />
           </div>
-
-          {/* GIF-Style Animated Celebratory Winner Overlay (Shown After 2s Viewing of Both Cards) */}
-          <AnimatePresence>
-            {activeReveal && showWinnerPopup && (
-              <WinnerCelebrationOverlay
-                result={activeReveal}
-                dragonSrc={resolvedDragonArt}
-                tigerSrc={resolvedTigerArt}
-                dragonWinGifUrl={siteConfig.dragonWinGifUrl}
-                tigerWinGifUrl={siteConfig.tigerWinGifUrl}
-                playerRoundPayout={playerRevealOutcome.payout}
-                playerRoundStake={playerRevealOutcome.stake}
-                playerWasRefundOnly={playerRevealOutcome.refundOnly}
-              />
-            )}
-          </AnimatePresence>
         </div>
 
         {/* Status Callout Line */}
@@ -1079,6 +1120,22 @@ export const DragonTigerGame: React.FC<DragonTigerGameProps> = ({
           </div>
         )}
       </div>
+
+      {/* GIF-Style Animated Celebratory Winner Overlay (Full-Screen Fixed Above Arena) */}
+      <AnimatePresence>
+        {showWinnerPopup && activeWinnerOverlay && (
+          <WinnerCelebrationOverlay
+            result={activeWinnerOverlay.result}
+            dragonSrc={resolvedDragonArt}
+            tigerSrc={resolvedTigerArt}
+            dragonWinGifUrl={siteConfig.dragonWinGifUrl}
+            tigerWinGifUrl={siteConfig.tigerWinGifUrl}
+            playerRoundPayout={activeWinnerOverlay.playerRoundPayout}
+            playerRoundStake={activeWinnerOverlay.playerRoundStake}
+            playerWasRefundOnly={activeWinnerOverlay.playerWasRefundOnly}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 };
