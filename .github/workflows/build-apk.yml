@@ -35,11 +35,51 @@ jobs:
           npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android
 
-      - name: Generate Custom App Icon
+      - name: Apply Custom App Icon
         run: |
-          if [ -f "assets/icon-only.png" ]; then
-            npm install --legacy-peer-deps @capacitor/assets
-            npx capacitor-assets generate --android
+          ICON_FILE=$(find . -maxdepth 1 -type f \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.webp" \) | head -n 1)
+          if [ -z "$ICON_FILE" ] && [ -d "assets" ]; then
+            ICON_FILE=$(find assets -maxdepth 1 -type f \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.webp" \) | head -n 1)
+          fi
+          if [ -z "$ICON_FILE" ] && [ -f "public/dragon.png" ]; then
+            ICON_FILE="public/dragon.png"
+          fi
+          echo "Selected icon file: $ICON_FILE"
+          if [ -n "$ICON_FILE" ]; then
+            npm install --legacy-peer-deps --no-save sharp
+            ICON_PATH="$ICON_FILE" node -e '
+            const sharp = require("sharp");
+            const fs = require("fs");
+            const path = require("path");
+            (async () => {
+              const iconPath = process.env.ICON_PATH;
+              const resDir = "android/app/src/main/res";
+              const densities = [
+                { dir: "mipmap-mdpi", std: 48, fg: 108 },
+                { dir: "mipmap-hdpi", std: 72, fg: 162 },
+                { dir: "mipmap-xhdpi", std: 96, fg: 216 },
+                { dir: "mipmap-xxhdpi", std: 144, fg: 324 },
+                { dir: "mipmap-xxxhdpi", std: 192, fg: 432 }
+              ];
+              for (const d of densities) {
+                const outDir = path.join(resDir, d.dir);
+                fs.mkdirSync(outDir, { recursive: true });
+                await sharp(iconPath).resize(d.std, d.std, { fit: "cover" }).png().toFile(path.join(outDir, "ic_launcher.png"));
+                await sharp(iconPath).resize(d.std, d.std, { fit: "cover" }).png().toFile(path.join(outDir, "ic_launcher_round.png"));
+                const inner = Math.round(d.fg * 0.76);
+                const fgBuf = await sharp(iconPath).resize(inner, inner, { fit: "cover" }).png().toBuffer();
+                await sharp({ create: { width: d.fg, height: d.fg, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+                  .composite([{ input: fgBuf, gravity: "center" }])
+                  .png()
+                  .toFile(path.join(outDir, "ic_launcher_foreground.png"));
+              }
+              const bgXml = path.join(resDir, "values/ic_launcher_background.xml");
+              if (fs.existsSync(bgXml)) {
+                fs.writeFileSync(bgXml, fs.readFileSync(bgXml, "utf8").replace(/#[0-9A-Fa-f]{6,8}/, "#1A0404"));
+              }
+              console.log("Custom icons applied from:", iconPath);
+            })().catch(err => { console.error(err); process.exit(1); });
+            '
           fi
           npx cap sync android
 
