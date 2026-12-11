@@ -1,0 +1,8 @@
+{
+  "appId": "com.ashoksuraj.game",
+  "appName": "Ashok Suraj Game",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true
+  }
+}
